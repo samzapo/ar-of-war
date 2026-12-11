@@ -22,6 +22,8 @@
             <span id="badge-gpu" class="pill pill-muted">GPU</span>
             <span id="badge-peers" class="pill pill-muted">Offline</span>
             <span id="badge-tags" class="pill pill-muted">Orbit View</span>
+            <span id="badge-build-queue" class="pill pill-warn hidden">Building...</span>
+            <span id="badge-wake" class="pill pill-muted hidden">Awake</span>
           </div>
           <div class="hud-right">
             <button id="btn-mode-orbit" class="chip chip-active" title="3D Virtual Tabletop View">Table</button>
@@ -48,9 +50,10 @@
           <div class="scan-controls">
             <input id="input-scan-name" type="text" placeholder="Asset name (e.g. Intercessor #1)" />
             <div class="row">
-              <button id="btn-scan-reconstruct" class="btn btn-ok" disabled>Finish Now</button>
+              <button id="btn-scan-next" class="btn btn-ok hidden">Swap Model &rarr; Scan Next</button>
+              <button id="btn-scan-reconstruct" class="btn btn-ok" disabled>Finish &amp; Queue</button>
               <button id="btn-scan-print-coaster" class="btn btn-secondary">Print Coaster</button>
-              <button id="btn-scan-cancel" class="btn btn-danger">Cancel</button>
+              <button id="btn-scan-cancel" class="btn btn-danger">Done</button>
             </div>
           </div>
         </div>
@@ -79,20 +82,62 @@
       <div id="model-viewer-modal" class="modal-backdrop hidden">
         <div class="modal-card">
           <div class="modal-header">
-            <strong id="viewer-title">Model Preview</strong>
-            <button id="btn-viewer-close" class="icon-btn" aria-label="Close preview">&times;</button>
+            <strong id="viewer-title">Model Editor</strong>
+            <button id="btn-viewer-close" class="icon-btn" aria-label="Close editor">&times;</button>
           </div>
           <div id="viewer-canvas-wrap"></div>
           <div id="viewer-meta" class="hint"></div>
           <div id="viewer-progress" class="viewer-progress hidden"></div>
-          <div class="row">
+
+          <label class="field">
+            <span>Model Name</span>
             <input id="input-viewer-name" type="text" placeholder="Model name" />
-            <button id="btn-viewer-rename" class="btn btn-primary" style="flex:0 0 auto;">Rename</button>
+          </label>
+
+          <div id="viewer-base-editor" class="base-editor">
+            <div class="field">
+              <span>Optional Base Footprint</span>
+              <div id="viewer-base-shape-group" class="seg-group">
+                <button type="button" class="seg-btn seg-active" data-shape="none">No Base</button>
+                <button type="button" class="seg-btn" data-shape="round">Circle</button>
+                <button type="button" class="seg-btn" data-shape="oval">Ellipse</button>
+              </div>
+            </div>
+
+            <div id="viewer-base-circle-fields" class="row hidden">
+              <label class="field">
+                <span>Radius (mm)</span>
+                <input id="input-viewer-base-radius" type="number" min="1" max="250" step="0.5" value="16" />
+              </label>
+              <span id="viewer-circle-diam-hint" class="hint" style="flex:0 0 auto;align-self:flex-end;padding-bottom:8px;">32 mm &Oslash;</span>
+            </div>
+
+            <div id="viewer-base-ellipse-fields" class="row hidden">
+              <label class="field">
+                <span>Length (mm)</span>
+                <input id="input-viewer-base-length" type="number" min="2" max="500" step="0.5" value="75" />
+              </label>
+              <label class="field">
+                <span>Width (mm)</span>
+                <input id="input-viewer-base-width" type="number" min="2" max="500" step="0.5" value="42" />
+              </label>
+            </div>
+
+            <div id="viewer-base-rot-fields" class="field hidden">
+              <span>Base Rotation (&deg;)</span>
+              <div class="row">
+                <input id="input-viewer-base-rot-range" type="range" min="0" max="360" step="1" value="0" />
+                <input id="input-viewer-base-rot-num" type="number" min="0" max="360" step="1" value="0" style="flex:0 0 68px;" />
+                <button id="btn-viewer-rot-90" type="button" class="btn btn-secondary" style="flex:0 0 auto;">+90&deg;</button>
+              </div>
+            </div>
           </div>
+
+          <button id="btn-viewer-save" class="btn btn-primary">Save Changes</button>
           <div class="row">
             <button id="btn-viewer-index" class="btn btn-secondary">Index DINOv2</button>
             <button id="btn-viewer-download" class="btn btn-secondary hidden">Download .GLB</button>
-            <button id="btn-viewer-delete" class="btn btn-danger">Delete Model</button>
+            <button id="btn-viewer-delete" class="btn btn-danger">Delete</button>
           </div>
         </div>
       </div>
@@ -245,22 +290,46 @@
                 <button id="btn-print-mini-coaster" class="btn btn-secondary">Print Mini Coaster</button>
                 <button id="btn-print-terrain-coaster" class="btn btn-secondary">Print Terrain Coaster</button>
               </div>
-              <label class="field">
-                <span>Base Size for Scanned / Imported Mini</span>
-                <select id="select-glb-base"></select>
-              </label>
+              <div class="base-editor">
+                <div class="field">
+                  <span>Optional Base for New Mini Scan / Import</span>
+                  <div id="new-base-shape-group" class="seg-group">
+                    <button type="button" class="seg-btn seg-active" data-shape="none">No Base</button>
+                    <button type="button" class="seg-btn" data-shape="round">Circle</button>
+                    <button type="button" class="seg-btn" data-shape="oval">Ellipse</button>
+                  </div>
+                </div>
+                <p id="new-base-none-hint" class="hint">Not required — 3D scans keep the model's real physical base. You can add or rotate a base anytime in Edit.</p>
+                <div id="new-base-circle-fields" class="row hidden">
+                  <label class="field">
+                    <span>Radius (mm)</span>
+                    <input id="input-new-base-radius" type="number" min="1" max="250" step="0.5" value="16" />
+                  </label>
+                  <span id="new-circle-diam-hint" class="hint" style="flex:0 0 auto;align-self:flex-end;padding-bottom:8px;">32 mm &Oslash;</span>
+                </div>
+                <div id="new-base-ellipse-fields" class="row hidden">
+                  <label class="field">
+                    <span>Length (mm)</span>
+                    <input id="input-new-base-length" type="number" min="2" max="500" step="0.5" value="75" />
+                  </label>
+                  <label class="field">
+                    <span>Width (mm)</span>
+                    <input id="input-new-base-width" type="number" min="2" max="500" step="0.5" value="42" />
+                  </label>
+                </div>
+              </div>
             </div>
 
             <div class="card">
               <h3>Unit Model Library (<span id="asset-count">0</span>)</h3>
-              <p id="index-inline-status" class="hint">Tap View to inspect in 3D, Rename, Index DINOv2 views, or Delete old scans.</p>
+              <p id="index-inline-status" class="hint">Tap Edit to inspect in 3D, rename, adjust base shape/size/rotation, index DINOv2 views, or delete old models.</p>
               <label class="field">
                 <span>Active Unit for "Place Unit"</span>
                 <select id="select-active-asset"></select>
               </label>
               <div class="row">
                 <button id="btn-index-templates" class="btn btn-secondary">Index Active Unit (DINOv2)</button>
-                <button id="btn-view-active-asset" class="btn btn-secondary">3D View</button>
+                <button id="btn-view-active-asset" class="btn btn-secondary">View / Edit</button>
               </div>
               <ul id="asset-library-list" class="model-list"></ul>
             </div>

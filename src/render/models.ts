@@ -5,6 +5,7 @@ import { computeTagDimensionSegments } from '../board/boardConfig';
 import {
   BoardPreset,
   getBaseSpec,
+  getEffectiveFootprintM,
   INCH_TO_M,
   PlacedUnit,
   SupportPlane,
@@ -410,16 +411,19 @@ export function createUnitObject(
   root.rotation.set(0, 0, unit.yawRad);
   root.userData = { unitId: unit.id, siteId: unit.siteId, kind: 'unit' };
 
-  const base = getBaseSpec(unit.baseId);
-  const baseHeight = 0.0035;
+  const base = getBaseSpec(unit.baseId, unit.baseRotationDeg ?? 0);
+  const footprint = getEffectiveFootprintM(unit);
+  const hasBase = base.shape !== 'none' && base.widthM > 0 && base.depthM > 0;
+  const baseHeight = hasBase ? 0.0035 : 0;
+  const baseYawRad = ((unit.baseRotationDeg ?? base.rotationDeg ?? 0) * Math.PI) / 180;
 
   const baseMat =
     mode === 'occlude'
       ? new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: true })
       : new THREE.MeshStandardMaterial({
-          color: 0x1e222a,
-          roughness: 0.75,
-          metalness: 0.15,
+          color: 0x262c38,
+          roughness: 0.72,
+          metalness: 0.18,
           transparent: mode === 'ghost',
           opacity: mode === 'ghost' ? 0.35 : 1,
         });
@@ -435,38 +439,73 @@ export function createUnitObject(
           opacity: mode === 'ghost' ? 0.35 : 1,
         });
 
-  // 1. Citadel base disc / oval / hull footprint.
-  if (base.shape === 'hull') {
-    const hullBase = new THREE.Mesh(
-      new THREE.BoxGeometry(base.widthM, base.depthM, baseHeight),
-      baseMat,
-    );
-    hullBase.position.set(0, 0, baseHeight / 2);
-    if (mode === 'occlude') hullBase.renderOrder = -9;
-    root.add(hullBase);
-  } else {
-    const cyl = new THREE.Mesh(
-      new THREE.CylinderGeometry(base.widthM / 2, base.widthM / 2 + 0.001, baseHeight, 28),
-      baseMat,
-    );
-    cyl.rotation.x = Math.PI / 2;
-    cyl.scale.set(1, 1, base.depthM / base.widthM);
-    cyl.position.set(0, 0, baseHeight / 2);
-    if (mode === 'occlude') cyl.renderOrder = -9;
-    root.add(cyl);
-  }
+  // 1. Optional base disc / ellipse / hull footprint (omitted completely when shape === 'none').
+  if (hasBase) {
+    const baseGroup = new THREE.Group();
+    baseGroup.name = 'unit-base';
+    baseGroup.rotation.z = baseYawRad;
 
-  // Colored rim + facing arrow (visible when not purely occluding).
-  if (mode !== 'occlude') {
-    const rimRadius = Math.max(base.widthM, base.depthM) * 0.5;
-    const arrowGeo = new THREE.ConeGeometry(Math.min(0.005, rimRadius * 0.24), Math.min(0.011, rimRadius * 0.5), 3);
-    const arrow = new THREE.Mesh(
-      arrowGeo,
-      new THREE.MeshBasicMaterial({ color: 0xf8fafc }),
-    );
-    arrow.rotation.z = -Math.PI / 2;
-    arrow.position.set(base.widthM * 0.5 + 0.005, 0, baseHeight);
-    root.add(arrow);
+    if (base.shape === 'hull') {
+      const hullBase = new THREE.Mesh(
+        new THREE.BoxGeometry(base.widthM, base.depthM, baseHeight),
+        baseMat,
+      );
+      hullBase.position.set(0, 0, baseHeight / 2);
+      if (mode === 'occlude') hullBase.renderOrder = -9;
+      baseGroup.add(hullBase);
+    } else {
+      const radiusX = base.widthM * 0.5;
+      const aspectY = base.depthM / Math.max(1e-6, base.widthM);
+      const cyl = new THREE.Mesh(
+        new THREE.CylinderGeometry(radiusX, radiusX + 0.001, baseHeight, 36),
+        baseMat,
+      );
+      cyl.rotation.x = Math.PI / 2;
+      cyl.scale.set(1, 1, aspectY);
+      cyl.position.set(0, 0, baseHeight / 2);
+      if (mode === 'occlude') cyl.renderOrder = -9;
+      baseGroup.add(cyl);
+
+      // Subtle rim edge highlight so custom circle/ellipse shape & rotation are clear even on dark mats.
+      if (mode !== 'occlude') {
+        const rimPts: THREE.Vector3[] = [];
+        const segs = 40;
+        for (let i = 0; i <= segs; i++) {
+          const th = (2 * Math.PI * i) / segs;
+          rimPts.push(
+            new THREE.Vector3(
+              Math.cos(th) * (base.widthM * 0.5),
+              Math.sin(th) * (base.depthM * 0.5),
+              baseHeight + 0.0003,
+            ),
+          );
+        }
+        const rimLine = new THREE.Line(
+          new THREE.BufferGeometry().setFromPoints(rimPts),
+          new THREE.LineBasicMaterial({
+            color: 0x94a3b8,
+            transparent: true,
+            opacity: mode === 'ghost' ? 0.35 : 0.72,
+          }),
+        );
+        baseGroup.add(rimLine);
+      }
+    }
+
+    // Crisp base-facing arrow along the rotated base's +X axis (visible when not purely occluding).
+    if (mode !== 'occlude') {
+      const rimRadius = Math.max(base.widthM, base.depthM) * 0.5;
+      const arrowGeo = new THREE.ConeGeometry(Math.min(0.005, rimRadius * 0.24), Math.min(0.011, rimRadius * 0.5), 3);
+      const arrow = new THREE.Mesh(
+        arrowGeo,
+        new THREE.MeshBasicMaterial({ color: 0xf8fafc }),
+      );
+      arrow.rotation.z = -Math.PI / 2;
+      arrow.position.set(base.widthM * 0.5 + 0.005, 0, baseHeight);
+      baseGroup.add(arrow);
+    }
+
+    root.add(baseGroup);
   }
 
   // 2. Miniature body (either custom GLB scan or stylized 40k silhouette).
@@ -483,12 +522,21 @@ export function createUnitObject(
     if (mode === 'occlude') clone.renderOrder = -9;
     root.add(clone);
   } else {
-    addProceduralSilhouette(root, unit.silhouette, unit.heightM, base.widthM, base.depthM, baseHeight, bodyMat, mode === 'occlude');
+    addProceduralSilhouette(
+      root,
+      unit.silhouette,
+      unit.heightM,
+      footprint.widthM,
+      footprint.depthM,
+      baseHeight,
+      bodyMat,
+      mode === 'occlude',
+    );
   }
 
   // 3. Optional Warhammer 40k gameplay rings (1" Engagement Range, 2" Unit Coherency).
   if (mode !== 'occlude' && showEngagementRing) {
-    const rOuter = Math.max(base.widthM, base.depthM) * 0.5 + INCH_TO_M;
+    const rOuter = Math.max(footprint.widthM, footprint.depthM) * 0.5 + INCH_TO_M;
     const ring = new THREE.Mesh(
       new THREE.RingGeometry(rOuter - 0.0018, rOuter, 40),
       new THREE.MeshBasicMaterial({ color: 0xef4444, side: THREE.DoubleSide, transparent: true, opacity: 0.72 }),
@@ -498,7 +546,7 @@ export function createUnitObject(
   }
 
   if (mode !== 'occlude' && showCoherencyRing) {
-    const rOuter = Math.max(base.widthM, base.depthM) * 0.5 + 2 * INCH_TO_M;
+    const rOuter = Math.max(footprint.widthM, footprint.depthM) * 0.5 + 2 * INCH_TO_M;
     const ring = new THREE.Mesh(
       new THREE.RingGeometry(rOuter - 0.0016, rOuter, 48),
       new THREE.MeshBasicMaterial({ color: 0x38bdf8, side: THREE.DoubleSide, transparent: true, opacity: 0.45 }),

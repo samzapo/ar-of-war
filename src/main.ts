@@ -6,8 +6,9 @@ import {
   deleteTerrainPiece,
   deleteUnitAsset,
   renameTerrainPiece,
-  renameUnitAsset,
+  updateUnitAsset,
 } from './data/modelLibrary';
+import { AppPowerLifecycle } from './device/powerManager';
 import { mergeSiteStates, P2pBattleRoom, parseTurnConfigJson, PeerPresence, PeerRole } from './net/p2pRoom';
 import { DinoV2Matcher } from './pose/dinov2Matcher';
 import { executeLocalizationJob } from './pose/miniLocalizer';
@@ -17,10 +18,11 @@ import { computeProceduralSupportPlanes, parseGlbToBoardObject } from './render/
 import {
   getScanCoasterTags,
   OrbitScanView,
-  runOrbitScanReconstruction,
   ScanTargetKind,
   ScanVolume,
 } from './scan/orbitScanner';
+import { BackgroundScanQueue } from './scan/scanQueue';
+import type { ScanWorkerSuccess } from './scan/scanWorker';
 import {
   deleteGlbBlob,
   listGlbHashes,
@@ -35,12 +37,15 @@ import {
 import {
   BoardCameraPose,
   BoardPresetId,
+  buildBaseIdFromConfig,
   CameraIntrinsics,
-  CITADEL_BASES,
-  getBaseSpec,
+  CustomBaseConfig,
+  formatBaseSummary,
   INCH_TO_M,
   LocalizationRequest,
   LocalizationResult,
+  normalizeBaseRotationDeg,
+  parseBaseConfig,
   PlacedUnit,
   SiteState,
   SupportPlane,
@@ -67,7 +72,7 @@ interface OrbitScanSession {
   sectors: Map<number, OrbitScanView>;
   currentSector: number;
   lastCaptureMs: number;
-  reconstructing: boolean;
+  awaitingSwap: boolean;
   prevFrameLuma: Uint8Array | null;
 }
 
@@ -149,10 +154,18 @@ class ArOfWarApp {
   private localState: SiteState;
   private renderer: ArTabletopRenderer;
   private readonly modelViewer = new ModelPreviewViewer(el<HTMLDivElement>('viewer-canvas-wrap'));
+  private readonly scanQueue: BackgroundScanQueue;
+  private readonly powerLifecycle: AppPowerLifecycle;
   private p2p: P2pBattleRoom;
 
   private viewerTarget: { kind: 'unit'; id: string } | { kind: 'terrain'; id: string } | null = null;
+  private newBaseShape: CustomBaseConfig['shape'] = 'none';
+  private viewerBaseShape: CustomBaseConfig['shape'] = 'none';
   private indexingAsset = false;
+  private cameraWasActiveBeforeHide = false;
+  private resumeArAfterViewer = false;
+  private resumeArAfterDrawer = false;
+  private scanSequenceNum = 1;
 
   private viewMode: ViewMode = 'orbit';
   private peerRole: PeerRole = 'player';
@@ -203,6 +216,43 @@ class ArOfWarApp {
       onComputeRequest: (req, peerId) => this.handleIncomingComputeJob(req, peerId),
       onStatusLog: (msg) => this.log(msg),
     });
+
+    // Dedicated background Web Worker scan queue: keeps camera & UI instant while building 3D models.
+    this.scanQueue = new BackgroundScanQueue({
+      onQueueChanged: (pending, activeName) => this.updateBuildQueueBadge(pending, activeName),
+      onJobDone: (result) => this.handleBackgroundScanDone(result),
+      onJobError: (_jobId, name, message) => {
+        this.log(`[Scan Error] "${name}": ${message}`);
+        this.toast(`Background scan "${name}" failed: ${message}`);
+      },
+    });
+
+    // Keep screen awake while foregrounded, and immediately disable camera hardware when backgrounded.
+    this.powerLifecycle = new AppPowerLifecycle({
+      onWakeLockChanged: (active) => {
+        const badge = el<HTMLSpanElement>('badge-wake');
+        badge.classList.toggle('hidden', !active);
+        badge.className = active ? 'pill pill-ok' : 'pill pill-muted hidden';
+        badge.textContent = 'Awake';
+      },
+      onHidden: () => {
+        if (this.cameraStream) {
+          this.cameraWasActiveBeforeHide = true;
+          this.stopCamera();
+          this.videoEl.classList.remove('active');
+          this.clearTagOverlay();
+          this.setTagBadge('Camera Off', 'pill-muted');
+          this.log('App backgrounded — camera hardware disabled.');
+        }
+      },
+      onVisible: () => {
+        if (this.cameraWasActiveBeforeHide && this.viewMode === 'ar' && !this.viewerTarget && !this.resumeArAfterDrawer) {
+          this.cameraWasActiveBeforeHide = false;
+          void this.resumeCameraAfterForeground();
+        }
+      },
+    });
+    this.powerLifecycle.start();
 
     this.populateControls();
     this.bindEvents();
@@ -268,14 +318,81 @@ class ArOfWarApp {
       presetSel.appendChild(opt);
     }
 
-    const baseSel = el<HTMLSelectElement>('select-glb-base');
-    baseSel.innerHTML = '';
-    for (const b of CITADEL_BASES) {
-      const opt = document.createElement('option');
-      opt.value = b.id;
-      opt.textContent = b.label;
-      if (b.id === 'round-32') opt.selected = true;
-      baseSel.appendChild(opt);
+    this.setNewBaseShape('none');
+  }
+
+  private setNewBaseShape(shape: CustomBaseConfig['shape']): void {
+    this.newBaseShape = shape;
+    document.querySelectorAll<HTMLButtonElement>('#new-base-shape-group .seg-btn').forEach((btn) => {
+      btn.classList.toggle('seg-active', btn.dataset.shape === shape);
+    });
+    el<HTMLElement>('new-base-none-hint').classList.toggle('hidden', shape !== 'none');
+    el<HTMLElement>('new-base-circle-fields').classList.toggle('hidden', shape !== 'round');
+    el<HTMLElement>('new-base-ellipse-fields').classList.toggle('hidden', shape !== 'oval');
+    this.updateNewCircleDiamHint();
+  }
+
+  private updateNewCircleDiamHint(): void {
+    const r = Number(el<HTMLInputElement>('input-new-base-radius').value);
+    const validR = Number.isFinite(r) && r > 0 ? r : 16;
+    el<HTMLElement>('new-circle-diam-hint').textContent = `${Math.round(validR * 20) / 10} mm Ø`;
+  }
+
+  private readNewBaseConfig(): { baseId: string; baseRotationDeg: number } {
+    const baseId = buildBaseIdFromConfig({
+      shape: this.newBaseShape,
+      radiusMm: Number(el<HTMLInputElement>('input-new-base-radius').value),
+      ellipseLengthMm: Number(el<HTMLInputElement>('input-new-base-length').value),
+      ellipseWidthMm: Number(el<HTMLInputElement>('input-new-base-width').value),
+    });
+    return { baseId, baseRotationDeg: 0 };
+  }
+
+  private setViewerBaseShape(shape: CustomBaseConfig['shape']): void {
+    this.viewerBaseShape = shape;
+    document.querySelectorAll<HTMLButtonElement>('#viewer-base-shape-group .seg-btn').forEach((btn) => {
+      btn.classList.toggle('seg-active', btn.dataset.shape === shape);
+    });
+    el<HTMLElement>('viewer-base-circle-fields').classList.toggle('hidden', shape !== 'round');
+    el<HTMLElement>('viewer-base-ellipse-fields').classList.toggle('hidden', shape !== 'oval');
+    el<HTMLElement>('viewer-base-rot-fields').classList.toggle('hidden', shape === 'none');
+    this.updateViewerCircleDiamHint();
+  }
+
+  private updateViewerCircleDiamHint(): void {
+    const r = Number(el<HTMLInputElement>('input-viewer-base-radius').value);
+    const validR = Number.isFinite(r) && r > 0 ? r : 16;
+    el<HTMLElement>('viewer-circle-diam-hint').textContent = `${Math.round(validR * 20) / 10} mm Ø`;
+  }
+
+  private readViewerBaseConfig(): { baseId: string; baseRotationDeg: number } {
+    const baseId = buildBaseIdFromConfig({
+      shape: this.viewerBaseShape,
+      radiusMm: Number(el<HTMLInputElement>('input-viewer-base-radius').value),
+      ellipseLengthMm: Number(el<HTMLInputElement>('input-viewer-base-length').value),
+      ellipseWidthMm: Number(el<HTMLInputElement>('input-viewer-base-width').value),
+    });
+    const rotDeg =
+      this.viewerBaseShape === 'none'
+        ? 0
+        : normalizeBaseRotationDeg(Number(el<HTMLInputElement>('input-viewer-base-rot-num').value));
+    return { baseId, baseRotationDeg: rotDeg };
+  }
+
+  private syncDrawerCameraPause(drawerOpen: boolean): void {
+    // On narrow mobile screens the drawer covers the viewport, so turn off the camera while browsing menus!
+    if (window.innerWidth > 768) return;
+    if (drawerOpen) {
+      if (this.cameraStream && this.viewMode === 'ar' && !this.scanSession) {
+        this.resumeArAfterDrawer = true;
+        this.stopCamera();
+        this.videoEl.classList.remove('active');
+        this.clearTagOverlay();
+        this.setTagBadge('Camera Paused', 'pill-muted');
+      }
+    } else if (this.resumeArAfterDrawer && this.viewMode === 'ar' && !this.viewerTarget && !this.scanSession) {
+      this.resumeArAfterDrawer = false;
+      void this.resumeCameraAfterForeground();
     }
   }
 
@@ -283,10 +400,12 @@ class ArOfWarApp {
     // Drawer tabs & toggle.
     const drawer = el<HTMLElement>('drawer');
     el<HTMLButtonElement>('btn-toggle-drawer').addEventListener('click', () => {
-      drawer.classList.toggle('drawer-open');
+      const isOpen = drawer.classList.toggle('drawer-open');
+      this.syncDrawerCameraPause(isOpen);
     });
     el<HTMLButtonElement>('btn-close-drawer').addEventListener('click', () => {
       drawer.classList.remove('drawer-open');
+      this.syncDrawerCameraPause(false);
     });
 
     document.querySelectorAll<HTMLButtonElement>('.tab').forEach((btn) => {
@@ -329,6 +448,9 @@ class ArOfWarApp {
       this.peerRole = (ev.target as HTMLSelectElement).value as PeerRole;
       void this.p2p.updateLocalPresence({ role: this.peerRole });
       if (this.peerRole === 'compute-peer') {
+        if (this.viewMode === 'ar') {
+          void this.setViewMode('orbit');
+        }
         this.toast('Desktop Compute Peer active — ready to process sweeps from phones in this room!');
         this.log('Switched to Desktop Compute Peer role.');
       }
@@ -421,12 +543,13 @@ class ArOfWarApp {
     el<HTMLButtonElement>('btn-print-mini-coaster').addEventListener('click', () => openPrintableScanCoaster('mini'));
     el<HTMLButtonElement>('btn-print-terrain-coaster').addEventListener('click', () => openPrintableScanCoaster('terrain'));
 
-    // Live AR 360-degree Orbit Scanner HUD controls (minimal zero-knob UI).
-    el<HTMLButtonElement>('btn-scan-reconstruct').addEventListener('click', () => void this.finishOrbitReconstruction());
+    // Live AR 360-degree Orbit Scanner HUD controls (minimal zero-knob UI + instant Scan Next).
+    el<HTMLButtonElement>('btn-scan-next').addEventListener('click', () => this.startNextQueuedScan());
+    el<HTMLButtonElement>('btn-scan-reconstruct').addEventListener('click', () => this.enqueueCurrentOrbitScan());
     el<HTMLButtonElement>('btn-scan-print-coaster').addEventListener('click', () => {
       openPrintableScanCoaster(this.scanSession?.kind ?? 'mini');
     });
-    el<HTMLButtonElement>('btn-scan-cancel').addEventListener('click', () => this.closeOrbitScanner());
+    el<HTMLButtonElement>('btn-scan-cancel').addEventListener('click', () => void this.closeOrbitScanner());
 
     el<HTMLButtonElement>('btn-index-templates').addEventListener('click', () => {
       const id = el<HTMLSelectElement>('select-active-asset').value;
@@ -437,12 +560,54 @@ class ArOfWarApp {
       if (id) this.openModelViewer({ kind: 'unit', id });
     });
 
-    // Interactive 3D Model Viewer modal controls.
+    // New-model optional base configuration (None / Circle radius mm / Ellipse L x W mm).
+    document.querySelectorAll<HTMLButtonElement>('#new-base-shape-group .seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const shape = (btn.dataset.shape ?? 'none') as CustomBaseConfig['shape'];
+        this.setNewBaseShape(shape);
+      });
+    });
+    el<HTMLInputElement>('input-new-base-radius').addEventListener('input', () => this.updateNewCircleDiamHint());
+
+    // Interactive 3D Model Viewer / Editor modal controls.
     el<HTMLButtonElement>('btn-viewer-close').addEventListener('click', () => this.closeModelViewer());
     el<HTMLDivElement>('model-viewer-modal').addEventListener('click', (ev) => {
       if (ev.target === el<HTMLDivElement>('model-viewer-modal')) this.closeModelViewer();
     });
-    el<HTMLButtonElement>('btn-viewer-rename').addEventListener('click', () => void this.handleViewerRename());
+    document.querySelectorAll<HTMLButtonElement>('#viewer-base-shape-group .seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const shape = (btn.dataset.shape ?? 'none') as CustomBaseConfig['shape'];
+        this.setViewerBaseShape(shape);
+        this.previewViewerBaseEdits();
+      });
+    });
+    el<HTMLInputElement>('input-viewer-base-radius').addEventListener('input', () => {
+      this.updateViewerCircleDiamHint();
+      this.previewViewerBaseEdits();
+    });
+    el<HTMLInputElement>('input-viewer-base-length').addEventListener('input', () => this.previewViewerBaseEdits());
+    el<HTMLInputElement>('input-viewer-base-width').addEventListener('input', () => this.previewViewerBaseEdits());
+    el<HTMLInputElement>('input-viewer-base-rot-range').addEventListener('input', (ev) => {
+      const deg = normalizeBaseRotationDeg(Number((ev.target as HTMLInputElement).value));
+      el<HTMLInputElement>('input-viewer-base-rot-num').value = String(Math.round(deg));
+      this.modelViewer.pauseAutoRotate();
+      this.previewViewerBaseEdits();
+    });
+    el<HTMLInputElement>('input-viewer-base-rot-num').addEventListener('input', (ev) => {
+      const deg = normalizeBaseRotationDeg(Number((ev.target as HTMLInputElement).value));
+      el<HTMLInputElement>('input-viewer-base-rot-range').value = String(Math.round(deg));
+      this.modelViewer.pauseAutoRotate();
+      this.previewViewerBaseEdits();
+    });
+    el<HTMLButtonElement>('btn-viewer-rot-90').addEventListener('click', () => {
+      const cur = Number(el<HTMLInputElement>('input-viewer-base-rot-num').value) || 0;
+      const next = normalizeBaseRotationDeg(cur + 90);
+      el<HTMLInputElement>('input-viewer-base-rot-num').value = String(Math.round(next));
+      el<HTMLInputElement>('input-viewer-base-rot-range').value = String(Math.round(next));
+      this.modelViewer.pauseAutoRotate();
+      this.previewViewerBaseEdits();
+    });
+    el<HTMLButtonElement>('btn-viewer-save').addEventListener('click', () => void this.handleViewerSave());
     el<HTMLButtonElement>('btn-viewer-index').addEventListener('click', () => {
       if (this.viewerTarget?.kind === 'unit') {
         void this.indexAssetTemplates(this.viewerTarget.id);
@@ -510,6 +675,9 @@ class ArOfWarApp {
       return true;
     } else {
       this.stopCamera();
+      this.cameraWasActiveBeforeHide = false;
+      this.resumeArAfterDrawer = false;
+      this.resumeArAfterViewer = false;
       this.videoEl.classList.remove('active');
       this.clearTagOverlay();
       this.renderer.setViewMode('orbit');
@@ -518,13 +686,27 @@ class ArOfWarApp {
     }
   }
 
+  private async resumeCameraAfterForeground(): Promise<void> {
+    const ok = await this.startCamera();
+    if (ok) {
+      this.videoEl.classList.add('active');
+      this.log('App returned to foreground — camera resumed.');
+    } else {
+      // Mobile Safari may require a tap after waking from lock screen; switch cleanly to Table view.
+      await this.setViewMode('orbit');
+      this.toast('Camera paused while backgrounded — tap Live AR to resume.');
+    }
+  }
+
   private async startCamera(): Promise<boolean> {
     if (!navigator.mediaDevices?.getUserMedia) {
       this.toast('Camera API requires HTTPS (GitHub Pages) or localhost.');
       return false;
     }
+    const isPageHidden = (): boolean => document.visibilityState === 'hidden';
+    if (isPageHidden()) return false;
     try {
-      this.cameraStream = await navigator.mediaDevices.getUserMedia({
+      const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: 'environment' },
           width: { ideal: 1280 },
@@ -532,6 +714,21 @@ class ArOfWarApp {
         },
         audio: false,
       });
+      // Guard against the app being backgrounded or switched out of AR while getUserMedia was pending.
+      if (isPageHidden() || this.viewMode !== 'ar' || this.viewerTarget !== null) {
+        for (const track of stream.getTracks()) track.stop();
+        return false;
+      }
+      this.cameraStream = stream;
+      for (const track of stream.getVideoTracks()) {
+        track.addEventListener('ended', () => {
+          if (this.cameraStream === stream) {
+            this.stopCamera();
+            this.videoEl.classList.remove('active');
+            this.setTagBadge('Camera Off', 'pill-muted');
+          }
+        });
+      }
       this.videoEl.srcObject = this.cameraStream;
       await this.videoEl.play();
       this.trackerFilter.reset();
@@ -923,7 +1120,10 @@ class ArOfWarApp {
         zM: 0,
         yawRad: 0,
         baseId: asset.baseId,
+        baseRotationDeg: asset.baseRotationDeg ?? 0,
         heightM: asset.heightM,
+        footprintWidthM: asset.footprintWidthM,
+        footprintDepthM: asset.footprintDepthM,
         colorHex: asset.colorHex,
         silhouette: asset.silhouette,
         glbHash: asset.glbHash,
@@ -968,10 +1168,19 @@ class ArOfWarApp {
   }
 
   private openModelViewer(target: { kind: 'unit'; id: string } | { kind: 'terrain'; id: string }): void {
+    // Shut down live camera hardware while inspecting models in the 3D viewer modal.
+    if (this.cameraStream) {
+      this.resumeArAfterViewer = this.viewMode === 'ar';
+      this.stopCamera();
+      this.videoEl.classList.remove('active');
+      this.clearTagOverlay();
+    }
+
     const modal = el<HTMLDivElement>('model-viewer-modal');
     const titleEl = el<HTMLElement>('viewer-title');
     const metaEl = el<HTMLDivElement>('viewer-meta');
     const nameInput = el<HTMLInputElement>('input-viewer-name');
+    const baseEditor = el<HTMLDivElement>('viewer-base-editor');
     const indexBtn = el<HTMLButtonElement>('btn-viewer-index');
     const dlBtn = el<HTMLButtonElement>('btn-viewer-download');
     const progEl = el<HTMLDivElement>('viewer-progress');
@@ -982,14 +1191,23 @@ class ArOfWarApp {
       if (!asset) return;
       this.viewerTarget = target;
       modal.classList.remove('hidden');
+      baseEditor.classList.remove('hidden');
+
+      const cfg = parseBaseConfig(asset.baseId, asset.baseRotationDeg ?? 0);
+      el<HTMLInputElement>('input-viewer-base-radius').value = String(cfg.radiusMm);
+      el<HTMLInputElement>('input-viewer-base-length').value = String(cfg.ellipseLengthMm);
+      el<HTMLInputElement>('input-viewer-base-width').value = String(cfg.ellipseWidthMm);
+      el<HTMLInputElement>('input-viewer-base-rot-range').value = String(Math.round(cfg.rotationDeg));
+      el<HTMLInputElement>('input-viewer-base-rot-num').value = String(Math.round(cfg.rotationDeg));
+      this.setViewerBaseShape(cfg.shape);
+
       const glb = asset.glbHash ? this.renderer.getRegisteredGlb(asset.glbHash) : null;
-      const dims = this.modelViewer.showUnitAsset(asset, glb);
-      const base = getBaseSpec(asset.baseId);
-      titleEl.textContent = `Unit Model · ${asset.name}`;
+      const dims = this.modelViewer.showUnitAsset(asset, glb, false);
+      titleEl.textContent = `Edit Unit · ${asset.name}`;
       nameInput.value = asset.name;
       metaEl.textContent =
-        `${base.label} · ${(dims[0] * 1000).toFixed(0)}×${(dims[1] * 1000).toFixed(0)}×${(dims[2] * 1000).toFixed(0)} mm · ` +
-        (asset.templates?.length ? `${asset.templates.length} DINOv2 views indexed` : 'Not DINOv2 indexed yet');
+        `${formatBaseSummary(asset.baseId, asset.baseRotationDeg)} · ${(dims[0] * 1000).toFixed(0)}×${(dims[1] * 1000).toFixed(0)}×${(dims[2] * 1000).toFixed(0)} mm · ` +
+        (asset.templates?.length ? `${asset.templates.length} DINOv2 views` : 'Not DINOv2 indexed');
       indexBtn.classList.remove('hidden');
       dlBtn.classList.toggle('hidden', !asset.glbHash);
     } else {
@@ -997,9 +1215,10 @@ class ArOfWarApp {
       if (!piece) return;
       this.viewerTarget = target;
       modal.classList.remove('hidden');
+      baseEditor.classList.add('hidden');
       const glb = piece.glbHash ? this.renderer.getRegisteredGlb(piece.glbHash) : null;
       const dims = this.modelViewer.showTerrainPiece(piece, this.localState.colorHex, glb);
-      titleEl.textContent = `Terrain Model · ${piece.name}`;
+      titleEl.textContent = `Edit Terrain · ${piece.name}`;
       nameInput.value = piece.name;
       metaEl.textContent =
         `${(dims[0] * 1000).toFixed(0)}×${(dims[1] * 1000).toFixed(0)}×${(dims[2] * 1000).toFixed(0)} mm · ` +
@@ -1009,26 +1228,56 @@ class ArOfWarApp {
     }
   }
 
+  private previewViewerBaseEdits(): void {
+    if (this.viewerTarget?.kind !== 'unit') return;
+    const asset = this.localState.assets.find((a) => a.id === this.viewerTarget!.id);
+    if (!asset) return;
+    const { baseId, baseRotationDeg } = this.readViewerBaseConfig();
+    const previewAsset: UnitAssetMeta = { ...asset, baseId, baseRotationDeg };
+    const glb = asset.glbHash ? this.renderer.getRegisteredGlb(asset.glbHash) : null;
+    const dims = this.modelViewer.showUnitAsset(previewAsset, glb, true);
+    el<HTMLDivElement>('viewer-meta').textContent =
+      `${formatBaseSummary(baseId, baseRotationDeg)} · ${(dims[0] * 1000).toFixed(0)}×${(dims[1] * 1000).toFixed(0)}×${(dims[2] * 1000).toFixed(0)} mm · ` +
+      (asset.templates?.length ? `${asset.templates.length} DINOv2 views` : 'Not DINOv2 indexed');
+  }
+
   private closeModelViewer(): void {
     this.modelViewer.stop();
     this.viewerTarget = null;
     el<HTMLDivElement>('model-viewer-modal').classList.add('hidden');
+    if (this.resumeArAfterViewer && this.viewMode === 'ar' && !this.resumeArAfterDrawer) {
+      this.resumeArAfterViewer = false;
+      void this.resumeCameraAfterForeground();
+    }
   }
 
-  private async handleViewerRename(): Promise<void> {
+  private async handleViewerSave(): Promise<void> {
     if (!this.viewerTarget) return;
     const newName = el<HTMLInputElement>('input-viewer-name').value.trim();
-    if (!newName) return;
 
     if (this.viewerTarget.kind === 'unit') {
-      renameUnitAsset(this.localState, this.viewerTarget.id, newName);
+      const { baseId, baseRotationDeg } = this.readViewerBaseConfig();
+      updateUnitAsset(this.localState, this.viewerTarget.id, {
+        name: newName || undefined,
+        baseId,
+        baseRotationDeg,
+      });
+      const updated = this.localState.assets.find((a) => a.id === this.viewerTarget!.id);
+      await this.commitLocalState();
+      this.syncUiFromState();
+      if (updated) {
+        el<HTMLElement>('viewer-title').textContent = `Edit Unit · ${updated.name}`;
+        this.previewViewerBaseEdits();
+        this.toast(`Saved "${updated.name}" (${formatBaseSummary(updated.baseId, updated.baseRotationDeg)}).`);
+      }
     } else {
+      if (!newName) return;
       renameTerrainPiece(this.localState, this.viewerTarget.id, newName);
+      await this.commitLocalState();
+      this.syncUiFromState();
+      el<HTMLElement>('viewer-title').textContent = `Edit Terrain · ${newName}`;
+      this.toast(`Saved "${newName}".`);
     }
-    await this.commitLocalState();
-    this.syncUiFromState();
-    el<HTMLElement>('viewer-title').textContent = `${this.viewerTarget.kind === 'unit' ? 'Unit' : 'Terrain'} Model · ${newName}`;
-    this.toast(`Renamed to "${newName}".`);
   }
 
   private async handleViewerDownload(): Promise<void> {
@@ -1067,16 +1316,6 @@ class ArOfWarApp {
     }
   }
 
-  private async renameModelPrompt(kind: 'unit' | 'terrain', id: string, currentName: string): Promise<void> {
-    const next = window.prompt(`Rename ${kind} model:`, currentName);
-    if (!next || !next.trim() || next.trim() === currentName) return;
-    if (kind === 'unit') renameUnitAsset(this.localState, id, next.trim());
-    else renameTerrainPiece(this.localState, id, next.trim());
-    await this.commitLocalState();
-    this.syncUiFromState();
-    this.toast(`Renamed to "${next.trim()}".`);
-  }
-
   private async deleteUnitModel(assetId: string): Promise<void> {
     const target = this.localState.assets.find((a) => a.id === assetId);
     const { removed, orphanedGlbHash } = deleteUnitAsset(this.localState, assetId);
@@ -1108,8 +1347,7 @@ class ArOfWarApp {
   private async importMiniGlb(file: File): Promise<void> {
     const buffer = await file.arrayBuffer();
     const hash = await sha256Hex(buffer);
-    const baseId = el<HTMLSelectElement>('select-glb-base').value;
-    const baseSpec = getBaseSpec(baseId);
+    const { baseId, baseRotationDeg } = this.readNewBaseConfig();
 
     const parsed = await parseGlbToBoardObject(buffer);
     const heightM = Math.max(0.022, Math.min(0.25, parsed.sizeM[2] || 0.04));
@@ -1121,10 +1359,13 @@ class ArOfWarApp {
     const cleanName = file.name.replace(/\.(glb|gltf)$/i, '');
     const newAsset: UnitAssetMeta = {
       id: `glb-${hash}`,
-      name: `${cleanName} (${baseSpec.label.split(' ')[0]})`,
+      name: cleanName,
       faction: 'Custom Scan',
       baseId,
+      baseRotationDeg,
       heightM,
+      footprintWidthM: parsed.sizeM[0] || undefined,
+      footprintDepthM: parsed.sizeM[1] || undefined,
       colorHex: this.localState.colorHex,
       silhouette: 'custom-glb',
       glbHash: hash,
@@ -1134,8 +1375,8 @@ class ArOfWarApp {
     await this.commitLocalState();
     this.syncUiFromState();
     el<HTMLSelectElement>('select-active-asset').value = newAsset.id;
-    this.log(`Imported mini GLB "${file.name}" (hash ${hash}, height ${(heightM * 1000).toFixed(0)} mm).`);
-    this.toast(`Imported ${cleanName}! Tap "Place Unit" or "Index DINOv2 Views".`);
+    this.log(`Imported mini GLB "${file.name}" (${formatBaseSummary(baseId, baseRotationDeg)}, height ${(heightM * 1000).toFixed(0)} mm).`);
+    this.toast(`Imported ${cleanName}! Tap "Edit" to tweak base/rotation or "Place Unit".`);
   }
 
   private async importTerrainGlb(file: File): Promise<void> {
@@ -1183,9 +1424,14 @@ class ArOfWarApp {
   }
 
   private async openOrbitScanner(kind: ScanTargetKind): Promise<void> {
+    this.resumeArAfterDrawer = false;
     if (this.viewMode !== 'ar') {
       const ok = await this.setViewMode('ar');
       if (!ok) return;
+    } else if (!this.cameraStream) {
+      const ok = await this.startCamera();
+      if (!ok) return;
+      this.videoEl.classList.add('active');
     }
 
     const preset = getBoardPreset(this.localState.boardPresetId);
@@ -1212,7 +1458,7 @@ class ArOfWarApp {
       sectors: new Map(),
       currentSector: -1,
       lastCaptureMs: 0,
-      reconstructing: false,
+      awaitingSwap: false,
       prevFrameLuma: null,
     };
 
@@ -1221,24 +1467,44 @@ class ArOfWarApp {
     el<HTMLElement>('bottom-bar').classList.add('hidden');
     el<HTMLElement>('scan-hud').classList.remove('hidden');
 
+    this.prepareScanHudForCapture(kind);
+    this.renderScanCompassRing();
+    this.toast('Point at the printed Coaster (or Tag) and slowly orbit 360° — auto-capturing!');
+  }
+
+  private prepareScanHudForCapture(kind: ScanTargetKind): void {
     const title = kind === 'mini' ? 'Scanning Miniature (Auto 360°)' : 'Scanning Terrain (Auto 360°)';
     el<HTMLElement>('scan-hud-title').textContent = title;
     el<HTMLElement>('scan-hud-sub').textContent =
-      'Best: prop/hold phone steady and slowly spin the printed Scan Coaster 360° (or walk slowly around it). Model auto-generates at 12/12.';
+      'Slowly rotate the printed Coaster (or walk around the model). At 12/12 it builds in the background so you can immediately scan the next one.';
     el<HTMLInputElement>('input-scan-name').value =
-      kind === 'mini' ? `Scanned Mini ${this.localState.assets.length + 1}` : `Scanned Terrain ${this.localState.terrain.length + 1}`;
+      kind === 'mini' ? `Scanned Mini ${this.scanSequenceNum}` : `Scanned Terrain ${this.scanSequenceNum}`;
+    el<HTMLButtonElement>('btn-scan-next').classList.add('hidden');
+    el<HTMLButtonElement>('btn-scan-reconstruct').classList.remove('hidden');
     el<HTMLButtonElement>('btn-scan-reconstruct').disabled = true;
-
-    this.renderScanCompassRing();
-    this.toast('Point at the printed Coaster (or Tag) and slowly rotate 360° — auto-capturing!');
   }
 
-  private closeOrbitScanner(): void {
+  private startNextQueuedScan(): void {
+    const sess = this.scanSession;
+    if (!sess) return;
+    sess.sectors.clear();
+    sess.currentSector = -1;
+    sess.lastCaptureMs = 0;
+    sess.awaitingSwap = false;
+    sess.prevFrameLuma = null;
+    this.prepareScanHudForCapture(sess.kind);
+    this.renderScanCompassRing();
+    this.toast(`Scanning "${el<HTMLInputElement>('input-scan-name').value}" — slowly orbit 360°!`);
+  }
+
+  private async closeOrbitScanner(): Promise<void> {
     this.scanSession = null;
     this.renderer.setScanVolumeGuide(null);
     el<HTMLElement>('scan-hud').classList.add('hidden');
     el<HTMLElement>('bottom-bar').classList.remove('hidden');
     this.visualSlam.reset();
+    // Shut down camera hardware immediately whenever the user exits scanning!
+    await this.setViewMode('orbit');
   }
 
   private updateOrbitScanFromPose(
@@ -1250,7 +1516,7 @@ class ArOfWarApp {
     nowMs: number,
   ): void {
     const sess = this.scanSession;
-    if (!sess || sess.reconstructing) return;
+    if (!sess || sess.awaitingSwap) return;
 
     // Low-motion sharpness gate: skip blurry mid-jerk frames!
     const sampleStride = 16;
@@ -1280,8 +1546,6 @@ class ArOfWarApp {
     const sector = Math.floor(azDeg / 30) % 12;
     sess.currentSector = sector;
 
-    // On the 4-tag Coaster, require live multi-tag lock (zero drift, zero lag).
-    // Next to a single board tag, accept live tag lock or tight SLAM lock.
     const poseQualityOk = sess.usingCoaster
       ? hasLiveTagLock && instantPose.reprojErrorPx < 2.2
       : instantPose.reprojErrorPx < 2.2;
@@ -1326,11 +1590,11 @@ class ArOfWarApp {
       this.renderScanCompassRing();
 
       if (sess.sectors.size >= 12) {
-        // Auto-conclude scan & immediately generate the 3D model!
-        void this.finishOrbitReconstruction();
+        // Auto-conclude capture & queue model generation in the background Web Worker!
+        this.enqueueCurrentOrbitScan();
         return;
       }
-      this.toast(`Captured ${sess.sectors.size}/12 angles — keep rotating smoothly...`);
+      this.toast(`Captured ${sess.sectors.size}/12 angles — keep orbiting smoothly...`);
     } else {
       this.renderScanCompassRing();
     }
@@ -1355,7 +1619,7 @@ class ArOfWarApp {
       const y1 = cy + Math.sin(a1) * r;
 
       const captured = sess.sectors.has(s);
-      const isCurr = s === sess.currentSector;
+      const isCurr = !sess.awaitingSwap && s === sess.currentSector;
       const color = captured ? '#22c55e' : isCurr ? '#f5b441' : 'rgba(148,163,184,0.28)';
       parts.push(
         `<path d="M ${x0.toFixed(1)} ${y0.toFixed(1)} A ${r} ${r} 0 0 1 ${x1.toFixed(1)} ${y1.toFixed(1)}" fill="none" stroke="${color}" stroke-width="${isCurr ? 9 : 7}" stroke-linecap="round"/>`,
@@ -1365,135 +1629,160 @@ class ArOfWarApp {
     el<HTMLElement>('scan-ring-count').textContent = `${sess.sectors.size}/12`;
   }
 
-  private async finishOrbitReconstruction(): Promise<void> {
+  /**
+   * Hands captured frames off to the background Web Worker queue immediately and transitions the
+   * scanner into "Swap Model -> Scan Next" so the user can scan an entire army back-to-back!
+   */
+  private enqueueCurrentOrbitScan(): void {
     const sess = this.scanSession;
-    if (!sess || sess.reconstructing) return;
+    if (!sess || sess.awaitingSwap) return;
     const allViews = [...sess.sectors.values()];
     if (allViews.length < 4) {
       this.toast('Need at least 4 angles around the model.');
       return;
     }
 
-    sess.reconstructing = true;
-    el<HTMLButtonElement>('btn-scan-reconstruct').disabled = true;
-    el<HTMLElement>('scan-hud-sub').textContent = 'Building 3D model automatically (calibrating lens, cutting out background, carving mesh)...';
-    this.toast(`All ${allViews.length}/12 views captured! Building 3D model...`);
+    const rawName = el<HTMLInputElement>('input-scan-name').value.trim() || `Scanned ${sess.kind} ${this.scanSequenceNum}`;
+    this.scanSequenceNum++;
+    const preset = getBoardPreset(this.localState.boardPresetId);
+    const tagSpecs = sess.usingCoaster ? getScanCoasterTags(sess.kind) : preset.tags;
+    const { baseId, baseRotationDeg } = this.readNewBaseConfig();
 
-    await new Promise((r) => setTimeout(r, 40));
+    // Pause capture immediately so the old model isn't re-scanned while being swapped off the coaster.
+    sess.awaitingSwap = true;
+    el<HTMLButtonElement>('btn-scan-reconstruct').classList.add('hidden');
+    el<HTMLButtonElement>('btn-scan-next').classList.remove('hidden');
+    el<HTMLElement>('scan-hud-title').textContent = `Queued "${rawName}" in Background!`;
+    el<HTMLElement>('scan-hud-sub').textContent =
+      'Place your next model on the coaster and tap "Swap Model -> Scan Next", or tap "Done" to view models & turn off camera.';
+    el<HTMLInputElement>('input-scan-name').value =
+      sess.kind === 'mini' ? `Scanned Mini ${this.scanSequenceNum}` : `Scanned Terrain ${this.scanSequenceNum}`;
 
-    try {
-      const rawName = el<HTMLInputElement>('input-scan-name').value.trim() || `Scanned ${sess.kind}`;
-      const preset = getBoardPreset(this.localState.boardPresetId);
-      const tagSpecs = sess.usingCoaster ? getScanCoasterTags(sess.kind) : preset.tags;
+    this.scanQueue.enqueue({
+      jobId: `scanjob-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      kind: sess.kind,
+      name: rawName,
+      baseId,
+      baseRotationDeg,
+      usingCoaster: sess.usingCoaster,
+      volume: { ...sess.volume },
+      tagSpecs,
+      views: allViews,
+    });
 
-      const result = await runOrbitScanReconstruction(allViews, sess.volume, sess.kind, rawName, {
-        tagSpecs,
-        onProgress: (msg) => {
-          this.toast(msg);
-          this.log(`[Scan] ${msg}`);
-        },
+    this.log(`Queued "${rawName}" (${allViews.length} views) to background 3D build worker.`);
+    this.toast(`Queued "${rawName}" in background — swap figure & tap Scan Next, or tap Done!`);
+  }
+
+  private updateBuildQueueBadge(pending: number, activeName: string | null): void {
+    const badge = el<HTMLSpanElement>('badge-build-queue');
+    if (pending <= 0) {
+      badge.classList.add('hidden');
+      return;
+    }
+    badge.classList.remove('hidden');
+    badge.textContent = pending > 1 ? `Building (${pending})` : `Building ${activeName ? activeName.slice(0, 12) : '...'}`;
+  }
+
+  private async handleBackgroundScanDone(result: ScanWorkerSuccess): Promise<void> {
+    // Apply auto-calibrated phone camera FOV across the app.
+    this.verticalFovDeg = Math.round(result.calibratedFovDeg);
+    el<HTMLInputElement>('input-fov').value = String(this.verticalFovDeg);
+    el<HTMLElement>('fov-value').textContent = String(this.verticalFovDeg);
+
+    const hash = await sha256Hex(result.glbBuffer);
+    await saveGlbBlob(hash, result.glbBuffer);
+    this.knownGlbHashes.add(hash);
+    await this.renderer.registerGlbBlob(hash, result.glbBuffer);
+
+    const preset = getBoardPreset(this.localState.boardPresetId);
+    const boardCenterX = preset.playOffsetXM + preset.playWidthM * 0.5;
+    const boardCenterY = preset.playOffsetYM + preset.playDepthM * 0.5;
+
+    if (result.kind === 'mini') {
+      const heightM = Math.max(0.02, result.sizeM[2]);
+      const newAsset: UnitAssetMeta = {
+        id: `scan-${hash}`,
+        name: result.name,
+        faction: 'Camera Scan',
+        baseId: result.baseId,
+        baseRotationDeg: result.baseRotationDeg,
+        heightM,
+        footprintWidthM: result.sizeM[0],
+        footprintDepthM: result.sizeM[1],
+        colorHex: this.localState.colorHex,
+        silhouette: 'custom-glb',
+        glbHash: hash,
+      };
+      this.localState.assets.push(newAsset);
+      this.localState.units.push({
+        id: `${this.siteId}-scanned-${Date.now()}`,
+        siteId: this.siteId,
+        assetId: newAsset.id,
+        label: result.name,
+        xM: boardCenterX + ((this.localState.units.length % 5) - 2) * 0.036,
+        yM: boardCenterY,
+        zM: 0,
+        yawRad: 0,
+        baseId: result.baseId,
+        baseRotationDeg: result.baseRotationDeg,
+        heightM,
+        footprintWidthM: result.sizeM[0],
+        footprintDepthM: result.sizeM[1],
+        colorHex: this.localState.colorHex,
+        silhouette: 'custom-glb',
+        glbHash: hash,
+        confidence: 1,
       });
+      await this.commitLocalState();
+      this.syncUiFromState();
+      el<HTMLSelectElement>('select-active-asset').value = newAsset.id;
 
-      // Apply the auto-calibrated camera lens FOV across the app!
-      this.verticalFovDeg = Math.round(result.calibratedFovDeg);
-      el<HTMLInputElement>('input-fov').value = String(this.verticalFovDeg);
-      el<HTMLElement>('fov-value').textContent = String(this.verticalFovDeg);
+      this.log(
+        `Built mini "${result.name}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, ${result.triangleCount} tris, ${(result.sizeM[0] * 1000).toFixed(0)}x${(result.sizeM[1] * 1000).toFixed(0)}x${(heightM * 1000).toFixed(0)} mm).`,
+      );
+      this.toast(`✓ Built "${result.name}" (${(heightM * 1000).toFixed(0)} mm, ${result.elapsedMs} ms) — saved in Models!`);
 
-      const hash = await sha256Hex(result.glbBuffer);
-      await saveGlbBlob(hash, result.glbBuffer);
-      this.knownGlbHashes.add(hash);
-      await this.renderer.registerGlbBlob(hash, result.glbBuffer);
-
-      const boardCenterX = preset.playOffsetXM + preset.playWidthM * 0.5;
-      const boardCenterY = preset.playOffsetYM + preset.playDepthM * 0.5;
-
-      if (sess.kind === 'mini') {
-        const baseId = el<HTMLSelectElement>('select-glb-base').value;
-        const baseSpec = getBaseSpec(baseId);
-        const heightM = Math.max(0.02, result.meshData.sizeM[2]);
-        const newAsset: UnitAssetMeta = {
-          id: `scan-${hash}`,
-          name: `${rawName} (${baseSpec.label.split(' ')[0]})`,
-          faction: 'Camera Scan',
-          baseId,
-          heightM,
-          colorHex: this.localState.colorHex,
-          silhouette: 'custom-glb',
-          glbHash: hash,
-        };
-        this.localState.assets.push(newAsset);
-        // Automatically deploy the freshly scanned mini on the board so the player sees it immediately!
-        this.localState.units.push({
-          id: `${this.siteId}-scanned-${Date.now()}`,
-          siteId: this.siteId,
-          assetId: newAsset.id,
-          label: rawName,
-          xM: boardCenterX,
-          yM: boardCenterY,
-          zM: 0,
-          yawRad: 0,
-          baseId,
-          heightM,
-          colorHex: this.localState.colorHex,
-          silhouette: 'custom-glb',
-          glbHash: hash,
-          confidence: 1,
-        });
-        await this.commitLocalState();
-        this.syncUiFromState();
-        el<HTMLSelectElement>('select-active-asset').value = newAsset.id;
-
-        this.log(
-          `Scanned mini "${rawName}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, ${result.meshData.triangleCount} tris, ${(result.meshData.sizeM[0] * 1000).toFixed(0)}x${(result.meshData.sizeM[1] * 1000).toFixed(0)}x${(heightM * 1000).toFixed(0)} mm).`,
-        );
-        this.closeOrbitScanner();
-        await this.setViewMode('orbit');
+      // If user already closed the scanner and is in Table view, frame the finished model cleanly.
+      if (!this.scanSession && this.viewMode === 'orbit') {
         this.renderer.focusOnPoint(boardCenterX, boardCenterY, heightM * 0.45, Math.max(0.14, heightM * 3.4));
-        this.toast(
-          `3D Mini "${rawName}" ready (${(result.meshData.sizeM[2] * 1000).toFixed(0)} mm tall, ${result.meshData.triangleCount} tris)!`,
-        );
-      } else {
-        const placeX = sess.usingCoaster ? boardCenterX : sess.volume.centerXM;
-        const placeY = sess.usingCoaster ? boardCenterY : sess.volume.centerYM;
-        const shiftedPlanes: SupportPlane[] = result.supportPlanes.map((p) => ({
-          ...p,
-          minXM: p.minXM + placeX,
-          maxXM: p.maxXM + placeX,
-          minYM: p.minYM + placeY,
-          maxYM: p.maxYM + placeY,
-        }));
-        const piece: TerrainPiece = {
-          id: `${this.siteId}-scan-terrain-${Date.now()}`,
-          siteId: this.siteId,
-          name: rawName,
-          xM: placeX,
-          yM: placeY,
-          zM: 0,
-          yawRad: 0,
-          widthM: result.meshData.sizeM[0],
-          depthM: result.meshData.sizeM[1],
-          heightM: result.meshData.sizeM[2],
-          glbHash: hash,
-          kind: 'custom-glb',
-          supportPlanes: shiftedPlanes,
-        };
-        this.localState.terrain.push(piece);
-        await this.commitLocalState();
-        this.syncUiFromState();
-        this.log(
-          `Scanned terrain "${rawName}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, ${result.meshData.triangleCount} tris, ${shiftedPlanes.length} elevated floors).`,
-        );
-        this.closeOrbitScanner();
-        await this.setViewMode('orbit');
-        this.renderer.focusOnPoint(placeX, placeY, result.meshData.sizeM[2] * 0.45, Math.max(0.26, result.meshData.sizeM[2] * 3.2));
-        this.toast(
-          `3D Terrain "${rawName}" ready (${result.meshData.triangleCount} tris, ${shiftedPlanes.length} elevated floors)!`,
-        );
       }
-    } catch (err) {
-      sess.reconstructing = false;
-      el<HTMLButtonElement>('btn-scan-reconstruct').disabled = false;
-      this.toast(`Scan failed: ${err instanceof Error ? err.message : String(err)}`);
+    } else {
+      const placeX = result.usingCoaster ? boardCenterX : result.volume.centerXM;
+      const placeY = result.usingCoaster ? boardCenterY : result.volume.centerYM;
+      const shiftedPlanes: SupportPlane[] = result.supportPlanes.map((p) => ({
+        ...p,
+        minXM: p.minXM + placeX,
+        maxXM: p.maxXM + placeX,
+        minYM: p.minYM + placeY,
+        maxYM: p.maxYM + placeY,
+      }));
+      const piece: TerrainPiece = {
+        id: `${this.siteId}-scan-terrain-${Date.now()}`,
+        siteId: this.siteId,
+        name: result.name,
+        xM: placeX,
+        yM: placeY,
+        zM: 0,
+        yawRad: 0,
+        widthM: result.sizeM[0],
+        depthM: result.sizeM[1],
+        heightM: result.sizeM[2],
+        glbHash: hash,
+        kind: 'custom-glb',
+        supportPlanes: shiftedPlanes,
+      };
+      this.localState.terrain.push(piece);
+      await this.commitLocalState();
+      this.syncUiFromState();
+      this.log(
+        `Built terrain "${result.name}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, ${result.triangleCount} tris, ${shiftedPlanes.length} elevated floors).`,
+      );
+      this.toast(`✓ Built terrain "${result.name}" (${result.elapsedMs} ms, ${shiftedPlanes.length} elevated floors)!`);
+
+      if (!this.scanSession && this.viewMode === 'orbit') {
+        this.renderer.focusOnPoint(placeX, placeY, result.sizeM[2] * 0.45, Math.max(0.26, result.sizeM[2] * 3.2));
+      }
     }
   }
 
@@ -1568,7 +1857,10 @@ class ArOfWarApp {
         zM: pt[2],
         yawRad: 0,
         baseId: asset.baseId,
+        baseRotationDeg: asset.baseRotationDeg ?? 0,
         heightM: asset.heightM,
+        footprintWidthM: asset.footprintWidthM,
+        footprintDepthM: asset.footprintDepthM,
         colorHex: asset.colorHex,
         silhouette: asset.silhouette,
         glbHash: asset.glbHash,
@@ -1766,7 +2058,6 @@ class ArOfWarApp {
       for (const a of this.localState.assets) {
         const li = document.createElement('li');
         li.className = 'model-item';
-        const base = getBaseSpec(a.baseId);
         const idxBadge = a.templates?.length ? `${a.templates.length} DINOv2 views` : 'Not indexed';
         const tagText = a.glbHash ? '3D Scan' : 'Built-in';
 
@@ -1776,20 +2067,15 @@ class ArOfWarApp {
 
         const meta = document.createElement('div');
         meta.className = 'model-item-meta';
-        meta.textContent = `${base.label.split(' ')[0]} base · ${Math.round(a.heightM * 1000)} mm tall · ${idxBadge}`;
+        meta.textContent = `${formatBaseSummary(a.baseId, a.baseRotationDeg)} · ${Math.round(a.heightM * 1000)} mm tall · ${idxBadge}`;
 
         const actions = document.createElement('div');
         actions.className = 'model-item-actions';
 
-        const viewBtn = document.createElement('button');
-        viewBtn.className = 'btn btn-secondary';
-        viewBtn.textContent = 'View';
-        viewBtn.addEventListener('click', () => this.openModelViewer({ kind: 'unit', id: a.id }));
-
-        const renBtn = document.createElement('button');
-        renBtn.className = 'btn btn-secondary';
-        renBtn.textContent = 'Rename';
-        renBtn.addEventListener('click', () => void this.renameModelPrompt('unit', a.id, a.name));
+        const editBtn = document.createElement('button');
+        editBtn.className = 'btn btn-secondary';
+        editBtn.textContent = 'Edit';
+        editBtn.addEventListener('click', () => this.openModelViewer({ kind: 'unit', id: a.id }));
 
         const idxBtn = document.createElement('button');
         idxBtn.className = 'btn btn-secondary';
@@ -1801,13 +2087,13 @@ class ArOfWarApp {
         delBtn.textContent = 'Delete';
         delBtn.addEventListener('click', () => void this.deleteUnitModel(a.id));
 
-        actions.append(viewBtn, renBtn, idxBtn, delBtn);
+        actions.append(editBtn, idxBtn, delBtn);
         li.append(head, meta, actions);
         assetList.appendChild(li);
       }
     }
 
-    // 2. Terrain Library (View, Rename, Delete).
+    // 2. Terrain Library (Edit/View, Delete).
     const terrainList = el<HTMLUListElement>('terrain-library-list');
     el<HTMLElement>('terrain-count').textContent = String(this.localState.terrain.length);
     terrainList.innerHTML = '';
@@ -1830,22 +2116,17 @@ class ArOfWarApp {
         const actions = document.createElement('div');
         actions.className = 'model-item-actions';
 
-        const viewBtn = document.createElement('button');
-        viewBtn.className = 'btn btn-secondary';
-        viewBtn.textContent = 'View';
-        viewBtn.addEventListener('click', () => this.openModelViewer({ kind: 'terrain', id: t.id }));
-
-        const renBtn = document.createElement('button');
-        renBtn.className = 'btn btn-secondary';
-        renBtn.textContent = 'Rename';
-        renBtn.addEventListener('click', () => void this.renameModelPrompt('terrain', t.id, t.name));
+        const editBtn = document.createElement('button');
+        editBtn.className = 'btn btn-secondary';
+        editBtn.textContent = 'Edit';
+        editBtn.addEventListener('click', () => this.openModelViewer({ kind: 'terrain', id: t.id }));
 
         const delBtn = document.createElement('button');
         delBtn.className = 'btn btn-danger';
         delBtn.textContent = 'Delete';
         delBtn.addEventListener('click', () => void this.deleteTerrainModel(t.id));
 
-        actions.append(viewBtn, renBtn, delBtn);
+        actions.append(editBtn, delBtn);
         li.append(head, meta, actions);
         terrainList.appendChild(li);
       }

@@ -2,7 +2,7 @@ import { getBoardPreset } from '../board/boardConfig';
 import {
   BoardCameraPose,
   CameraIntrinsics,
-  getBaseSpec,
+  getEffectiveFootprintM,
   LocalizationRequest,
   LocalizationResult,
   PlacedUnit,
@@ -590,7 +590,7 @@ export async function executeLocalizationJob(
       matchedAsset = matchAssetByGeometry(req.candidateAssets, det.estimatedDiameterM, det.estimatedHeightM);
     }
 
-    const baseId = matchedAsset?.baseId ?? snapToNearestCitadelBaseId(det.estimatedDiameterM);
+    const baseId = matchedAsset?.baseId ?? `circle-r${Math.max(5, Math.round(det.estimatedDiameterM * 500))}`;
     units.push({
       id: `${req.siteId}-scan-${Date.now()}-${i}`,
       siteId: req.siteId,
@@ -601,7 +601,10 @@ export async function executeLocalizationJob(
       zM: det.zM,
       yawRad,
       baseId,
+      baseRotationDeg: matchedAsset?.baseRotationDeg ?? 0,
       heightM: matchedAsset?.heightM ?? det.estimatedHeightM,
+      footprintWidthM: matchedAsset?.footprintWidthM ?? det.estimatedDiameterM,
+      footprintDepthM: matchedAsset?.footprintDepthM ?? det.estimatedDiameterM,
       colorHex: matchedAsset?.colorHex ?? '#3b82f6',
       silhouette: matchedAsset?.silhouette ?? 'marine',
       glbHash: matchedAsset?.glbHash,
@@ -632,25 +635,14 @@ function matchAssetByGeometry(
   let best: UnitAssetMeta | undefined;
   let bestErr = Infinity;
   for (const a of assets) {
-    const b = getBaseSpec(a.baseId);
-    const nomD = 0.5 * (b.widthM + b.depthM);
-    const err = Math.abs(nomD - diamM) * 2 + Math.abs(a.heightM - heightM);
+    const footprint = getEffectiveFootprintM(a);
+    const err = Math.abs(footprint.nominalDiamM - diamM) * 2 + Math.abs(a.heightM - heightM);
     if (err < bestErr) {
       bestErr = err;
       best = a;
     }
   }
   return best;
-}
-
-function snapToNearestCitadelBaseId(diamM: number): string {
-  if (diamM < 0.027) return 'round-25';
-  if (diamM < 0.030) return 'round-28.5';
-  if (diamM < 0.036) return 'round-32';
-  if (diamM < 0.045) return 'round-40';
-  if (diamM < 0.055) return 'round-50';
-  if (diamM < 0.072) return 'round-60';
-  return 'round-80';
 }
 
 function extractBestMiniCrops(

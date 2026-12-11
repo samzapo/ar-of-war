@@ -8,19 +8,43 @@ export type BoardPresetId =
   | 'classic-46x70'
   | 'desk-test-letter';
 
-export type BaseShape = 'round' | 'oval' | 'hull';
+export type BaseShape = 'none' | 'round' | 'oval' | 'hull';
 
 export interface CitadelBaseSpec {
   id: string;
   label: string;
   shape: BaseShape;
-  /** Width along X in meters (diameter for round bases). */
+  /** Width along X in meters (diameter = 2 * radius for round bases; 0 for 'none'). */
   widthM: number;
-  /** Depth along Y in meters (diameter for round bases). */
+  /** Depth along Y in meters (diameter = 2 * radius for round bases; 0 for 'none'). */
   depthM: number;
+  /** Optional base rotation around Z relative to the model (degrees, 0..360). */
+  rotationDeg?: number;
 }
 
+export interface CustomBaseConfig {
+  shape: 'none' | 'round' | 'oval';
+  /** Circle radius in mm (used when shape === 'round'). */
+  radiusMm: number;
+  /** Ellipse length along local X in mm (used when shape === 'oval'). */
+  ellipseLengthMm: number;
+  /** Ellipse width along local Y in mm (used when shape === 'oval'). */
+  ellipseWidthMm: number;
+  /** Rotation of the base around Z relative to the model in degrees [0, 360). */
+  rotationDeg: number;
+}
+
+export const NO_BASE_SPEC: CitadelBaseSpec = {
+  id: 'none',
+  label: 'No Base',
+  shape: 'none',
+  widthM: 0,
+  depthM: 0,
+  rotationDeg: 0,
+};
+
 export const CITADEL_BASES: readonly CitadelBaseSpec[] = [
+  NO_BASE_SPEC,
   { id: 'round-25', label: '25 mm Round (Infantry)', shape: 'round', widthM: 0.025, depthM: 0.025 },
   { id: 'round-28.5', label: '28.5 mm Round (Troops)', shape: 'round', widthM: 0.0285, depthM: 0.0285 },
   { id: 'round-32', label: '32 mm Round (Space Marine)', shape: 'round', widthM: 0.032, depthM: 0.032 },
@@ -38,8 +62,158 @@ export const CITADEL_BASES: readonly CitadelBaseSpec[] = [
   { id: 'hull-landraider', label: 'Land Raider Hull (170x115 mm)', shape: 'hull', widthM: 0.17, depthM: 0.115 },
 ];
 
-export function getBaseSpec(baseId: string): CitadelBaseSpec {
-  return CITADEL_BASES.find((b) => b.id === baseId) ?? CITADEL_BASES[2];
+function fmtMm(mm: number): string {
+  const rounded = Math.round(mm * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+export function normalizeBaseRotationDeg(deg: number): number {
+  if (!Number.isFinite(deg)) return 0;
+  const mod = ((deg % 360) + 360) % 360;
+  return Math.round(mod * 10) / 10;
+}
+
+/** Encodes a user-configured base (none, circle by radius mm, or ellipse L x W mm) into a portable baseId string. */
+export function buildBaseIdFromConfig(cfg: Pick<CustomBaseConfig, 'shape' | 'radiusMm' | 'ellipseLengthMm' | 'ellipseWidthMm'>): string {
+  if (cfg.shape === 'none') return 'none';
+  if (cfg.shape === 'round') {
+    const r = Math.max(1, Math.min(250, Number.isFinite(cfg.radiusMm) ? cfg.radiusMm : 16));
+    return `circle-r${fmtMm(r)}`;
+  }
+  const len = Math.max(2, Math.min(500, Number.isFinite(cfg.ellipseLengthMm) ? cfg.ellipseLengthMm : 75));
+  const wid = Math.max(2, Math.min(500, Number.isFinite(cfg.ellipseWidthMm) ? cfg.ellipseWidthMm : 42));
+  return `ellipse-${fmtMm(len)}x${fmtMm(wid)}`;
+}
+
+/**
+ * Resolves any baseId — `'none'`, custom `'circle-r<R>'`, custom `'ellipse-<L>x<W>'`,
+ * arbitrary `'round-<D>'` / `'oval-<L>x<W>'`, or legacy preset IDs — into metric dimensions.
+ */
+export function getBaseSpec(baseId: string, rotationDeg = 0): CitadelBaseSpec {
+  const rot = normalizeBaseRotationDeg(rotationDeg);
+  if (!baseId || baseId === 'none') {
+    return { ...NO_BASE_SPEC, rotationDeg: 0 };
+  }
+
+  const preset = CITADEL_BASES.find((b) => b.id === baseId);
+  if (preset) {
+    return { ...preset, rotationDeg: preset.shape === 'none' ? 0 : rot };
+  }
+
+  const circleMatch = /^circle-r(\d+(?:\.\d+)?)$/.exec(baseId);
+  if (circleMatch) {
+    const radiusMm = Math.max(1, Math.min(250, Number(circleMatch[1])));
+    const diamM = (radiusMm * 2) * MM_TO_M;
+    return {
+      id: `circle-r${fmtMm(radiusMm)}`,
+      label: `Circle r=${fmtMm(radiusMm)} mm (${fmtMm(radiusMm * 2)} mm Ø)`,
+      shape: 'round',
+      widthM: diamM,
+      depthM: diamM,
+      rotationDeg: rot,
+    };
+  }
+
+  const roundMatch = /^round-(\d+(?:\.\d+)?)$/.exec(baseId);
+  if (roundMatch) {
+    const diamMm = Math.max(2, Math.min(500, Number(roundMatch[1])));
+    const diamM = diamMm * MM_TO_M;
+    return {
+      id: `round-${fmtMm(diamMm)}`,
+      label: `Circle r=${fmtMm(diamMm / 2)} mm (${fmtMm(diamMm)} mm Ø)`,
+      shape: 'round',
+      widthM: diamM,
+      depthM: diamM,
+      rotationDeg: rot,
+    };
+  }
+
+  const ellipseMatch = /^(?:ellipse|oval)-(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)$/.exec(baseId);
+  if (ellipseMatch) {
+    const lenMm = Math.max(2, Math.min(500, Number(ellipseMatch[1])));
+    const widMm = Math.max(2, Math.min(500, Number(ellipseMatch[2])));
+    return {
+      id: `ellipse-${fmtMm(lenMm)}x${fmtMm(widMm)}`,
+      label: `Ellipse ${fmtMm(lenMm)}×${fmtMm(widMm)} mm`,
+      shape: 'oval',
+      widthM: lenMm * MM_TO_M,
+      depthM: widMm * MM_TO_M,
+      rotationDeg: rot,
+    };
+  }
+
+  return { ...NO_BASE_SPEC, rotationDeg: 0 };
+}
+
+/** Converts any stored baseId + rotation into editable form values (radius in mm for circles, L x W mm for ellipses). */
+export function parseBaseConfig(baseId: string, rotationDeg = 0): CustomBaseConfig {
+  const spec = getBaseSpec(baseId, rotationDeg);
+  if (spec.shape === 'none') {
+    return {
+      shape: 'none',
+      radiusMm: 16,
+      ellipseLengthMm: 75,
+      ellipseWidthMm: 42,
+      rotationDeg: 0,
+    };
+  }
+  if (spec.shape === 'round') {
+    const rMm = Math.round(((spec.widthM * 1000) / 2) * 10) / 10;
+    return {
+      shape: 'round',
+      radiusMm: Math.max(1, rMm),
+      ellipseLengthMm: 75,
+      ellipseWidthMm: 42,
+      rotationDeg: normalizeBaseRotationDeg(rotationDeg),
+    };
+  }
+  // Both 'oval' and legacy 'hull' expose exact L x W mm dimensions in the custom editor.
+  return {
+    shape: 'oval',
+    radiusMm: Math.max(1, Math.round(((Math.max(spec.widthM, spec.depthM) * 1000) / 2) * 10) / 10),
+    ellipseLengthMm: Math.max(2, Math.round(spec.widthM * 1000 * 10) / 10),
+    ellipseWidthMm: Math.max(2, Math.round(spec.depthM * 1000 * 10) / 10),
+    rotationDeg: normalizeBaseRotationDeg(rotationDeg),
+  };
+}
+
+export function formatBaseSummary(baseId: string, rotationDeg = 0): string {
+  const spec = getBaseSpec(baseId, rotationDeg);
+  if (spec.shape === 'none') return 'No base';
+  const rot = normalizeBaseRotationDeg(rotationDeg);
+  const rotSuffix = rot > 0.05 ? ` · ${fmtMm(rot)}°` : '';
+  if (spec.shape === 'round') {
+    const rMm = (spec.widthM * 1000) / 2;
+    return `Circle r=${fmtMm(rMm)} mm${rotSuffix}`;
+  }
+  if (spec.shape === 'oval') {
+    return `Ellipse ${fmtMm(spec.widthM * 1000)}×${fmtMm(spec.depthM * 1000)} mm${rotSuffix}`;
+  }
+  return `${fmtMm(spec.widthM * 1000)}×${fmtMm(spec.depthM * 1000)} mm Hull${rotSuffix}`;
+}
+
+/**
+ * Returns the effective horizontal footprint of a unit (meters) for localization matching,
+ * silhouette scaling, and engagement/coherency rings—even when the unit has no base (`shape === 'none'`).
+ */
+export function getEffectiveFootprintM(item: {
+  baseId: string;
+  heightM: number;
+  footprintWidthM?: number;
+  footprintDepthM?: number;
+}): { widthM: number; depthM: number; nominalDiamM: number } {
+  const base = getBaseSpec(item.baseId);
+  if (base.shape !== 'none' && base.widthM > 0 && base.depthM > 0) {
+    return {
+      widthM: base.widthM,
+      depthM: base.depthM,
+      nominalDiamM: 0.5 * (base.widthM + base.depthM),
+    };
+  }
+  const fallback = Math.max(0.024, item.heightM * 0.55);
+  const w = item.footprintWidthM && item.footprintWidthM > 0.004 ? item.footprintWidthM : fallback;
+  const d = item.footprintDepthM && item.footprintDepthM > 0.004 ? item.footprintDepthM : w;
+  return { widthM: w, depthM: d, nominalDiamM: 0.5 * (w + d) };
 }
 
 export interface BoardTagSpec {
@@ -121,7 +295,12 @@ export interface UnitAssetMeta {
   name: string;
   faction: string;
   baseId: string;
+  /** Optional base rotation around Z relative to the model (degrees, 0..360). */
+  baseRotationDeg?: number;
   heightM: number;
+  /** Measured X/Y mesh extents in meters (used when baseId === 'none' for matching & rings). */
+  footprintWidthM?: number;
+  footprintDepthM?: number;
   colorHex: string;
   /** Procedural silhouette style if no custom .glb scan is provided. */
   silhouette: 'marine' | 'terminator' | 'dreadnought' | 'tank' | 'monster' | 'custom-glb';
@@ -142,7 +321,11 @@ export interface PlacedUnit {
   /** Facing direction in radians (0 = +X, pi/2 = +Y). */
   yawRad: number;
   baseId: string;
+  /** Optional base rotation around Z relative to the model (degrees, 0..360). */
+  baseRotationDeg?: number;
   heightM: number;
+  footprintWidthM?: number;
+  footprintDepthM?: number;
   colorHex: string;
   silhouette: UnitAssetMeta['silhouette'];
   glbHash?: string;

@@ -1,4 +1,4 @@
-import { getBaseSpec, TemplateViewEmbedding, UnitAssetMeta } from '../types/game';
+import { getEffectiveFootprintM, TemplateViewEmbedding, UnitAssetMeta } from '../types/game';
 
 type FeatureExtractorFn = (
   input: unknown,
@@ -109,8 +109,8 @@ export class DinoV2Matcher {
     let bestScore = -Infinity;
 
     for (const asset of candidates) {
-      const base = getBaseSpec(asset.baseId);
-      const nominalDiam = 0.5 * (base.widthM + base.depthM);
+      const footprint = getEffectiveFootprintM(asset);
+      const nominalDiam = footprint.nominalDiamM;
       const sizePenalty =
         Math.abs(measuredBaseDiamM - nominalDiam) * 8.0 +
         Math.abs(measuredHeightM - asset.heightM) * 4.5;

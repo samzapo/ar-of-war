@@ -60,7 +60,11 @@ export class ModelPreviewViewer {
     });
   }
 
-  showUnitAsset(asset: UnitAssetMeta, glbScene?: THREE.Object3D | null): [number, number, number] {
+  showUnitAsset(
+    asset: UnitAssetMeta,
+    glbScene?: THREE.Object3D | null,
+    preserveCamera = false,
+  ): [number, number, number] {
     const preview: PlacedUnit = {
       id: 'viewer-unit',
       siteId: 'viewer',
@@ -71,14 +75,21 @@ export class ModelPreviewViewer {
       zM: 0,
       yawRad: 0,
       baseId: asset.baseId,
+      baseRotationDeg: asset.baseRotationDeg ?? 0,
       heightM: asset.heightM,
+      footprintWidthM: asset.footprintWidthM,
+      footprintDepthM: asset.footprintDepthM,
       colorHex: asset.colorHex,
       silhouette: asset.silhouette,
       glbHash: asset.glbHash,
       confidence: 1,
     };
     const obj = createUnitObject(preview, 'solid', false, false, glbScene);
-    return this.mountSubject(obj);
+    return this.mountSubject(obj, preserveCamera);
+  }
+
+  pauseAutoRotate(): void {
+    this.autoRotate = false;
   }
 
   showTerrainPiece(
@@ -88,10 +99,10 @@ export class ModelPreviewViewer {
   ): [number, number, number] {
     const centered: TerrainPiece = { ...piece, xM: 0, yM: 0, zM: 0, yawRad: 0 };
     const obj = createTerrainObject(centered, siteColorHex, 'solid', glbScene);
-    return this.mountSubject(obj);
+    return this.mountSubject(obj, false);
   }
 
-  private mountSubject(obj: THREE.Object3D): [number, number, number] {
+  private mountSubject(obj: THREE.Object3D, preserveCamera: boolean): [number, number, number] {
     this.ensureRenderer();
     this.resize();
     while (this.subjectGroup.children.length > 0) {
@@ -106,12 +117,14 @@ export class ModelPreviewViewer {
     box.getSize(size);
     box.getCenter(center);
 
-    const maxDim = Math.max(size.x, size.y, size.z, 0.035);
-    const dist = maxDim * 2.4;
-    this.camera.position.set(center.x + dist * 0.72, center.y - dist * 0.78, center.z + dist * 0.52);
-    this.controls!.target.set(center.x, center.y, Math.max(0.01, center.z));
-    this.controls!.update();
-    this.autoRotate = true;
+    if (!preserveCamera) {
+      const maxDim = Math.max(size.x, size.y, size.z, 0.035);
+      const dist = maxDim * 2.4;
+      this.camera.position.set(center.x + dist * 0.72, center.y - dist * 0.78, center.z + dist * 0.52);
+      this.controls!.target.set(center.x, center.y, Math.max(0.01, center.z));
+      this.controls!.update();
+      this.autoRotate = true;
+    }
     this.startLoop();
 
     return [size.x, size.y, size.z];

@@ -1,6 +1,4 @@
-import * as THREE from 'three';
-import { extractSupportPlanesFromMesh } from '../render/models';
-import { BoardCameraPose, BoardTagSpec, CameraIntrinsics, SupportPlane } from '../types/game';
+import { BoardCameraPose, BoardTagSpec, CameraIntrinsics, INCH_TO_M, SupportPlane } from '../types/game';
 import { DetectedAprilTag } from '../vision/apriltagDetector';
 import {
   estimateCameraIntrinsics,
@@ -716,21 +714,77 @@ export function reconstructMeshDataFromOrbitViews(
   };
 }
 
-/** Builds a Three.js Mesh from ReconstructedMeshData (in Board Z-up coordinates). */
-export function buildThreeMeshFromScan(meshData: ReconstructedMeshData): THREE.Mesh {
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(meshData.positions, 3));
-  geo.setAttribute('normal', new THREE.BufferAttribute(meshData.normals, 3));
-  geo.setAttribute('color', new THREE.BufferAttribute(meshData.colors, 3));
-  geo.setIndex(new THREE.BufferAttribute(meshData.indices, 1));
-  geo.computeBoundingSphere();
+/**
+ * Pure-math extraction of elevated horizontal walkable support planes (e.g., 2nd-story ruin floors)
+ * directly from indexed Z-up mesh buffers—safe inside Web Workers with zero Three.js dependency.
+ */
+export function extractSupportPlanesFromMeshData(
+  meshData: ReconstructedMeshData,
+  idPrefix: string,
+  minAreaM2 = 0.0012,
+): SupportPlane[] {
+  const { positions, indices } = meshData;
+  const bands = new Map<
+    number,
+    { zSum: number; area: number; minX: number; maxX: number; minY: number; maxY: number }
+  >();
 
-  const mat = new THREE.MeshStandardMaterial({
-    vertexColors: true,
-    roughness: 0.72,
-    metalness: 0.14,
-  });
-  return new THREE.Mesh(geo, mat);
+  for (let i = 0; i < indices.length; i += 3) {
+    const ia = indices[i] * 3;
+    const ib = indices[i + 1] * 3;
+    const ic = indices[i + 2] * 3;
+
+    const ax = positions[ia], ay = positions[ia + 1], az = positions[ia + 2];
+    const bx = positions[ib], by = positions[ib + 1], bz = positions[ib + 2];
+    const cx = positions[ic], cy = positions[ic + 1], cz = positions[ic + 2];
+
+    const abx = bx - ax, aby = by - ay, abz = bz - az;
+    const acx = cx - ax, acy = cy - ay, acz = cz - az;
+    const nx = aby * acz - abz * acy;
+    const ny = abz * acx - abx * acz;
+    const nz = abx * acy - aby * acx;
+    const twoArea = Math.hypot(nx, ny, nz);
+    if (twoArea < 1e-8 || nz / twoArea < 0.9) continue;
+
+    const zMean = (az + bz + cz) / 3;
+    if (zMean < 0.015) continue;
+
+    const bin = Math.round(zMean / 0.012);
+    const area = twoArea * 0.5;
+    const minX = Math.min(ax, bx, cx);
+    const maxX = Math.max(ax, bx, cx);
+    const minY = Math.min(ay, by, cy);
+    const maxY = Math.max(ay, by, cy);
+
+    const cur = bands.get(bin);
+    if (!cur) {
+      bands.set(bin, { zSum: zMean * area, area, minX, maxX, minY, maxY });
+    } else {
+      cur.zSum += zMean * area;
+      cur.area += area;
+      cur.minX = Math.min(cur.minX, minX);
+      cur.maxX = Math.max(cur.maxX, maxX);
+      cur.minY = Math.min(cur.minY, minY);
+      cur.maxY = Math.max(cur.maxY, maxY);
+    }
+  }
+
+  const planes: SupportPlane[] = [];
+  let idx = 0;
+  for (const b of bands.values()) {
+    if (b.area < minAreaM2) continue;
+    const zAvg = b.zSum / b.area;
+    planes.push({
+      id: `${idPrefix}-layer-${idx++}`,
+      zM: zAvg,
+      minXM: b.minX,
+      maxXM: b.maxX,
+      minYM: b.minY,
+      maxYM: b.maxY,
+      label: `Elevated Surface (${(zAvg / INCH_TO_M).toFixed(1)}")`,
+    });
+  }
+  return planes.sort((a, b) => a.zM - b.zM);
 }
 
 /**
@@ -868,11 +922,7 @@ export async function exportScanToGlb(
   meshData: ReconstructedMeshData,
   name = 'scanned-asset',
 ): Promise<{ glbBuffer: ArrayBuffer; supportPlanes: SupportPlane[] }> {
-  const boardMesh = buildThreeMeshFromScan(meshData);
-  boardMesh.name = name;
-  const supportPlanes = extractSupportPlanesFromMesh(boardMesh, `scan-${name}`);
-  boardMesh.geometry.dispose();
-
+  const supportPlanes = extractSupportPlanesFromMeshData(meshData, `scan-${name}`);
   const glbBuffer = encodeScanToGlbBinary(meshData, name);
   return { glbBuffer, supportPlanes };
 }

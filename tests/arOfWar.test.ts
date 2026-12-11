@@ -7,19 +7,35 @@ import {
   deleteUnitAsset,
   renameTerrainPiece,
   renameUnitAsset,
+  updateUnitAsset,
 } from '../src/data/modelLibrary';
+import { AppPowerLifecycle } from '../src/device/powerManager';
 import { mergeSiteStates } from '../src/net/p2pRoom';
 import { BinaryMaskFrame, localizeMinisFromMasks } from '../src/pose/miniLocalizer';
-import { parseGlbToBoardObject } from '../src/render/models';
+import { createUnitObject, parseGlbToBoardObject } from '../src/render/models';
 import {
   autoCalibrateViewsFromTags,
   exportScanToGlb,
+  extractSupportPlanesFromMeshData,
   getScanCoasterTags,
   OrbitScanView,
   reconstructMeshDataFromOrbitViews,
   ScanVolume,
 } from '../src/scan/orbitScanner';
-import { BoardCameraPose, CameraIntrinsics, SiteState, SupportPlane } from '../src/types/game';
+import { BackgroundScanQueue } from '../src/scan/scanQueue';
+import type { ScanWorkerSuccess } from '../src/scan/scanWorker';
+import {
+  BoardCameraPose,
+  buildBaseIdFromConfig,
+  CameraIntrinsics,
+  formatBaseSummary,
+  getBaseSpec,
+  getEffectiveFootprintM,
+  parseBaseConfig,
+  PlacedUnit,
+  SiteState,
+  SupportPlane,
+} from '../src/types/game';
 import { detectAprilTags36h11, DetectedAprilTag } from '../src/vision/apriltagDetector';
 import {
   Correspondence2D3D,
@@ -756,5 +772,341 @@ describe('Model library rename, delete, and GLB orphan cleanup', () => {
     // Once a2 is also deleted, hash-shared becomes orphaned and safe to reclaim.
     const del2 = deleteUnitAsset(state, 'a2');
     expect(del2.orphanedGlbHash).toBe('hash-shared');
+  });
+
+  it('supports no base, arbitrary circle radius mm, arbitrary ellipse L x W mm, and base Z-rotation', () => {
+    // 1. No base
+    const noneId = buildBaseIdFromConfig({ shape: 'none', radiusMm: 16, ellipseLengthMm: 75, ellipseWidthMm: 42 });
+    expect(noneId).toBe('none');
+    const noneSpec = getBaseSpec(noneId, 90);
+    expect(noneSpec.shape).toBe('none');
+    expect(noneSpec.widthM).toBe(0);
+    expect(noneSpec.depthM).toBe(0);
+    expect(formatBaseSummary(noneId, 90)).toBe('No base');
+
+    // 2. Arbitrary circle radius in mm (e.g. r = 22.5 mm -> 45 mm diameter)
+    const circleId = buildBaseIdFromConfig({ shape: 'round', radiusMm: 22.5, ellipseLengthMm: 75, ellipseWidthMm: 42 });
+    expect(circleId).toBe('circle-r22.5');
+    const circleSpec = getBaseSpec(circleId, 45);
+    expect(circleSpec.shape).toBe('round');
+    expect(circleSpec.widthM).toBeCloseTo(0.045, 5);
+    expect(circleSpec.depthM).toBeCloseTo(0.045, 5);
+    expect(parseBaseConfig(circleId, 45)).toMatchObject({ shape: 'round', radiusMm: 22.5, rotationDeg: 45 });
+
+    // 3. Arbitrary ellipse L x W in mm + rotation
+    const ellipseId = buildBaseIdFromConfig({ shape: 'oval', radiusMm: 16, ellipseLengthMm: 120, ellipseWidthMm: 65 });
+    expect(ellipseId).toBe('ellipse-120x65');
+    const ellipseSpec = getBaseSpec(ellipseId, 135);
+    expect(ellipseSpec.shape).toBe('oval');
+    expect(ellipseSpec.widthM).toBeCloseTo(0.12, 5);
+    expect(ellipseSpec.depthM).toBeCloseTo(0.065, 5);
+    expect(ellipseSpec.rotationDeg).toBe(135);
+    expect(formatBaseSummary(ellipseId, 135)).toBe('Ellipse 120×65 mm · 135°');
+
+    // 4. Legacy preset compatibility (32 mm round -> r = 16 mm)
+    expect(parseBaseConfig('round-32', 0)).toMatchObject({ shape: 'round', radiusMm: 16, rotationDeg: 0 });
+
+    // 5. Effective footprint works cleanly even with No Base
+    const fp = getEffectiveFootprintM({ baseId: 'none', heightM: 0.04, footprintWidthM: 0.036, footprintDepthM: 0.028 });
+    expect(fp.widthM).toBeCloseTo(0.036, 5);
+    expect(fp.depthM).toBeCloseTo(0.028, 5);
+
+    // 6. Three.js createUnitObject omits base mesh for 'none' and rotates 'unit-base' purely around Z for ellipses
+    const baseUnit: PlacedUnit = {
+      id: 'u-test',
+      siteId: 's1',
+      assetId: 'a-test',
+      label: 'Outrider',
+      xM: 0,
+      yM: 0,
+      zM: 0,
+      yawRad: 0,
+      baseId: 'none',
+      baseRotationDeg: 0,
+      heightM: 0.05,
+      footprintWidthM: 0.04,
+      footprintDepthM: 0.03,
+      colorHex: '#3b82f6',
+      silhouette: 'marine',
+      confidence: 1,
+    };
+    const noBaseObj = createUnitObject(baseUnit, 'solid', true, true, null);
+    expect(noBaseObj.getObjectByName('unit-base')).toBeUndefined();
+
+    const rotEllipseObj = createUnitObject(
+      { ...baseUnit, baseId: ellipseId, baseRotationDeg: 90 },
+      'solid',
+      false,
+      false,
+      null,
+    );
+    const baseGroup = rotEllipseObj.getObjectByName('unit-base');
+    expect(baseGroup).toBeDefined();
+    expect(baseGroup!.rotation.z).toBeCloseTo(Math.PI / 2, 5);
+    expect(baseGroup!.rotation.x).toBe(0);
+    expect(baseGroup!.rotation.y).toBe(0);
+
+    // 7. updateUnitAsset updates both library asset and placed units on board
+    const state: SiteState = {
+      siteId: 's1',
+      siteName: 'Table',
+      colorHex: '#3b82f6',
+      boardPresetId: 'strike-force-1tag-slam',
+      assets: [
+        {
+          id: 'a-test',
+          name: 'Scanned Mini 1',
+          faction: 'Camera Scan',
+          baseId: 'none',
+          heightM: 0.05,
+          colorHex: '#3b82f6',
+          silhouette: 'custom-glb',
+        },
+      ],
+      units: [{ ...baseUnit }],
+      terrain: [],
+      updatedAt: 1,
+    };
+    expect(updateUnitAsset(state, 'a-test', { name: 'Biker Captain', baseId: ellipseId, baseRotationDeg: 120 })).toBe(true);
+    expect(state.assets[0].name).toBe('Biker Captain');
+    expect(state.assets[0].baseId).toBe(ellipseId);
+    expect(state.assets[0].baseRotationDeg).toBe(120);
+    expect(state.units[0].baseId).toBe(ellipseId);
+    expect(state.units[0].baseRotationDeg).toBe(120);
+
+    // Switching back to 'none' resets baseRotationDeg to 0.
+    expect(updateUnitAsset(state, 'a-test', { baseId: 'none', baseRotationDeg: 45 })).toBe(true);
+    expect(state.assets[0].baseRotationDeg).toBe(0);
+    expect(state.units[0].baseRotationDeg).toBe(0);
+  });
+});
+
+describe('Background scan queue, pure-math support planes, and wake-lock lifecycle', () => {
+  it('extracts elevated horizontal support planes from raw mesh data without Three.js', () => {
+    // Two upward-facing triangles forming a 60 x 60 mm 2nd-story floor at z = 65 mm.
+    const positions = new Float32Array([
+      -0.03, -0.03, 0.065,
+      0.03, -0.03, 0.065,
+      0.03, 0.03, 0.065,
+      -0.03, 0.03, 0.065,
+    ]);
+    const indices = new Uint32Array([0, 1, 2, 0, 2, 3]);
+    const planes = extractSupportPlanesFromMeshData(
+      {
+        positions,
+        normals: new Float32Array(positions.length),
+        colors: new Float32Array(positions.length),
+        indices,
+        sizeM: [0.06, 0.06, 0.065],
+        vertexCount: 4,
+        triangleCount: 2,
+        occupiedVoxels: 4,
+      },
+      'ruin',
+    );
+    expect(planes.length).toBe(1);
+    expect(planes[0].zM).toBeCloseTo(0.065, 4);
+    expect(planes[0].maxXM - planes[0].minXM).toBeCloseTo(0.06, 4);
+  });
+
+  it('queues multiple scans back-to-back in FIFO order and preserves custom base metadata', async () => {
+    const W = 120;
+    const H = 96;
+    const K = estimateCameraIntrinsics(W, H, 50);
+    const volume: ScanVolume = { centerXM: 0, centerYM: 0, baseZM: 0, radiusM: 0.03, heightM: 0.05 };
+
+    const makeViews = (): OrbitScanView[] => {
+      const views: OrbitScanView[] = [];
+      for (let k = 0; k < 6; k++) {
+        const az = (k * Math.PI) / 3;
+        const eye: [number, number, number] = [Math.cos(az) * 0.16, Math.sin(az) * 0.16, 0.11];
+        const pose = lookAtBoardPose(eye, [0, 0, 0.02]);
+        const rgba = new Uint8ClampedArray(W * H * 4);
+        for (let i = 0; i < rgba.length; i += 4) {
+          rgba[i] = 242;
+          rgba[i + 1] = 242;
+          rgba[i + 2] = 242;
+          rgba[i + 3] = 255;
+        }
+        // Bright red pillar in center (radius 14 mm, height 35 mm).
+        for (let z = 0.002; z <= 0.035; z += 0.003) {
+          for (let r = 0; r <= 0.014; r += 0.0035) {
+            for (let a = 0; a < 12; a++) {
+              const th = (2 * Math.PI * a) / 12;
+              const p = projectBoardPoint(pose, K, [Math.cos(th) * r, Math.sin(th) * r, z]);
+              const px = Math.round(p.u);
+              const py = Math.round(p.v);
+              for (let dy = -1; dy <= 1; dy++) {
+                for (let dx = -1; dx <= 1; dx++) {
+                  const nx = px + dx;
+                  const ny = py + dy;
+                  if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+                    const idx = (ny * W + nx) * 4;
+                    rgba[idx] = 220;
+                    rgba[idx + 1] = 40;
+                    rgba[idx + 2] = 40;
+                  }
+                }
+              }
+            }
+          }
+        }
+        views.push({ azimuthDeg: k * 60, elevationDeg: 32, width: W, height: H, rgba, intrinsics: K, pose });
+      }
+      return views;
+    };
+
+    const done: ScanWorkerSuccess[] = [];
+    const errors: string[] = [];
+    let resolveBoth!: () => void;
+    const bothDone = new Promise<void>((r) => {
+      resolveBoth = r;
+    });
+
+    const queue = new BackgroundScanQueue({
+      onQueueChanged: () => {},
+      onJobDone: (res) => {
+        done.push(res);
+        if (done.length === 2) resolveBoth();
+      },
+      onJobError: (_id, _name, msg) => errors.push(msg),
+    });
+
+    queue.enqueue({
+      jobId: 'j1',
+      kind: 'mini',
+      name: 'First Mini',
+      baseId: 'none',
+      baseRotationDeg: 0,
+      usingCoaster: true,
+      volume,
+      tagSpecs: getScanCoasterTags('mini'),
+      views: makeViews(),
+    });
+    queue.enqueue({
+      jobId: 'j2',
+      kind: 'mini',
+      name: 'Second Mini',
+      baseId: 'ellipse-75x42',
+      baseRotationDeg: 90,
+      usingCoaster: true,
+      volume,
+      tagSpecs: getScanCoasterTags('mini'),
+      views: makeViews(),
+    });
+
+    await bothDone;
+    expect(errors).toEqual([]);
+    expect(done.map((d) => d.name)).toEqual(['First Mini', 'Second Mini']);
+    expect(done[0].baseId).toBe('none');
+    expect(done[1].baseId).toBe('ellipse-75x42');
+    expect(done[1].baseRotationDeg).toBe(90);
+    expect(new DataView(done[0].glbBuffer).getUint32(0, true)).toBe(0x46546c67);
+    expect(new DataView(done[1].glbBuffer).getUint32(0, true)).toBe(0x46546c67);
+    expect(queue.pendingCount).toBe(0);
+    queue.dispose();
+  });
+
+  it('acquires Screen Wake Lock while visible and triggers onHidden when app is backgrounded', async () => {
+    const docListeners = new Map<string, Set<() => void>>();
+    const winListeners = new Map<string, Set<() => void>>();
+    let visibilityState: 'visible' | 'hidden' = 'visible';
+    let wakeRequests = 0;
+    let wakeReleases = 0;
+
+    const origDocument = (globalThis as Record<string, unknown>).document;
+    const origWindow = (globalThis as Record<string, unknown>).window;
+    const origNavigator = (globalThis as Record<string, unknown>).navigator;
+
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        get visibilityState() {
+          return visibilityState;
+        },
+        addEventListener: (ev: string, fn: () => void) => {
+          if (!docListeners.has(ev)) docListeners.set(ev, new Set());
+          docListeners.get(ev)!.add(fn);
+        },
+        removeEventListener: (ev: string, fn: () => void) => {
+          docListeners.get(ev)?.delete(fn);
+        },
+      },
+    });
+
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        addEventListener: (ev: string, fn: () => void) => {
+          if (!winListeners.has(ev)) winListeners.set(ev, new Set());
+          winListeners.get(ev)!.add(fn);
+        },
+        removeEventListener: (ev: string, fn: () => void) => {
+          winListeners.get(ev)?.delete(fn);
+        },
+      },
+    });
+
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        wakeLock: {
+          request: async () => {
+            wakeRequests++;
+            const sentinel = {
+              released: false,
+              release: async () => {
+                if (!sentinel.released) {
+                  sentinel.released = true;
+                  wakeReleases++;
+                }
+              },
+              addEventListener: () => {},
+            };
+            return sentinel;
+          },
+        },
+      },
+    });
+
+    try {
+      let hiddenCount = 0;
+      let visibleCount = 0;
+      const wakeStates: boolean[] = [];
+
+      const lifecycle = new AppPowerLifecycle({
+        onWakeLockChanged: (active) => wakeStates.push(active),
+        onHidden: () => hiddenCount++,
+        onVisible: () => visibleCount++,
+      });
+
+      lifecycle.start();
+      await Promise.resolve();
+      expect(wakeRequests).toBe(1);
+      expect(lifecycle.isWakeLockActive).toBe(true);
+      expect(wakeStates.at(-1)).toBe(true);
+
+      // Background the app -> must release wake lock and trigger onHidden immediately!
+      visibilityState = 'hidden';
+      for (const fn of docListeners.get('visibilitychange') ?? []) fn();
+      await Promise.resolve();
+      expect(hiddenCount).toBe(1);
+      expect(wakeReleases).toBe(1);
+      expect(lifecycle.isWakeLockActive).toBe(false);
+
+      // Return to foreground -> must re-acquire wake lock and trigger onVisible!
+      visibilityState = 'visible';
+      for (const fn of docListeners.get('visibilitychange') ?? []) fn();
+      await Promise.resolve();
+      expect(visibleCount).toBe(1);
+      expect(wakeRequests).toBe(2);
+      expect(lifecycle.isWakeLockActive).toBe(true);
+
+      lifecycle.dispose();
+    } finally {
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: origDocument });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: origWindow });
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: origNavigator });
+    }
   });
 });

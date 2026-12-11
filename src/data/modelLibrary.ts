@@ -1,4 +1,4 @@
-import { SiteState } from '../types/game';
+import { normalizeBaseRotationDeg, SiteState } from '../types/game';
 
 /** Renames a unit asset in the library and propagates the new label to placed instances of that asset. */
 export function renameUnitAsset(state: SiteState, assetId: string, newName: string): boolean {
@@ -11,6 +11,47 @@ export function renameUnitAsset(state: SiteState, assetId: string, newName: stri
   for (const unit of state.units) {
     if (unit.assetId === assetId && (unit.label === oldName || unit.label.startsWith(oldName))) {
       unit.label = trimmed;
+    }
+  }
+  return true;
+}
+
+/**
+ * Updates editable unit model fields (name, custom baseId, and base Z-rotation in degrees)
+ * and propagates them to all placed instances of that unit on the local board.
+ */
+export function updateUnitAsset(
+  state: SiteState,
+  assetId: string,
+  patch: { name?: string; baseId?: string; baseRotationDeg?: number },
+): boolean {
+  const asset = state.assets.find((a) => a.id === assetId);
+  if (!asset) return false;
+
+  const oldName = asset.name;
+  if (patch.name !== undefined) {
+    const trimmed = patch.name.trim();
+    if (trimmed) asset.name = trimmed;
+  }
+  if (patch.baseId !== undefined) {
+    asset.baseId = patch.baseId;
+  }
+  if (patch.baseRotationDeg !== undefined) {
+    asset.baseRotationDeg = asset.baseId === 'none' ? 0 : normalizeBaseRotationDeg(patch.baseRotationDeg);
+  } else if (asset.baseId === 'none') {
+    asset.baseRotationDeg = 0;
+  }
+
+  for (const unit of state.units) {
+    if (unit.assetId !== assetId) continue;
+    if (patch.name !== undefined && asset.name !== oldName && (unit.label === oldName || unit.label.startsWith(oldName))) {
+      unit.label = asset.name;
+    }
+    if (patch.baseId !== undefined) {
+      unit.baseId = asset.baseId;
+    }
+    if (patch.baseRotationDeg !== undefined || asset.baseId === 'none') {
+      unit.baseRotationDeg = asset.baseRotationDeg ?? 0;
     }
   }
   return true;

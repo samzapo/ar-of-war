@@ -1,3 +1,8 @@
+import {
+  encodeBinaryMaskRle,
+  ScanReconstructionDiagnostics,
+  ScanViewDiagnostics,
+} from '../debug/debugRecorder';
 import { BoardCameraPose, BoardTagSpec, CameraIntrinsics, INCH_TO_M, SupportPlane } from '../types/game';
 import { DetectedAprilTag } from '../vision/apriltagDetector';
 import {
@@ -55,6 +60,16 @@ export interface OrbitScanResult {
   supportPlanes: SupportPlane[];
   calibratedFovDeg: number;
   elapsedMs: number;
+  diagnostics?: ScanReconstructionDiagnostics;
+}
+
+export class OrbitScanError extends Error {
+  readonly diagnostics?: ScanReconstructionDiagnostics;
+  constructor(message: string, diagnostics?: ScanReconstructionDiagnostics) {
+    super(message);
+    this.name = 'OrbitScanError';
+    this.diagnostics = diagnostics;
+  }
 }
 
 /**
@@ -941,6 +956,7 @@ export async function runOrbitScanReconstruction(
   options: {
     tagSpecs?: BoardTagSpec[];
     onProgress?: (msg: string) => void;
+    collectDiagnostics?: boolean;
   } = {},
 ): Promise<OrbitScanResult> {
   const t0 = performance.now();
@@ -949,13 +965,56 @@ export async function runOrbitScanReconstruction(
   options.onProgress?.('Auto-calibrating camera lens from fiducials...');
   const { views, calibratedFovDeg } = autoCalibrateViewsFromTags(rawViews, tagSpecs);
 
+  const gridXY = kind === 'mini' ? 54 : 58;
+  const gridZ = kind === 'mini' ? 62 : 48;
+  const consensusThreshold = views.length >= 8 ? 0.84 : 0.78;
+
   options.onProgress?.(`Extracting ${views.length} silhouettes & carving 3D mesh...`);
-  const meshData = reconstructMeshDataFromOrbitViews(views, volume, {
-    gridXY: kind === 'mini' ? 54 : 58,
-    gridZ: kind === 'mini' ? 62 : 48,
-    consensusThreshold: views.length >= 8 ? 0.84 : 0.78,
-    tagSpecs,
-  });
+  let precomputedMasks: Uint8Array[] | undefined;
+  let diagnostics: ScanReconstructionDiagnostics | undefined;
+
+  if (options.collectDiagnostics) {
+    precomputedMasks = views.map((v) => extractOrbitForegroundMask(v, volume, tagSpecs));
+    const viewDiags: ScanViewDiagnostics[] = views.map((v, idx) => ({
+      azimuthDeg: Math.round(v.azimuthDeg * 100) / 100,
+      elevationDeg: Math.round(v.elevationDeg * 100) / 100,
+      width: v.width,
+      height: v.height,
+      calibratedIntrinsics: { ...v.intrinsics },
+      calibratedPose: {
+        R: v.pose.R.slice(),
+        t: [...v.pose.t] as [number, number, number],
+        reprojErrorPx: v.pose.reprojErrorPx,
+        visibleTagIds: v.pose.visibleTagIds.slice(),
+        timestampMs: v.pose.timestampMs,
+      },
+      roi: projectScanRoi(v, volume),
+      maskRle: encodeBinaryMaskRle(precomputedMasks![idx], v.width, v.height),
+    }));
+    diagnostics = {
+      calibratedFovDeg,
+      gridXY,
+      gridZ,
+      consensusThreshold,
+      views: viewDiags,
+    };
+  }
+
+  let meshData: ReconstructedMeshData;
+  try {
+    meshData = reconstructMeshDataFromOrbitViews(views, volume, {
+      gridXY,
+      gridZ,
+      consensusThreshold,
+      tagSpecs,
+      precomputedMasks,
+    });
+  } catch (err) {
+    if (diagnostics) {
+      throw new OrbitScanError(err instanceof Error ? err.message : String(err), diagnostics);
+    }
+    throw err;
+  }
 
   const { glbBuffer, supportPlanes } = await exportScanToGlb(meshData, name);
   return {
@@ -964,6 +1023,7 @@ export async function runOrbitScanReconstruction(
     supportPlanes,
     calibratedFovDeg,
     elapsedMs: Math.round(performance.now() - t0),
+    diagnostics,
   };
 }
 

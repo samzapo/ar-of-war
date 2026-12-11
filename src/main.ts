@@ -8,6 +8,7 @@ import {
   renameTerrainPiece,
   updateUnitAsset,
 } from './data/modelLibrary';
+import { DebugRuntimeMeta, DebugSessionRecorder } from './debug/debugRecorder';
 import { AppPowerLifecycle } from './device/powerManager';
 import { mergeSiteStates, P2pBattleRoom, parseTurnConfigJson, PeerPresence, PeerRole } from './net/p2pRoom';
 import { DinoV2Matcher } from './pose/dinov2Matcher';
@@ -154,6 +155,7 @@ class ArOfWarApp {
   private localState: SiteState;
   private renderer: ArTabletopRenderer;
   private readonly modelViewer = new ModelPreviewViewer(el<HTMLDivElement>('viewer-canvas-wrap'));
+  private readonly debugRecorder = new DebugSessionRecorder();
   private readonly scanQueue: BackgroundScanQueue;
   private readonly powerLifecycle: AppPowerLifecycle;
   private p2p: P2pBattleRoom;
@@ -221,7 +223,9 @@ class ArOfWarApp {
     this.scanQueue = new BackgroundScanQueue({
       onQueueChanged: (pending, activeName) => this.updateBuildQueueBadge(pending, activeName),
       onJobDone: (result) => this.handleBackgroundScanDone(result),
-      onJobError: (_jobId, name, message) => {
+      onJobError: (jobId, name, message, diagnostics) => {
+        this.debugRecorder.recordScanError(jobId, message, diagnostics);
+        this.syncDebugUi();
         this.log(`[Scan Error] "${name}": ${message}`);
         this.toast(`Background scan "${name}" failed: ${message}`);
       },
@@ -418,7 +422,16 @@ class ArOfWarApp {
       });
     });
 
-    // View mode switching (3D Virtual Table vs Live Phone AR).
+    // View mode switching (3D Virtual Table vs Live Phone AR) & Debug recording/export.
+    el<HTMLButtonElement>('btn-toggle-debug').addEventListener('click', () => this.toggleDebugMode());
+    el<HTMLButtonElement>('btn-export-debug').addEventListener('click', () => this.downloadDebugBundle());
+    el<HTMLButtonElement>('btn-drawer-debug').addEventListener('click', () => this.toggleDebugMode());
+    el<HTMLButtonElement>('btn-drawer-export-debug').addEventListener('click', () => this.downloadDebugBundle());
+    el<HTMLButtonElement>('btn-drawer-clear-debug').addEventListener('click', () => {
+      this.debugRecorder.clear();
+      this.syncDebugUi();
+      this.toast('Cleared recorded debug scans and logs.');
+    });
     el<HTMLButtonElement>('btn-mode-orbit').addEventListener('click', () => void this.setViewMode('orbit'));
     el<HTMLButtonElement>('btn-mode-ar').addEventListener('click', () => void this.setViewMode('ar'));
 
@@ -859,7 +872,30 @@ class ArOfWarApp {
         const instantPose = tagPose ?? (slam.mode === 'slam' ? slam.pose : null);
         if (instantPose) {
           this.updateOrbitScanFromPose(instantPose, detK, imgData.data, tags, tagPose !== null, nowMs);
+        } else if (this.debugRecorder.enabled) {
+          this.debugRecorder.recordFrameTelemetry({
+            targetW,
+            targetH,
+            tagCount: tags.length,
+            tagIds: tags.map((t) => t.id),
+            slamMode: slam.mode,
+            scanning: true,
+            usingCoaster: this.scanSession.usingCoaster,
+            capturedSectors: this.scanSession.sectors.size,
+            reason: 'no_instant_pose',
+          });
         }
+      } else if (this.debugRecorder.enabled) {
+        this.debugRecorder.recordFrameTelemetry({
+          targetW,
+          targetH,
+          tagCount: tags.length,
+          tagIds: tags.map((t) => t.id),
+          tagReprojPx: tagPose ? Math.round(tagPose.reprojErrorPx * 100) / 100 : null,
+          slamMode: slam.mode,
+          slamInliers: slam.inlierCount,
+          scanning: false,
+        });
       }
 
       const anchorId = activeTagSpecs[0]?.id ?? 0;
@@ -1588,6 +1624,17 @@ class ArOfWarApp {
       sess.lastCaptureMs = nowMs;
       el<HTMLButtonElement>('btn-scan-reconstruct').disabled = sess.sectors.size < 6;
       this.renderScanCompassRing();
+      this.debugRecorder.recordEvent('scan_sector_captured', `Captured sector ${sector} (${sess.sectors.size}/12)`, {
+        sector,
+        capturedCount: sess.sectors.size,
+        azDeg: Math.round(azDeg * 10) / 10,
+        elevDeg: Math.round(elevDeg * 10) / 10,
+        motionDelta: Math.round(motionDelta * 100) / 100,
+        reprojErrorPx: Math.round(instantPose.reprojErrorPx * 100) / 100,
+        visibleTagIds: instantPose.visibleTagIds,
+        hasLiveTagLock,
+        camCenterM: cam.map((c) => Math.round(c * 10000) / 10000),
+      });
 
       if (sess.sectors.size >= 12) {
         // Auto-conclude capture & queue model generation in the background Web Worker!
@@ -1596,6 +1643,29 @@ class ArOfWarApp {
       }
       this.toast(`Captured ${sess.sectors.size}/12 angles — keep orbiting smoothly...`);
     } else {
+      if (this.debugRecorder.enabled && !sess.sectors.has(sector)) {
+        const skipReason = !poseQualityOk
+          ? !hasLiveTagLock && sess.usingCoaster
+            ? 'no_live_coaster_tag'
+            : 'reproj_too_high'
+          : motionDelta >= 18
+            ? 'motion_blur'
+            : elevDeg <= 10 || elevDeg >= 72
+              ? 'elevation_out_of_range'
+              : 'cooldown';
+        this.debugRecorder.recordFrameTelemetry({
+          scanning: true,
+          sector,
+          skipReason,
+          azDeg: Math.round(azDeg * 10) / 10,
+          elevDeg: Math.round(elevDeg * 10) / 10,
+          motionDelta: Math.round(motionDelta * 100) / 100,
+          reprojErrorPx: Math.round(instantPose.reprojErrorPx * 100) / 100,
+          visibleTagIds: instantPose.visibleTagIds,
+          hasLiveTagLock,
+          capturedSectors: sess.sectors.size,
+        });
+      }
       this.renderScanCompassRing();
     }
   }
@@ -1658,16 +1728,36 @@ class ArOfWarApp {
     el<HTMLInputElement>('input-scan-name').value =
       sess.kind === 'mini' ? `Scanned Mini ${this.scanSequenceNum}` : `Scanned Terrain ${this.scanSequenceNum}`;
 
+    const jobId = `scanjob-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const volumeCopy = { ...sess.volume };
+
+    // Capture raw JPEG frames & poses BEFORE scanQueue transfers rgba.buffer zero-copy to the Web Worker!
+    if (this.debugRecorder.enabled) {
+      this.debugRecorder.recordScanQueued({
+        jobId,
+        kind: sess.kind,
+        name: rawName,
+        baseId,
+        baseRotationDeg,
+        usingCoaster: sess.usingCoaster,
+        volume: volumeCopy,
+        tagSpecs,
+        views: allViews,
+      });
+      this.syncDebugUi();
+    }
+
     this.scanQueue.enqueue({
-      jobId: `scanjob-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      jobId,
       kind: sess.kind,
       name: rawName,
       baseId,
       baseRotationDeg,
       usingCoaster: sess.usingCoaster,
-      volume: { ...sess.volume },
+      volume: volumeCopy,
       tagSpecs,
       views: allViews,
+      collectDiagnostics: this.debugRecorder.enabled,
     });
 
     this.log(`Queued "${rawName}" (${allViews.length} views) to background 3D build worker.`);
@@ -1685,6 +1775,12 @@ class ArOfWarApp {
   }
 
   private async handleBackgroundScanDone(result: ScanWorkerSuccess): Promise<void> {
+    // Capture worker mesh stats, GLB binary, calibrated poses, and lossless RLE masks when debugging!
+    if (this.debugRecorder.enabled || result.diagnostics) {
+      this.debugRecorder.recordScanResult(result.jobId, result);
+      this.syncDebugUi();
+    }
+
     // Apply auto-calibrated phone camera FOV across the app.
     this.verticalFovDeg = Math.round(result.calibratedFovDeg);
     el<HTMLInputElement>('input-fov').value = String(this.verticalFovDeg);
@@ -2216,9 +2312,102 @@ class ArOfWarApp {
     this.statusBanner.classList.add('hidden');
   }
 
+  private toggleDebugMode(): void {
+    const next = !this.debugRecorder.enabled;
+    this.debugRecorder.setEnabled(next);
+    this.syncDebugUi();
+    if (next) {
+      this.toast('Debug Mode ON — run your scan, then tap "Export Log" to download the diagnostic file.');
+    } else {
+      this.toast(
+        this.debugRecorder.hasData
+          ? 'Debug Mode OFF — tap "Export Log" anytime to download recorded data.'
+          : 'Debug Mode OFF.',
+      );
+    }
+  }
+
+  private syncDebugUi(): void {
+    const on = this.debugRecorder.enabled;
+    const hasData = this.debugRecorder.hasData;
+    const scans = this.debugRecorder.scanCount;
+    const events = this.debugRecorder.eventCount;
+
+    const topBtn = el<HTMLButtonElement>('btn-toggle-debug');
+    topBtn.textContent = on ? '● Debug' : 'Debug';
+    topBtn.classList.toggle('chip-debug-on', on);
+
+    const topExport = el<HTMLButtonElement>('btn-export-debug');
+    topExport.classList.toggle('hidden', !on && !hasData);
+    topExport.textContent = scans > 0 ? `Export (${scans})` : 'Export Log';
+
+    const drawerToggle = el<HTMLButtonElement>('btn-drawer-debug');
+    drawerToggle.textContent = on ? 'Disable Debug Mode' : 'Enable Debug Mode';
+    drawerToggle.className = on ? 'btn btn-danger' : 'btn btn-secondary';
+
+    const drawerExport = el<HTMLButtonElement>('btn-drawer-export-debug');
+    drawerExport.disabled = !hasData;
+
+    const drawerClear = el<HTMLButtonElement>('btn-drawer-clear-debug');
+    drawerClear.classList.toggle('hidden', !hasData);
+
+    const summary = el<HTMLParagraphElement>('debug-summary');
+    if (on) {
+      summary.textContent = `Recording ON · ${scans} scan${scans === 1 ? '' : 's'} · ${events} event${events === 1 ? '' : 's'}. Run a scan then tap Download Debug Log to upload for analysis.`;
+    } else if (hasData) {
+      summary.textContent = `Recording paused · ${scans} scan${scans === 1 ? '' : 's'} · ${events} event${events === 1 ? '' : 's'} ready to download.`;
+    } else {
+      summary.textContent =
+        'Debug Mode OFF. Enable before scanning to capture camera views, AprilTag corners, foreground masks, poses, and generated .GLB for diagnosis.';
+    }
+  }
+
+  private downloadDebugBundle(): void {
+    if (!this.debugRecorder.hasData) {
+      this.toast('Nothing recorded yet — turn on Debug, run a scan, then tap Export Log.');
+      return;
+    }
+    const vp = el<HTMLDivElement>('viewport');
+    const meta: DebugRuntimeMeta = {
+      userAgent: navigator.userAgent,
+      viewportW: vp.clientWidth || window.innerWidth,
+      viewportH: vp.clientHeight || window.innerHeight,
+      devicePixelRatio: window.devicePixelRatio || 1,
+      viewMode: this.viewMode,
+      boardPresetId: this.localState.boardPresetId,
+      verticalFovDeg: this.verticalFovDeg,
+      webGpuSupported: this.renderer.isWebGpuSupported,
+      cameraVideoW: this.videoEl.videoWidth || 0,
+      cameraVideoH: this.videoEl.videoHeight || 0,
+      assetCount: this.localState.assets.length,
+      terrainCount: this.localState.terrain.length,
+      unitCount: this.localState.units.length,
+    };
+
+    const exported = this.debugRecorder.exportJson(meta);
+    const blob = new Blob([exported.json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = exported.filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+
+    const sizeLabel =
+      exported.byteLength >= 1024 * 1024
+        ? `${(exported.byteLength / (1024 * 1024)).toFixed(2)} MB`
+        : `${Math.max(1, Math.round(exported.byteLength / 1024))} KB`;
+    this.toast(
+      `Downloaded ${exported.filename} (${sizeLabel} · ${exported.scanCount} scan${exported.scanCount === 1 ? '' : 's'}, ${exported.viewCount} views, ${exported.eventCount} events).`,
+    );
+  }
+
   private log(msg: string): void {
     const ts = new Date().toLocaleTimeString([], { hour12: false });
     this.activityLog.textContent = `[${ts}] ${msg}\n${this.activityLog.textContent}`.slice(0, 6000);
+    this.debugRecorder.recordEvent('log', msg);
   }
 }
 

@@ -1,5 +1,7 @@
+import type { ScanReconstructionDiagnostics } from '../debug/debugRecorder';
 import { BoardTagSpec } from '../types/game';
 import {
+  OrbitScanError,
   OrbitScanView,
   runOrbitScanReconstruction,
   ScanTargetKind,
@@ -17,12 +19,13 @@ export interface QueuedScanJob {
   volume: ScanVolume;
   tagSpecs: BoardTagSpec[];
   views: OrbitScanView[];
+  collectDiagnostics?: boolean;
 }
 
 export interface ScanQueueCallbacks {
   onQueueChanged: (pendingCount: number, activeName: string | null) => void;
   onJobDone: (result: ScanWorkerSuccess) => void | Promise<void>;
-  onJobError: (jobId: string, name: string, message: string) => void;
+  onJobError: (jobId: string, name: string, message: string, diagnostics?: ScanReconstructionDiagnostics) => void;
 }
 
 /**
@@ -96,6 +99,7 @@ export class BackgroundScanQueue {
     try {
       const res = await runOrbitScanReconstruction(job.views, job.volume, job.kind, job.name, {
         tagSpecs: job.tagSpecs,
+        collectDiagnostics: job.collectDiagnostics,
       });
       await this.handleWorkerResponse({
         type: 'done',
@@ -109,9 +113,12 @@ export class BackgroundScanQueue {
         glbBuffer: res.glbBuffer,
         supportPlanes: res.supportPlanes,
         sizeM: res.meshData.sizeM,
+        vertexCount: res.meshData.vertexCount,
         triangleCount: res.meshData.triangleCount,
+        occupiedVoxels: res.meshData.occupiedVoxels,
         calibratedFovDeg: res.calibratedFovDeg,
         elapsedMs: res.elapsedMs,
+        diagnostics: res.diagnostics,
       });
     } catch (err) {
       await this.handleWorkerResponse({
@@ -119,6 +126,7 @@ export class BackgroundScanQueue {
         jobId: job.jobId,
         name: job.name,
         message: err instanceof Error ? err.message : String(err),
+        diagnostics: err instanceof OrbitScanError ? err.diagnostics : undefined,
       });
     }
   }
@@ -128,7 +136,7 @@ export class BackgroundScanQueue {
     if (resp.type === 'done') {
       await this.callbacks.onJobDone(resp);
     } else {
-      this.callbacks.onJobError(resp.jobId, resp.name, resp.message);
+      this.callbacks.onJobError(resp.jobId, resp.name, resp.message, resp.diagnostics);
     }
     this.notify();
     void this.pumpNext();

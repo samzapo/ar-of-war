@@ -1,5 +1,7 @@
+import type { ScanReconstructionDiagnostics } from '../debug/debugRecorder';
 import { BoardTagSpec, SupportPlane } from '../types/game';
 import {
+  OrbitScanError,
   OrbitScanView,
   runOrbitScanReconstruction,
   ScanTargetKind,
@@ -16,6 +18,7 @@ export interface ScanWorkerRequest {
   volume: ScanVolume;
   tagSpecs: BoardTagSpec[];
   views: OrbitScanView[];
+  collectDiagnostics?: boolean;
 }
 
 export interface ScanWorkerSuccess {
@@ -30,9 +33,12 @@ export interface ScanWorkerSuccess {
   glbBuffer: ArrayBuffer;
   supportPlanes: SupportPlane[];
   sizeM: [number, number, number];
+  vertexCount: number;
   triangleCount: number;
+  occupiedVoxels: number;
   calibratedFovDeg: number;
   elapsedMs: number;
+  diagnostics?: ScanReconstructionDiagnostics;
 }
 
 export interface ScanWorkerError {
@@ -40,6 +46,7 @@ export interface ScanWorkerError {
   jobId: string;
   name: string;
   message: string;
+  diagnostics?: ScanReconstructionDiagnostics;
 }
 
 export type ScanWorkerResponse = ScanWorkerSuccess | ScanWorkerError;
@@ -55,6 +62,7 @@ workerScope.onmessage = async (ev: MessageEvent<ScanWorkerRequest>) => {
   try {
     const result = await runOrbitScanReconstruction(req.views, req.volume, req.kind, req.name, {
       tagSpecs: req.tagSpecs,
+      collectDiagnostics: req.collectDiagnostics,
     });
     const msg: ScanWorkerSuccess = {
       type: 'done',
@@ -68,9 +76,12 @@ workerScope.onmessage = async (ev: MessageEvent<ScanWorkerRequest>) => {
       glbBuffer: result.glbBuffer,
       supportPlanes: result.supportPlanes,
       sizeM: result.meshData.sizeM,
+      vertexCount: result.meshData.vertexCount,
       triangleCount: result.meshData.triangleCount,
+      occupiedVoxels: result.meshData.occupiedVoxels,
       calibratedFovDeg: result.calibratedFovDeg,
       elapsedMs: result.elapsedMs,
+      diagnostics: result.diagnostics,
     };
     workerScope.postMessage(msg, [result.glbBuffer]);
   } catch (err) {
@@ -79,6 +90,7 @@ workerScope.onmessage = async (ev: MessageEvent<ScanWorkerRequest>) => {
       jobId: req.jobId,
       name: req.name,
       message: err instanceof Error ? err.message : String(err),
+      diagnostics: err instanceof OrbitScanError ? err.diagnostics : undefined,
     });
   }
 };

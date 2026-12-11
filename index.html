@@ -26,6 +26,8 @@
             <span id="badge-wake" class="pill pill-muted hidden">Awake</span>
           </div>
           <div class="hud-right">
+            <button id="btn-toggle-debug" class="chip" title="Record scan frames, foreground masks, tag corners, poses &amp; GLB for debugging">Debug</button>
+            <button id="btn-export-debug" class="chip chip-debug-export hidden" title="Download captured debug log (.json) to upload for analysis">Export Log</button>
             <button id="btn-mode-orbit" class="chip chip-active" title="3D Virtual Tabletop View">Table</button>
             <button id="btn-mode-ar" class="chip" title="Live Phone Camera AR View">Live AR</button>
             <button id="btn-toggle-drawer" class="chip chip-accent" title="Open Controls">Menu</button>
@@ -360,6 +362,16 @@
 
           <!-- TAB 4: SCAN & GPU -->
           <section id="tab-compute" class="tab-panel">
+            <div class="card">
+              <h3>Debug Capture &amp; Log Export</h3>
+              <p id="debug-summary" class="hint">Debug Mode OFF. Enable before scanning to capture camera views, AprilTag corners, foreground masks, poses, and generated .GLB for diagnosis.</p>
+              <div class="row">
+                <button id="btn-drawer-debug" class="btn btn-secondary">Enable Debug Mode</button>
+                <button id="btn-drawer-export-debug" class="btn btn-ok" disabled>Download Debug Log</button>
+              </div>
+              <button id="btn-drawer-clear-debug" class="btn btn-secondary hidden">Clear Recorded Debug Data</button>
+            </div>
+
             <div class="card">
               <h3>WebGPU &amp; DINOv2-ViT-S Engine</h3>
               <p id="dinov2-status" class="hint">Status: Lazy-loaded on demand (~22 MB INT8/FP16).</p>

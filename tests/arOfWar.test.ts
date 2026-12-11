@@ -9,6 +9,12 @@ import {
   renameUnitAsset,
   updateUnitAsset,
 } from '../src/data/modelLibrary';
+import {
+  DebugExportBundle,
+  DebugSessionRecorder,
+  decodeBinaryMaskRle,
+  encodeBinaryMaskRle,
+} from '../src/debug/debugRecorder';
 import { AppPowerLifecycle } from '../src/device/powerManager';
 import { mergeSiteStates } from '../src/net/p2pRoom';
 import { BinaryMaskFrame, localizeMinisFromMasks } from '../src/pose/miniLocalizer';
@@ -1108,5 +1114,182 @@ describe('Background scan queue, pure-math support planes, and wake-lock lifecyc
       Object.defineProperty(globalThis, 'window', { configurable: true, value: origWindow });
       Object.defineProperty(globalThis, 'navigator', { configurable: true, value: origNavigator });
     }
+  });
+
+  it('losslessly RLE-encodes foreground masks and exports full scan diagnostics on both success and failure', async () => {
+    // 1. Exact pixel-for-pixel RLE round-trip
+    const w = 16;
+    const h = 10;
+    const mask = new Uint8Array(w * h);
+    for (let y = 2; y <= 7; y++) {
+      for (let x = 4; x <= 11; x++) {
+        mask[y * w + x] = 1;
+      }
+    }
+    const rle = encodeBinaryMaskRle(mask, w, h);
+    expect(rle.fgPixels).toBe(6 * 8);
+    expect(rle.bbox).toEqual([4, 2, 11, 7]);
+    expect(Array.from(decodeBinaryMaskRle(rle))).toEqual(Array.from(mask));
+
+    // 2. End-to-end recorder + BackgroundScanQueue (success + failed empty scan both keep diagnostics!)
+    const recorder = new DebugSessionRecorder();
+    expect(recorder.enabled).toBe(false);
+    recorder.recordEvent('ignored', 'Should not record while disabled');
+    expect(recorder.eventCount).toBe(0);
+
+    recorder.setEnabled(true);
+    const W = 100;
+    const H = 80;
+    const K = estimateCameraIntrinsics(W, H, 50);
+    const volume: ScanVolume = { centerXM: 0, centerYM: 0, baseZM: 0, radiusM: 0.03, heightM: 0.05 };
+
+    const makeViews = (withObject: boolean): OrbitScanView[] => {
+      const views: OrbitScanView[] = [];
+      for (let k = 0; k < 5; k++) {
+        const az = (2 * Math.PI * k) / 5;
+        const eye: [number, number, number] = [Math.cos(az) * 0.16, Math.sin(az) * 0.16, 0.11];
+        const pose = lookAtBoardPose(eye, [0, 0, 0.02]);
+        const rgba = new Uint8ClampedArray(W * H * 4);
+        for (let i = 0; i < rgba.length; i += 4) {
+          rgba[i] = 240;
+          rgba[i + 1] = 240;
+          rgba[i + 2] = 240;
+          rgba[i + 3] = 255;
+        }
+        if (withObject) {
+          for (let z = 0.002; z <= 0.035; z += 0.003) {
+            for (let r = 0; r <= 0.014; r += 0.0035) {
+              for (let a = 0; a < 10; a++) {
+                const th = (2 * Math.PI * a) / 10;
+                const p = projectBoardPoint(pose, K, [Math.cos(th) * r, Math.sin(th) * r, z]);
+                const px = Math.round(p.u);
+                const py = Math.round(p.v);
+                for (let dy = -1; dy <= 1; dy++) {
+                  for (let dx = -1; dx <= 1; dx++) {
+                    const nx = px + dx;
+                    const ny = py + dy;
+                    if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+                      const idx = (ny * W + nx) * 4;
+                      rgba[idx] = 35;
+                      rgba[idx + 1] = 95;
+                      rgba[idx + 2] = 225;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        views.push({ azimuthDeg: k * 72, elevationDeg: 32, width: W, height: H, rgba, intrinsics: K, pose });
+      }
+      return views;
+    };
+
+    let finished = 0;
+    let resolveAll!: () => void;
+    const allDone = new Promise<void>((r) => {
+      resolveAll = r;
+    });
+
+    const queue = new BackgroundScanQueue({
+      onQueueChanged: () => {},
+      onJobDone: (res) => {
+        recorder.recordScanResult(res.jobId, res);
+        if (++finished === 2) resolveAll();
+      },
+      onJobError: (jobId, _name, msg, diagnostics) => {
+        recorder.recordScanError(jobId, msg, diagnostics);
+        if (++finished === 2) resolveAll();
+      },
+    });
+
+    const goodViews = makeViews(true);
+    const badViews = makeViews(false);
+    const tagSpecs = getScanCoasterTags('mini');
+
+    recorder.recordScanQueued({
+      jobId: 'dbg-good',
+      kind: 'mini',
+      name: 'Good Mini',
+      baseId: 'none',
+      baseRotationDeg: 0,
+      usingCoaster: true,
+      volume,
+      tagSpecs,
+      views: goodViews,
+    });
+    queue.enqueue({
+      jobId: 'dbg-good',
+      kind: 'mini',
+      name: 'Good Mini',
+      baseId: 'none',
+      baseRotationDeg: 0,
+      usingCoaster: true,
+      volume,
+      tagSpecs,
+      views: goodViews,
+      collectDiagnostics: true,
+    });
+
+    recorder.recordScanQueued({
+      jobId: 'dbg-bad',
+      kind: 'mini',
+      name: 'Blank Failed Scan',
+      baseId: 'none',
+      baseRotationDeg: 0,
+      usingCoaster: true,
+      volume,
+      tagSpecs,
+      views: badViews,
+    });
+    queue.enqueue({
+      jobId: 'dbg-bad',
+      kind: 'mini',
+      name: 'Blank Failed Scan',
+      baseId: 'none',
+      baseRotationDeg: 0,
+      usingCoaster: true,
+      volume,
+      tagSpecs,
+      views: badViews,
+      collectDiagnostics: true,
+    });
+
+    await allDone;
+    queue.dispose();
+
+    const exported = recorder.exportJson({
+      userAgent: 'Vitest',
+      viewportW: 390,
+      viewportH: 844,
+      devicePixelRatio: 3,
+      viewMode: 'ar',
+      boardPresetId: 'strike-force-1tag-slam',
+      verticalFovDeg: 60,
+      webGpuSupported: true,
+      cameraVideoW: 1280,
+      cameraVideoH: 720,
+      assetCount: 1,
+      terrainCount: 0,
+      unitCount: 1,
+    });
+
+    expect(exported.filename).toMatch(/^ar-of-war-debug-.*\.json$/);
+    expect(exported.scanCount).toBe(2);
+    expect(exported.viewCount).toBe(10);
+
+    const parsed = JSON.parse(exported.json) as DebugExportBundle;
+    expect(parsed.schemaVersion).toBe('ar-of-war-debug-v1');
+    expect(parsed.scans[0].status).toBe('done');
+    expect(parsed.scans[0].result!.glbBase64.length).toBeGreaterThan(100);
+    expect(parsed.scans[0].diagnostics!.views.length).toBe(5);
+    expect(parsed.scans[0].diagnostics!.views[0].maskRle.fgPixels).toBeGreaterThan(20);
+
+    // Even the failed blank scan retains full per-view calibrated poses & RLE masks for offline diagnosis!
+    expect(parsed.scans[1].status).toBe('error');
+    expect(parsed.scans[1].error).toContain('Could not isolate');
+    expect(parsed.scans[1].diagnostics).toBeDefined();
+    expect(parsed.scans[1].diagnostics!.views.length).toBe(5);
+    expect(parsed.scans[1].diagnostics!.views[0].maskRle.fgPixels).toBe(0);
   });
 });

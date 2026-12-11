@@ -160,6 +160,18 @@ body,
   color: var(--accent);
 }
 
+.chip-debug-on {
+  background: rgba(239, 68, 68, 0.28);
+  border-color: rgba(248, 113, 113, 0.85);
+  color: #fecaca;
+}
+
+.chip-debug-export {
+  background: rgba(34, 197, 94, 0.24);
+  border-color: rgba(74, 222, 128, 0.78);
+  color: #dcfce7;
+}
+
 #status-banner {
   position: fixed;
   top: calc(max(10px, env(safe-area-inset-top)) + 44px);

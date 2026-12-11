@@ -6,7 +6,9 @@ import { mergeSiteStates } from '../src/net/p2pRoom';
 import { BinaryMaskFrame, localizeMinisFromMasks } from '../src/pose/miniLocalizer';
 import { parseGlbToBoardObject } from '../src/render/models';
 import {
+  autoCalibrateViewsFromTags,
   exportScanToGlb,
+  getScanCoasterTags,
   OrbitScanView,
   reconstructMeshDataFromOrbitViews,
   ScanVolume,
@@ -520,13 +522,19 @@ describe('360-degree fiducial orbit 3D scanner', () => {
       ];
       const pose = lookAtBoardPose(eye, [0, 0, 0.02]);
 
-      // Dark matte cutting mat background.
+      // Realistic white paper coaster at bottom, dark brown wood desk in middle, beige wall at top!
       const rgba = new Uint8ClampedArray(W * H * 4);
-      for (let i = 0; i < rgba.length; i += 4) {
-        rgba[i] = 28;
-        rgba[i + 1] = 32;
-        rgba[i + 2] = 38;
-        rgba[i + 3] = 255;
+      for (let y = 0; y < H; y++) {
+        const bgR = y > H * 0.56 ? 242 : y > H * 0.30 ? 96 : 184;
+        const bgG = y > H * 0.56 ? 242 : y > H * 0.30 ? 72 : 176;
+        const bgB = y > H * 0.56 ? 242 : y > H * 0.30 ? 52 : 162;
+        for (let x = 0; x < W; x++) {
+          const i = (y * W + x) * 4;
+          rgba[i] = bgR;
+          rgba[i + 1] = bgG;
+          rgba[i + 2] = bgB;
+          rgba[i + 3] = 255;
+        }
       }
 
       // Raycast cylinder silhouette in bright Ultramarine blue (R=45, G=115, B=235).
@@ -583,6 +591,51 @@ describe('360-degree fiducial orbit 3D scanner', () => {
 
     const parsed = await parseGlbToBoardObject(glbBuffer);
     expect(Math.abs(parsed.sizeM[2] - meshData.sizeM[2]) * 1000).toBeLessThan(1.0);
+  });
+
+  it('auto-calibrates unknown phone camera FOV from multi-tag coaster views without manual sliders', () => {
+    const coasterTags = getScanCoasterTags('mini');
+    const W = 640;
+    const H = 480;
+    const trueFov = 71;
+    const trueK = estimateCameraIntrinsics(W, H, trueFov);
+    const wrongK = estimateCameraIntrinsics(W, H, 52); // deliberately wrong initial FOV!
+
+    const views: OrbitScanView[] = [];
+    for (let k = 0; k < 6; k++) {
+      const az = (k * Math.PI) / 3;
+      const eye: [number, number, number] = [Math.cos(az) * 0.16, Math.sin(az) * 0.16, 0.13];
+      const truePose = lookAtBoardPose(eye, [0, 0, 0]);
+      const detectedTags: DetectedAprilTag[] = coasterTags.map((tag) => {
+        const wc = getTagBoardCorners(tag);
+        const corners = wc.map((pt) => {
+          const p = projectBoardPoint(truePose, trueK, pt);
+          return { x: p.u, y: p.v };
+        }) as DetectedAprilTag['corners'];
+        return {
+          id: tag.id,
+          corners,
+          center: { x: 0, y: 0 },
+          hamming: 0,
+          decisionMargin: 90,
+        };
+      });
+      const wrongPose = solveBoardPoseFromTags(detectedTags, coasterTags, wrongK, k * 100)!;
+      views.push({
+        azimuthDeg: k * 60,
+        elevationDeg: 38,
+        width: W,
+        height: H,
+        rgba: new Uint8ClampedArray(4),
+        intrinsics: wrongK,
+        pose: wrongPose,
+        detectedTags,
+      });
+    }
+
+    const { calibratedFovDeg, views: fixedViews } = autoCalibrateViewsFromTags(views, coasterTags, 52);
+    expect(Math.abs(calibratedFovDeg - trueFov)).toBeLessThan(1.5);
+    expect(fixedViews[0].pose.reprojErrorPx).toBeLessThan(0.5);
   });
 
   it('generates ink-saver US Letter / A4 printable 360-degree scan coasters for miniatures and terrain', () => {

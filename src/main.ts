@@ -14,6 +14,7 @@ import {
   ScanTargetKind,
   ScanVolume,
 } from './scan/orbitScanner';
+import { ForegroundCutoutEngine } from './scan/foregroundCutout';
 import {
   listGlbHashes,
   loadGlbBlob,
@@ -56,12 +57,11 @@ interface OrbitScanSession {
   kind: ScanTargetKind;
   usingCoaster: boolean;
   volume: ScanVolume;
-  autoCapturing: boolean;
   sectors: Map<number, OrbitScanView>;
-  extraViews: OrbitScanView[];
   currentSector: number;
   lastCaptureMs: number;
   reconstructing: boolean;
+  prevFrameLuma: Uint8Array | null;
 }
 
 function el<T extends HTMLElement>(id: string): T {
@@ -126,6 +126,7 @@ class ArOfWarApp {
   private readonly trackerFilter = new PoseTrackerFilter();
   private readonly visualSlam = new VisualFeatureSlam();
   private readonly dinoMatcher = new DinoV2Matcher();
+  private readonly cutoutEngine = new ForegroundCutoutEngine();
   private readonly remoteStates = new Map<string, SiteState>();
   private readonly knownGlbHashes = new Set<string>();
   private readonly baselineFrames: SweepKeyframe[] = [];
@@ -144,11 +145,9 @@ class ArOfWarApp {
   private detectTimer = 0;
   private latestRawPose: BoardCameraPose | null = null;
   private latestDetIntrinsics: CameraIntrinsics | null = null;
-  private latestDetRgba: Uint8ClampedArray | null = null;
   private processingFrame = false;
   private sweeping = false;
   private scanSession: OrbitScanSession | null = null;
-  private lastScannedGlb: { name: string; buffer: ArrayBuffer } | null = null;
 
   // Offscreen canvas for AprilTag detection + sweep keyframe capture.
   private readonly detCanvas = document.createElement('canvas');
@@ -402,30 +401,11 @@ class ArOfWarApp {
     el<HTMLButtonElement>('btn-print-mini-coaster').addEventListener('click', () => openPrintableScanCoaster('mini'));
     el<HTMLButtonElement>('btn-print-terrain-coaster').addEventListener('click', () => openPrintableScanCoaster('terrain'));
 
-    // Live AR 360-degree Orbit Scanner HUD controls.
-    el<HTMLInputElement>('input-scan-radius').addEventListener('input', (ev) => {
-      const mm = Number((ev.target as HTMLInputElement).value);
-      el<HTMLElement>('scan-radius-val').textContent = String(mm);
-      if (this.scanSession) {
-        this.scanSession.volume.radiusM = mm / 1000;
-        this.renderer.setScanVolumeGuide(this.scanSession.volume);
-      }
-    });
-    el<HTMLInputElement>('input-scan-height').addEventListener('input', (ev) => {
-      const mm = Number((ev.target as HTMLInputElement).value);
-      el<HTMLElement>('scan-height-val').textContent = String(mm);
-      if (this.scanSession) {
-        this.scanSession.volume.heightM = mm / 1000;
-        this.renderer.setScanVolumeGuide(this.scanSession.volume);
-      }
-    });
-    el<HTMLButtonElement>('btn-scan-toggle-capture').addEventListener('click', () => this.toggleOrbitAutoCapture());
-    el<HTMLButtonElement>('btn-scan-manual-snap').addEventListener('click', () => this.snapCurrentOrbitView(true));
+    // Live AR 360-degree Orbit Scanner HUD controls (minimal zero-knob UI).
     el<HTMLButtonElement>('btn-scan-reconstruct').addEventListener('click', () => void this.finishOrbitReconstruction());
     el<HTMLButtonElement>('btn-scan-print-coaster').addEventListener('click', () => {
       openPrintableScanCoaster(this.scanSession?.kind ?? 'mini');
     });
-    el<HTMLButtonElement>('btn-scan-download-last').addEventListener('click', () => this.downloadLastScannedGlb());
     el<HTMLButtonElement>('btn-scan-cancel').addEventListener('click', () => this.closeOrbitScanner());
 
     el<HTMLButtonElement>('btn-index-templates').addEventListener('click', () => void this.indexActiveAssetTemplates());
@@ -548,7 +528,8 @@ class ArOfWarApp {
       const vh = this.videoEl.videoHeight;
       if (vw === 0 || vh === 0) return;
 
-      const targetW = Math.min(560, vw);
+      // Use slightly higher capture resolution during 3D scanning for crisp vertex colors and fine edges.
+      const targetW = Math.min(this.scanSession ? 640 : 560, vw);
       const targetH = Math.round((vh * targetW) / vw);
       if (this.detCanvas.width !== targetW || this.detCanvas.height !== targetH) {
         this.detCanvas.width = targetW;
@@ -557,7 +538,6 @@ class ArOfWarApp {
 
       this.detCtx.drawImage(this.videoEl, 0, 0, targetW, targetH);
       const imgData = this.detCtx.getImageData(0, 0, targetW, targetH);
-      this.latestDetRgba = imgData.data;
       const tags = detectAprilTags36h11(imgData.data, targetW, targetH);
 
       const detK = estimateCameraIntrinsics(targetW, targetH, this.verticalFovDeg);
@@ -575,21 +555,25 @@ class ArOfWarApp {
           activeTagSpecs = coasterTags;
           if (!this.scanSession.usingCoaster) {
             this.scanSession.usingCoaster = true;
-            this.scanSession.volume.centerXM = 0;
-            this.scanSession.volume.centerYM = 0;
-            this.scanSession.volume.baseZM = 0;
+            this.scanSession.volume = {
+              centerXM: 0,
+              centerYM: 0,
+              baseZM: 0,
+              radiusM: this.scanSession.kind === 'mini' ? 0.044 : 0.072,
+              heightM: this.scanSession.kind === 'mini' ? 0.092 : 0.155,
+            };
             this.renderer.setScanVolumeGuide(this.scanSession.volume);
             this.visualSlam.reset();
-            this.log('Detected 360° Scan Coaster (#30-#33) — locked scan volume to coaster center.');
+            this.log('Detected 360° Scan Coaster (#30-#33) — auto-scaled scan volume to coaster.');
           }
         } else if (this.scanSession.usingCoaster) {
           activeTagSpecs = coasterTags;
         }
       }
 
+      // Instantaneous unsmoothed PnP pose solved strictly from THIS exact frame's pixels!
       const tagPose = solveBoardPoseFromTags(tags, activeTagSpecs, detK, nowMs, this.trackerFilter.getLatest());
 
-      // Collect visible tag 2D-3D correspondences for fused Tag+SLAM refinement.
       const tagCorrs: Correspondence2D3D[] = [];
       if (tagPose) {
         const tagMap = new Map(activeTagSpecs.map((t) => [t.id, t]));
@@ -629,8 +613,12 @@ class ArOfWarApp {
         this.drawTagOverlay(tags, slam.trackedFeatures, mapped.scale, mapped.offsetX, mapped.offsetY);
       }
 
-      if (this.scanSession && smoothed) {
-        this.updateOrbitScanFromPose(smoothed, detK, imgData.data, nowMs);
+      // CRITICAL: Pass exact instantaneous unsmoothed pose (preferring tagPose, never lagged smoothed!) to the scanner!
+      if (this.scanSession) {
+        const instantPose = tagPose ?? (slam.mode === 'slam' ? slam.pose : null);
+        if (instantPose) {
+          this.updateOrbitScanFromPose(instantPose, detK, imgData.data, tags, tagPose !== null, nowMs);
+        }
       }
 
       const anchorId = activeTagSpecs[0]?.id ?? 0;
@@ -971,17 +959,14 @@ class ArOfWarApp {
 
     const preset = getBoardPreset(this.localState.boardPresetId);
     const anchor = preset.tags[0];
-    const baseSpec = getBaseSpec(el<HTMLSelectElement>('select-glb-base').value);
 
-    const defaultRadiusM =
-      kind === 'mini'
-        ? Math.max(0.024, Math.min(0.09, Math.max(baseSpec.widthM, baseSpec.depthM) * 0.85))
-        : 0.068;
-    const defaultHeightM = kind === 'mini' ? 0.068 : 0.13;
+    // Automatic generous metric volume derived from target type (exact bounds auto-cropped after carving!).
+    const autoRadiusM = kind === 'mini' ? 0.044 : 0.072;
+    const autoHeightM = kind === 'mini' ? 0.092 : 0.155;
 
-    // Position default scan volume neatly beside the board's anchor fiducial (+Y north of tag).
+    // Default scan volume next to board anchor tag (auto-snaps to (0,0,0) if a 360° Coaster is detected).
     const centerXM = anchor ? anchor.xM : preset.matWidthM * 0.5;
-    const centerYM = anchor ? anchor.yM + anchor.blackSizeM * 0.65 + defaultRadiusM + 0.016 : preset.matDepthM * 0.5;
+    const centerYM = anchor ? anchor.yM + anchor.blackSizeM * 0.65 + autoRadiusM + 0.015 : preset.matDepthM * 0.5;
 
     this.scanSession = {
       kind,
@@ -990,15 +975,14 @@ class ArOfWarApp {
         centerXM,
         centerYM,
         baseZM: 0,
-        radiusM: defaultRadiusM,
-        heightM: defaultHeightM,
+        radiusM: autoRadiusM,
+        heightM: autoHeightM,
       },
-      autoCapturing: false,
       sectors: new Map(),
-      extraViews: [],
       currentSector: -1,
       lastCaptureMs: 0,
       reconstructing: false,
+      prevFrameLuma: null,
     };
 
     this.renderer.setScanVolumeGuide(this.scanSession.volume);
@@ -1006,23 +990,16 @@ class ArOfWarApp {
     el<HTMLElement>('bottom-bar').classList.add('hidden');
     el<HTMLElement>('scan-hud').classList.remove('hidden');
 
-    const title = kind === 'mini' ? 'Scan Miniature (Orbit Around Fiducial)' : 'Scan Static Terrain (Orbit Around Fiducial)';
+    const title = kind === 'mini' ? 'Scanning Miniature (Auto 360°)' : 'Scanning Terrain (Auto 360°)';
     el<HTMLElement>('scan-hud-title').textContent = title;
     el<HTMLElement>('scan-hud-sub').textContent =
-      `Stand your ${kind === 'mini' ? 'unit' : 'terrain piece'} inside the golden ring near Tag #${anchor?.id ?? 0} (or tap the mat to reposition, or use a 360° Coaster), then tap Start Orbit.`;
-
-    const radMm = Math.round(defaultRadiusM * 1000);
-    const hMm = Math.round(defaultHeightM * 1000);
-    el<HTMLInputElement>('input-scan-radius').value = String(radMm);
-    el<HTMLElement>('scan-radius-val').textContent = String(radMm);
-    el<HTMLInputElement>('input-scan-height').value = String(hMm);
-    el<HTMLElement>('scan-height-val').textContent = String(hMm);
+      'Best: prop/hold phone steady and slowly spin the printed Scan Coaster 360° (or walk slowly around it). Model auto-generates at 12/12.';
     el<HTMLInputElement>('input-scan-name').value =
       kind === 'mini' ? `Scanned Mini ${this.localState.assets.length + 1}` : `Scanned Terrain ${this.localState.terrain.length + 1}`;
-
-    el<HTMLButtonElement>('btn-scan-toggle-capture').textContent = 'Start Orbit Capture';
     el<HTMLButtonElement>('btn-scan-reconstruct').disabled = true;
+
     this.renderScanCompassRing();
+    this.toast('Point at the printed Coaster (or Tag) and slowly rotate 360° — auto-capturing!');
   }
 
   private closeOrbitScanner(): void {
@@ -1031,110 +1008,100 @@ class ArOfWarApp {
     el<HTMLElement>('scan-hud').classList.add('hidden');
     el<HTMLElement>('bottom-bar').classList.remove('hidden');
     this.visualSlam.reset();
-    this.hideToast();
-  }
-
-  private toggleOrbitAutoCapture(): void {
-    if (!this.scanSession) return;
-    this.scanSession.autoCapturing = !this.scanSession.autoCapturing;
-    const btn = el<HTMLButtonElement>('btn-scan-toggle-capture');
-    btn.textContent = this.scanSession.autoCapturing ? 'Pause Orbit Capture' : 'Resume Orbit Capture';
-    if (this.scanSession.autoCapturing) {
-      this.toast('Walk/orbit your phone slowly 360° around the model — sectors capture automatically!');
-    }
   }
 
   private updateOrbitScanFromPose(
-    pose: BoardCameraPose,
+    instantPose: BoardCameraPose,
     K: CameraIntrinsics,
     rgba: Uint8ClampedArray,
+    detectedTags: DetectedAprilTag[],
+    hasLiveTagLock: boolean,
     nowMs: number,
   ): void {
     const sess = this.scanSession;
     if (!sess || sess.reconstructing) return;
 
-    const cam = getCameraCenterInBoard(pose);
+    // Low-motion sharpness gate: skip blurry mid-jerk frames!
+    const sampleStride = 16;
+    const sampleLen = Math.floor((K.width * K.height) / sampleStride);
+    const curLuma = new Uint8Array(sampleLen);
+    for (let i = 0; i < sampleLen; i++) {
+      const p = i * sampleStride * 4;
+      curLuma[i] = (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2]) >> 8;
+    }
+    let motionDelta = 0;
+    if (sess.prevFrameLuma && sess.prevFrameLuma.length === sampleLen) {
+      let diff = 0;
+      for (let i = 0; i < sampleLen; i++) diff += Math.abs(curLuma[i] - sess.prevFrameLuma[i]);
+      motionDelta = diff / sampleLen;
+    }
+    sess.prevFrameLuma = curLuma;
+
+    const cam = getCameraCenterInBoard(instantPose);
     const dx = cam[0] - sess.volume.centerXM;
     const dy = cam[1] - sess.volume.centerYM;
-    const dz = cam[2] - (sess.volume.baseZM + sess.volume.heightM * 0.4);
+    const dz = cam[2] - (sess.volume.baseZM + sess.volume.heightM * 0.35);
     const horiz = Math.hypot(dx, dy);
-    if (horiz < 0.04) return;
+    if (horiz < 0.05) return;
 
     const azDeg = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360;
     const elevDeg = (Math.atan2(dz, horiz) * 180) / Math.PI;
     const sector = Math.floor(azDeg / 30) % 12;
     sess.currentSector = sector;
 
+    // On the 4-tag Coaster, require live multi-tag lock (zero drift, zero lag).
+    // Next to a single board tag, accept live tag lock or tight SLAM lock.
+    const poseQualityOk = sess.usingCoaster
+      ? hasLiveTagLock && instantPose.reprojErrorPx < 2.2
+      : instantPose.reprojErrorPx < 2.2;
+
     if (
-      sess.autoCapturing &&
       !sess.sectors.has(sector) &&
-      pose.reprojErrorPx < 3.5 &&
-      elevDeg > 8 &&
-      elevDeg < 75 &&
-      nowMs - sess.lastCaptureMs > 260
+      poseQualityOk &&
+      motionDelta < 18 &&
+      elevDeg > 10 &&
+      elevDeg < 72 &&
+      nowMs - sess.lastCaptureMs > 280
     ) {
-      this.recordOrbitSectorView(sector, azDeg, elevDeg, pose, K, rgba, nowMs);
-    }
+      const view: OrbitScanView = {
+        azimuthDeg: azDeg,
+        elevationDeg: elevDeg,
+        width: K.width,
+        height: K.height,
+        rgba: new Uint8ClampedArray(rgba),
+        intrinsics: { ...K },
+        pose: {
+          R: instantPose.R.slice(),
+          t: [...instantPose.t] as [number, number, number],
+          reprojErrorPx: instantPose.reprojErrorPx,
+          visibleTagIds: instantPose.visibleTagIds.slice(),
+          timestampMs: nowMs,
+        },
+        detectedTags: detectedTags.map((d) => ({
+          ...d,
+          corners: [
+            { ...d.corners[0] },
+            { ...d.corners[1] },
+            { ...d.corners[2] },
+            { ...d.corners[3] },
+          ],
+          center: { ...d.center },
+        })),
+      };
 
-    this.renderScanCompassRing();
-  }
-
-  private snapCurrentOrbitView(manual: boolean): void {
-    const sess = this.scanSession;
-    if (!sess || !this.latestRawPose || !this.latestDetIntrinsics || !this.latestDetRgba) {
-      this.toast('Lock onto the fiducial tag first so camera pose is calibrated.');
-      return;
-    }
-    const pose = this.latestRawPose;
-    const cam = getCameraCenterInBoard(pose);
-    const dx = cam[0] - sess.volume.centerXM;
-    const dy = cam[1] - sess.volume.centerYM;
-    const dz = cam[2] - (sess.volume.baseZM + sess.volume.heightM * 0.4);
-    const azDeg = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360;
-    const elevDeg = (Math.atan2(dz, Math.max(0.01, Math.hypot(dx, dy))) * 180) / Math.PI;
-    const sector = Math.floor(azDeg / 30) % 12;
-
-    this.recordOrbitSectorView(sector, azDeg, elevDeg, pose, this.latestDetIntrinsics, this.latestDetRgba, performance.now(), manual);
-    this.renderScanCompassRing();
-  }
-
-  private recordOrbitSectorView(
-    sector: number,
-    azDeg: number,
-    elevDeg: number,
-    pose: BoardCameraPose,
-    K: CameraIntrinsics,
-    rgba: Uint8ClampedArray,
-    nowMs: number,
-    allowDuplicateSector = false,
-  ): void {
-    const sess = this.scanSession;
-    if (!sess) return;
-    const view: OrbitScanView = {
-      azimuthDeg: azDeg,
-      elevationDeg: elevDeg,
-      width: K.width,
-      height: K.height,
-      rgba: new Uint8ClampedArray(rgba),
-      intrinsics: { ...K },
-      pose: { R: pose.R.slice(), t: [...pose.t] as [number, number, number], reprojErrorPx: pose.reprojErrorPx, visibleTagIds: pose.visibleTagIds.slice(), timestampMs: nowMs },
-    };
-
-    if (!sess.sectors.has(sector)) {
       sess.sectors.set(sector, view);
-    } else if (allowDuplicateSector) {
-      sess.extraViews.push(view);
-    }
-    sess.lastCaptureMs = nowMs;
+      sess.lastCaptureMs = nowMs;
+      el<HTMLButtonElement>('btn-scan-reconstruct').disabled = sess.sectors.size < 6;
+      this.renderScanCompassRing();
 
-    const total = sess.sectors.size + sess.extraViews.length;
-    el<HTMLButtonElement>('btn-scan-reconstruct').disabled = total < 4;
-    if (sess.sectors.size >= 12) {
-      sess.autoCapturing = false;
-      el<HTMLButtonElement>('btn-scan-toggle-capture').textContent = '360° Complete!';
-      this.toast('All 12/12 orbit angles captured! Tap "Build 3D (.GLB)" to reconstruct.');
+      if (sess.sectors.size >= 12) {
+        // Auto-conclude scan & immediately generate the 3D model!
+        void this.finishOrbitReconstruction();
+        return;
+      }
+      this.toast(`Captured ${sess.sectors.size}/12 angles — keep rotating smoothly...`);
     } else {
-      this.toast(`Captured ${sess.sectors.size}/12 angles (${Math.round(azDeg)}°) — keep orbiting...`);
+      this.renderScanCompassRing();
     }
   }
 
@@ -1170,36 +1137,50 @@ class ArOfWarApp {
   private async finishOrbitReconstruction(): Promise<void> {
     const sess = this.scanSession;
     if (!sess || sess.reconstructing) return;
-    const allViews = [...sess.sectors.values(), ...sess.extraViews];
+    const allViews = [...sess.sectors.values()];
     if (allViews.length < 4) {
-      this.toast('Capture at least 4 angles around the object first.');
+      this.toast('Need at least 4 angles around the model.');
       return;
     }
 
     sess.reconstructing = true;
-    sess.autoCapturing = false;
     el<HTMLButtonElement>('btn-scan-reconstruct').disabled = true;
-    this.toast(`Carving 3D voxel hull & coloring mesh from ${allViews.length} angles...`);
+    el<HTMLElement>('scan-hud-sub').textContent = 'Building 3D model automatically (calibrating lens, cutting out background, carving mesh)...';
+    this.toast(`All ${allViews.length}/12 views captured! Building 3D model...`);
 
-    // Yield one frame so the toast updates before CPU/GPU meshing runs.
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, 40));
 
     try {
       const rawName = el<HTMLInputElement>('input-scan-name').value.trim() || `Scanned ${sess.kind}`;
-      const result = await runOrbitScanReconstruction(allViews, sess.volume, sess.kind, rawName);
-      const hash = await sha256Hex(result.glbBuffer);
+      const preset = getBoardPreset(this.localState.boardPresetId);
+      const tagSpecs = sess.usingCoaster ? getScanCoasterTags(sess.kind) : preset.tags;
 
+      const result = await runOrbitScanReconstruction(allViews, sess.volume, sess.kind, rawName, {
+        tagSpecs,
+        cutoutEngine: this.cutoutEngine,
+        onProgress: (msg) => {
+          this.toast(msg);
+          this.log(`[Scan] ${msg}`);
+        },
+      });
+
+      // Apply the auto-calibrated camera lens FOV across the app!
+      this.verticalFovDeg = Math.round(result.calibratedFovDeg);
+      el<HTMLInputElement>('input-fov').value = String(this.verticalFovDeg);
+      el<HTMLElement>('fov-value').textContent = String(this.verticalFovDeg);
+
+      const hash = await sha256Hex(result.glbBuffer);
       await saveGlbBlob(hash, result.glbBuffer);
       this.knownGlbHashes.add(hash);
       await this.renderer.registerGlbBlob(hash, result.glbBuffer);
 
-      this.lastScannedGlb = { name: rawName, buffer: result.glbBuffer };
-      el<HTMLButtonElement>('btn-scan-download-last').classList.remove('hidden');
+      const boardCenterX = preset.playOffsetXM + preset.playWidthM * 0.5;
+      const boardCenterY = preset.playOffsetYM + preset.playDepthM * 0.5;
 
       if (sess.kind === 'mini') {
         const baseId = el<HTMLSelectElement>('select-glb-base').value;
         const baseSpec = getBaseSpec(baseId);
-        const heightM = Math.max(0.022, result.meshData.sizeM[2]);
+        const heightM = Math.max(0.02, result.meshData.sizeM[2]);
         const newAsset: UnitAssetMeta = {
           id: `scan-${hash}`,
           name: `${rawName} (${baseSpec.label.split(' ')[0]})`,
@@ -1211,20 +1192,39 @@ class ArOfWarApp {
           glbHash: hash,
         };
         this.localState.assets.push(newAsset);
+        // Automatically deploy the freshly scanned mini on the board so the player sees it immediately!
+        this.localState.units.push({
+          id: `${this.siteId}-scanned-${Date.now()}`,
+          siteId: this.siteId,
+          assetId: newAsset.id,
+          label: rawName,
+          xM: boardCenterX,
+          yM: boardCenterY,
+          zM: 0,
+          yawRad: 0,
+          baseId,
+          heightM,
+          colorHex: this.localState.colorHex,
+          silhouette: 'custom-glb',
+          glbHash: hash,
+          confidence: 1,
+        });
         await this.commitLocalState();
         this.syncUiFromState();
         el<HTMLSelectElement>('select-active-asset').value = newAsset.id;
 
         this.log(
-          `Scanned mini "${rawName}" in ${result.elapsedMs}ms (${result.meshData.triangleCount} tris, ${(result.glbBuffer.byteLength / 1024).toFixed(0)} KB .glb, height ${(heightM * 1000).toFixed(0)} mm).`,
+          `Scanned mini "${rawName}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, AI cutout=${result.usedAiCutout}, ${result.meshData.triangleCount} tris, ${(result.meshData.sizeM[0] * 1000).toFixed(0)}x${(result.meshData.sizeM[1] * 1000).toFixed(0)}x${(heightM * 1000).toFixed(0)} mm).`,
         );
+        this.closeOrbitScanner();
+        await this.setViewMode('orbit');
+        this.renderer.focusOnPoint(boardCenterX, boardCenterY, heightM * 0.45, Math.max(0.14, heightM * 3.4));
         this.toast(
-          `Built 3D Mini "${rawName}" (${result.meshData.triangleCount} tris, ${(result.glbBuffer.byteLength / 1024).toFixed(0)} KB)! Ready to Place or Index DINOv2.`,
+          `3D Mini "${rawName}" ready (${(result.meshData.sizeM[2] * 1000).toFixed(0)} mm tall, ${result.meshData.triangleCount} tris)!`,
         );
       } else {
-        const preset = getBoardPreset(this.localState.boardPresetId);
-        const placeX = sess.usingCoaster ? preset.playOffsetXM + preset.playWidthM * 0.5 : sess.volume.centerXM;
-        const placeY = sess.usingCoaster ? preset.playOffsetYM + preset.playDepthM * 0.5 : sess.volume.centerYM;
+        const placeX = sess.usingCoaster ? boardCenterX : sess.volume.centerXM;
+        const placeY = sess.usingCoaster ? boardCenterY : sess.volume.centerYM;
         const shiftedPlanes: SupportPlane[] = result.supportPlanes.map((p) => ({
           ...p,
           minXM: p.minXM + placeX,
@@ -1250,30 +1250,20 @@ class ArOfWarApp {
         this.localState.terrain.push(piece);
         await this.commitLocalState();
         this.log(
-          `Scanned terrain "${rawName}" in ${result.elapsedMs}ms (${result.meshData.triangleCount} tris, ${(result.glbBuffer.byteLength / 1024).toFixed(0)} KB .glb, ${shiftedPlanes.length} elevated floors).`,
+          `Scanned terrain "${rawName}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, AI cutout=${result.usedAiCutout}, ${result.meshData.triangleCount} tris, ${shiftedPlanes.length} elevated floors).`,
         );
+        this.closeOrbitScanner();
+        await this.setViewMode('orbit');
+        this.renderer.focusOnPoint(placeX, placeY, result.meshData.sizeM[2] * 0.45, Math.max(0.26, result.meshData.sizeM[2] * 3.2));
         this.toast(
-          `Built 3D Terrain "${rawName}" (${result.meshData.triangleCount} tris, ${shiftedPlanes.length} elevated floors) & synced P2P!`,
+          `3D Terrain "${rawName}" ready (${result.meshData.triangleCount} tris, ${shiftedPlanes.length} elevated floors)!`,
         );
       }
-
-      this.closeOrbitScanner();
     } catch (err) {
       sess.reconstructing = false;
       el<HTMLButtonElement>('btn-scan-reconstruct').disabled = false;
       this.toast(`Scan failed: ${err instanceof Error ? err.message : String(err)}`);
     }
-  }
-
-  private downloadLastScannedGlb(): void {
-    if (!this.lastScannedGlb) return;
-    const blob = new Blob([this.lastScannedGlb.buffer], { type: 'model/gltf-binary' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${this.lastScannedGlb.name.toLowerCase().replace(/[^a-z0-9-_]+/g, '-')}.glb`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
   }
 
   private toggleTool(tool: ActiveTool): void {

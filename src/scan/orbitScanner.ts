@@ -1,7 +1,14 @@
 import * as THREE from 'three';
 import { extractSupportPlanesFromMesh } from '../render/models';
 import { BoardCameraPose, BoardTagSpec, CameraIntrinsics, SupportPlane } from '../types/game';
-import { getCameraCenterInBoard, projectBoardPoint } from '../vision/pnpSolver';
+import { DetectedAprilTag } from '../vision/apriltagDetector';
+import {
+  estimateCameraIntrinsics,
+  getCameraCenterInBoard,
+  projectBoardPoint,
+  solveBoardPoseFromTags,
+} from '../vision/pnpSolver';
+import { ForegroundCutoutEngine } from './foregroundCutout';
 
 export type ScanTargetKind = 'mini' | 'terrain';
 
@@ -24,6 +31,8 @@ export interface OrbitScanView {
   rgba: Uint8ClampedArray;
   intrinsics: CameraIntrinsics;
   pose: BoardCameraPose;
+  /** Raw AprilTag detections from this exact frame (enables automatic focal-length calibration). */
+  detectedTags?: DetectedAprilTag[];
   /** Optional externally provided binary foreground mask (1 = object, 0 = background). */
   mask?: Uint8Array;
 }
@@ -47,6 +56,8 @@ export interface OrbitScanResult {
   meshData: ReconstructedMeshData;
   glbBuffer: ArrayBuffer;
   supportPlanes: SupportPlane[];
+  calibratedFovDeg: number;
+  usedAiCutout: boolean;
   elapsedMs: number;
 }
 
@@ -77,40 +88,98 @@ export function getScanCoasterTags(kind: ScanTargetKind): BoardTagSpec[] {
 }
 
 /**
- * Computes a robust per-view binary foreground mask around the projected 3D scan volume.
- * Samples pixels on the perimeter ring just outside the projected scan volume to adapt automatically
- * to dark cutting mats, white desk paper, or wood tables (and subtracts an optional empty background).
+ * Automatically discovers the phone camera's true vertical FOV (focal length) from multi-tag
+ * fiducial views via 1D golden-section minimization of mean PnP reprojection error, and re-solves
+ * every captured view's instantaneous 6-DoF pose with the calibrated intrinsics.
+ * Eliminates manual FOV calibration sliders across arbitrary phones!
  */
-export function extractOrbitForegroundMask(
-  view: OrbitScanView,
-  volume: ScanVolume,
-  emptyBackgroundView?: OrbitScanView | null,
-): Uint8Array {
-  if (view.mask && view.mask.length === view.width * view.height) {
-    return view.mask;
+export function autoCalibrateViewsFromTags(
+  views: OrbitScanView[],
+  tagSpecs: BoardTagSpec[],
+  fallbackFovDeg = 60,
+): { views: OrbitScanView[]; calibratedFovDeg: number } {
+  const multiTagViews = views.filter((v) => (v.detectedTags?.length ?? 0) >= 2);
+  if (multiTagViews.length < 2) {
+    return { views, calibratedFovDeg: fallbackFovDeg };
   }
 
-  const { width, height, rgba, pose, intrinsics } = view;
-  const mask = new Uint8Array(width * height);
+  const evalFov = (fovDeg: number): number => {
+    let errSum = 0;
+    let count = 0;
+    for (const v of multiTagViews) {
+      const K = estimateCameraIntrinsics(v.width, v.height, fovDeg);
+      const pose = solveBoardPoseFromTags(v.detectedTags!, tagSpecs, K, v.pose.timestampMs);
+      if (pose && Number.isFinite(pose.reprojErrorPx)) {
+        errSum += pose.reprojErrorPx;
+        count++;
+      } else {
+        errSum += 50;
+        count++;
+      }
+    }
+    return count > 0 ? errSum / count : Infinity;
+  };
 
-  // Project the 8 corners of the 3D scan bounding box to tighten ROI.
+  // Golden-section search over realistic smartphone camera vertical FOV [40, 78] deg.
+  let lo = 40;
+  let hi = 78;
+  const invPhi = (Math.sqrt(5) - 1) / 2;
+  let c = hi - invPhi * (hi - lo);
+  let d = lo + invPhi * (hi - lo);
+  let fc = evalFov(c);
+  let fd = evalFov(d);
+
+  for (let iter = 0; iter < 14; iter++) {
+    if (fc < fd) {
+      hi = d;
+      d = c;
+      fd = fc;
+      c = hi - invPhi * (hi - lo);
+      fc = evalFov(c);
+    } else {
+      lo = c;
+      c = d;
+      fc = fd;
+      d = lo + invPhi * (hi - lo);
+      fd = evalFov(d);
+    }
+  }
+
+  const bestFov = 0.5 * (lo + hi);
+  const refinedViews = views.map((v) => {
+    const K = estimateCameraIntrinsics(v.width, v.height, bestFov);
+    if (v.detectedTags && v.detectedTags.length >= 1) {
+      const solved = solveBoardPoseFromTags(v.detectedTags, tagSpecs, K, v.pose.timestampMs);
+      if (solved && solved.reprojErrorPx < 5.0) {
+        return { ...v, intrinsics: K, pose: solved };
+      }
+    }
+    return { ...v, intrinsics: K };
+  });
+
+  return { views: refinedViews, calibratedFovDeg: bestFov };
+}
+
+/** Projects the 3D scan cylinder into an image ROI `[x0, y0, x1, y1]` plus per-row cylinder left/right edges. */
+function projectScanRoi(
+  view: OrbitScanView,
+  volume: ScanVolume,
+): { x0: number; y0: number; x1: number; y1: number; baseY: number } | null {
+  const { width, height, pose, intrinsics } = view;
   const r = volume.radiusM;
-  const boxCorners: [number, number, number][] = [
-    [volume.centerXM - r, volume.centerYM - r, volume.baseZM],
-    [volume.centerXM + r, volume.centerYM - r, volume.baseZM],
-    [volume.centerXM + r, volume.centerYM + r, volume.baseZM],
-    [volume.centerXM - r, volume.centerYM + r, volume.baseZM],
-    [volume.centerXM - r, volume.centerYM - r, volume.baseZM + volume.heightM],
-    [volume.centerXM + r, volume.centerYM - r, volume.baseZM + volume.heightM],
-    [volume.centerXM + r, volume.centerYM + r, volume.baseZM + volume.heightM],
-    [volume.centerXM - r, volume.centerYM + r, volume.baseZM + volume.heightM],
-  ];
+  const pts: [number, number, number][] = [];
+  for (const z of [volume.baseZM, volume.baseZM + volume.heightM]) {
+    for (let a = 0; a < 8; a++) {
+      const th = (Math.PI * 2 * a) / 8;
+      pts.push([volume.centerXM + Math.cos(th) * r, volume.centerYM + Math.sin(th) * r, z]);
+    }
+  }
 
   let minU = width;
   let maxU = 0;
   let minV = height;
   let maxV = 0;
-  for (const pt of boxCorners) {
+  for (const pt of pts) {
     const p = projectBoardPoint(pose, intrinsics, pt);
     if (p.zCam <= 0.03) continue;
     minU = Math.min(minU, p.u);
@@ -119,73 +188,130 @@ export function extractOrbitForegroundMask(
     maxV = Math.max(maxV, p.v);
   }
 
+  const centerBase = projectBoardPoint(pose, intrinsics, [volume.centerXM, volume.centerYM, volume.baseZM]);
   const x0 = Math.max(1, Math.floor(minU));
   const x1 = Math.min(width - 2, Math.ceil(maxU));
   const y0 = Math.max(1, Math.floor(minV));
   const y1 = Math.min(height - 2, Math.ceil(maxV));
-  if (x1 <= x0 || y1 <= y0) return mask;
+  if (x1 <= x0 + 6 || y1 <= y0 + 6) return null;
 
-  // If we have a closely aligned empty background frame from the same angle, use direct diff!
-  if (emptyBackgroundView && emptyBackgroundView.rgba.length === rgba.length) {
-    const bg = emptyBackgroundView.rgba;
-    for (let y = y0; y <= y1; y++) {
-      const row = y * width;
-      for (let x = x0; x <= x1; x++) {
-        const p = (row + x) * 4;
-        const diff =
-          Math.abs(rgba[p] - bg[p]) +
-          Math.abs(rgba[p + 1] - bg[p + 1]) +
-          Math.abs(rgba[p + 2] - bg[p + 2]);
-        if (diff > 64) mask[row + x] = 1;
-      }
+  return { x0, y0, x1, y1, baseY: Math.min(y1, Math.max(y0, Math.round(centerBase.v))) };
+}
+
+/**
+ * Geometric foreground silhouette extractor designed to survive real rooms/desks behind the miniature:
+ *  1. Masks out projected AprilTag black squares so fiducials can never bleed into the scan volume.
+ *  2. Samples background color **row-by-row** strictly outside the left & right edges of the projected
+ *     scan cylinder (handling white paper at bottom, wood desk in middle, and room wall at top!).
+ *  3. Filters soft cast shadows on white paper coasters.
+ *  4. Prunes disconnected floating background clutter by keeping only silhouettes connected to the
+ *     base region (bottom 45% of the scan box).
+ */
+export function extractOrbitForegroundMask(
+  view: OrbitScanView,
+  volume: ScanVolume,
+  tagSpecs: BoardTagSpec[] = [],
+): Uint8Array {
+  if (view.mask && view.mask.length === view.width * view.height) {
+    return view.mask;
+  }
+
+  const { width, height, rgba, pose, intrinsics } = view;
+  const mask = new Uint8Array(width * height);
+  const roi = projectScanRoi(view, volume);
+  if (!roi) return mask;
+
+  const { x0, y0, x1, y1, baseY } = roi;
+
+  // Build exclusion mask for printed AprilTag black squares + quiet zones so tags never carve as object.
+  const tagExcl = new Uint8Array(width * height);
+  for (const tag of tagSpecs) {
+    const half = tag.blackSizeM * 0.68;
+    const corners: [number, number, number][] = [
+      [tag.xM - half, tag.yM - half, tag.zM],
+      [tag.xM + half, tag.yM - half, tag.zM],
+      [tag.xM + half, tag.yM + half, tag.zM],
+      [tag.xM - half, tag.yM + half, tag.zM],
+    ];
+    let tMinU = width;
+    let tMaxU = 0;
+    let tMinV = height;
+    let tMaxV = 0;
+    for (const c of corners) {
+      const p = projectBoardPoint(pose, intrinsics, c);
+      if (p.zCam <= 0.03) continue;
+      tMinU = Math.min(tMinU, Math.floor(p.u));
+      tMaxU = Math.max(tMaxU, Math.ceil(p.u));
+      tMinV = Math.min(tMinV, Math.floor(p.v));
+      tMaxV = Math.max(tMaxV, Math.ceil(p.v));
     }
-    return cleanSilhouetteMask(mask, width, height, x0, x1, y0, y1);
-  }
-
-  // Automatic local background model sampled around the outer rim of the projected scan volume.
-  let bgR = 0;
-  let bgG = 0;
-  let bgB = 0;
-  let bgCnt = 0;
-  const ringPts: [number, number][] = [];
-  for (let a = 0; a < 24; a++) {
-    const ang = (2 * Math.PI * a) / 24;
-    const p = projectBoardPoint(pose, intrinsics, [
-      volume.centerXM + Math.cos(ang) * r * 1.18,
-      volume.centerYM + Math.sin(ang) * r * 1.18,
-      volume.baseZM,
-    ]);
-    const px = Math.round(p.u);
-    const py = Math.round(p.v);
-    if (p.zCam > 0.04 && px >= 2 && px < width - 2 && py >= 2 && py < height - 2) {
-      ringPts.push([px, py]);
-      const idx = (py * width + px) * 4;
-      bgR += rgba[idx];
-      bgG += rgba[idx + 1];
-      bgB += rgba[idx + 2];
-      bgCnt++;
+    tMinU = Math.max(0, tMinU);
+    tMaxU = Math.min(width - 1, tMaxU);
+    tMinV = Math.max(0, tMinV);
+    tMaxV = Math.min(height - 1, tMaxV);
+    for (let y = tMinV; y <= tMaxV; y++) {
+      const r = y * width;
+      for (let x = tMinU; x <= tMaxU; x++) tagExcl[r + x] = 1;
     }
   }
 
-  if (bgCnt === 0) return mask;
-  bgR /= bgCnt;
-  bgG /= bgCnt;
-  bgB /= bgCnt;
-
-  // Compute robust background color dispersion.
-  let varSum = 0;
-  for (const [px, py] of ringPts) {
-    const idx = (py * width + px) * 4;
-    const d = Math.hypot(rgba[idx] - bgR, rgba[idx + 1] - bgG, rgba[idx + 2] - bgB);
-    varSum += d;
-  }
-  const bgSpread = varSum / bgCnt;
-  const distThresh = Math.max(34, Math.min(72, bgSpread * 1.65 + 24));
-  const bgLum = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB;
-
+  // Row-wise left/right border background color estimation!
   for (let y = y0; y <= y1; y++) {
     const row = y * width;
+    let bgR = 0;
+    let bgG = 0;
+    let bgB = 0;
+    let cnt = 0;
+    const sampleXs: number[] = [];
+
+    for (let off = 4; off <= 20; off += 3) {
+      const lx = x0 - off;
+      const rx = x1 + off;
+      if (lx >= 1 && tagExcl[row + lx] === 0) sampleXs.push(lx);
+      if (rx < width - 1 && tagExcl[row + rx] === 0) sampleXs.push(rx);
+    }
+
+    // Fallback to top border if crop touches left & right screen edges.
+    if (sampleXs.length < 3) {
+      const topY = Math.max(1, y0 - 6);
+      const topRow = topY * width;
+      for (let x = x0; x <= x1; x += 8) {
+        if (tagExcl[topRow + x] === 0) {
+          const p = (topRow + x) * 4;
+          bgR += rgba[p];
+          bgG += rgba[p + 1];
+          bgB += rgba[p + 2];
+          cnt++;
+        }
+      }
+    } else {
+      for (const sx of sampleXs) {
+        const p = (row + sx) * 4;
+        bgR += rgba[p];
+        bgG += rgba[p + 1];
+        bgB += rgba[p + 2];
+        cnt++;
+      }
+    }
+    if (cnt === 0) continue;
+    bgR /= cnt;
+    bgG /= cnt;
+    bgB /= cnt;
+
+    let spread = 0;
+    if (sampleXs.length >= 3) {
+      for (const sx of sampleXs) {
+        const p = (row + sx) * 4;
+        spread += Math.hypot(rgba[p] - bgR, rgba[p + 1] - bgG, rgba[p + 2] - bgB);
+      }
+      spread /= sampleXs.length;
+    }
+
+    const bgLum = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB;
+    const distThresh = Math.max(32, Math.min(70, spread * 1.6 + 24));
+
     for (let x = x0; x <= x1; x++) {
+      if (tagExcl[row + x] === 1) continue;
       const p = (row + x) * 4;
       const cr = rgba[p];
       const cg = rgba[p + 1];
@@ -195,18 +321,25 @@ export function extractOrbitForegroundMask(
       const sat = Math.max(cr, cg, cb) - Math.min(cr, cg, cb);
       const lum = 0.299 * cr + 0.587 * cg + 0.114 * cb;
 
-      // Ignore pure bright-white fiducial quiet-zone paper if scanning on dark mat.
-      const isPaperGlare = bgLum < 100 && lum > 225 && sat < 20;
-      if (!isPaperGlare && (colorDist > distThresh || (sat > 26 && Math.abs(lum - bgLum) > 12))) {
+      // Reject soft neutral cast shadows on bright white coaster paper.
+      const isSoftWhitePaperShadow = bgLum > 175 && sat < 15 && lum > bgLum * 0.62;
+      // Reject bright paper glare if scanning on a dark cutting mat.
+      const isDarkMatGlare = bgLum < 95 && sat < 18 && lum > 220;
+
+      if (!isSoftWhitePaperShadow && !isDarkMatGlare && (colorDist > distThresh || (sat > 28 && Math.abs(lum - bgLum) > 10))) {
         mask[row + x] = 1;
       }
     }
   }
 
-  return cleanSilhouetteMask(mask, width, height, x0, x1, y0, y1);
+  return cleanAndAnchorSilhouette(mask, width, height, x0, x1, y0, y1, baseY);
 }
 
-function cleanSilhouetteMask(
+/**
+ * Removes 1-px speckle/grid lines (3x3 majority filter, NO fattening dilation!) and keeps only
+ * foreground components anchored to the base zone so floating background clutter is discarded.
+ */
+function cleanAndAnchorSilhouette(
   mask: Uint8Array,
   w: number,
   h: number,
@@ -214,12 +347,9 @@ function cleanSilhouetteMask(
   x1: number,
   y0: number,
   y1: number,
+  baseY: number,
 ): Uint8Array {
-  // Closing (dilate -> erode) fills specular pinholes; opening removes 1-px cutting-mat grid lines.
-  const tmp = new Uint8Array(w * h);
-  const out = new Uint8Array(w * h);
-
-  // 3x3 majority smooth pass 1 (removes thin grid lines).
+  const clean = new Uint8Array(w * h);
   for (let y = Math.max(1, y0); y <= Math.min(h - 2, y1); y++) {
     const r = y * w;
     for (let x = Math.max(1, x0); x <= Math.min(w - 2, x1); x++) {
@@ -227,34 +357,72 @@ function cleanSilhouetteMask(
         mask[r - w + x - 1] + mask[r - w + x] + mask[r - w + x + 1] +
         mask[r + x - 1] + mask[r + x] + mask[r + x + 1] +
         mask[r + w + x - 1] + mask[r + w + x] + mask[r + w + x + 1];
-      if (s >= 5) tmp[r + x] = 1;
+      if (s >= 5) clean[r + x] = 1;
     }
   }
 
-  // Dilate 1 px to keep slender weapons/banners/antennas intact during multi-view carving.
-  for (let y = Math.max(1, y0); y <= Math.min(h - 2, y1); y++) {
-    const r = y * w;
-    for (let x = Math.max(1, x0); x <= Math.min(w - 2, x1); x++) {
-      if (
-        tmp[r + x] ||
-        tmp[r + x - 1] ||
-        tmp[r + x + 1] ||
-        tmp[r - w + x] ||
-        tmp[r + w + x]
-      ) {
-        out[r + x] = 1;
+  // Connected-component pruning: keep only components touching the lower 50% (base anchor zone)
+  // around the center of the scan ring.
+  const visited = new Uint8Array(w * h);
+  const queue = new Int32Array((x1 - x0 + 3) * (y1 - y0 + 3));
+  const out = new Uint8Array(w * h);
+  const anchorTopY = Math.round(y0 + (baseY - y0) * 0.45);
+  const centerX = 0.5 * (x0 + x1);
+  const halfSpanX = 0.42 * (x1 - x0);
+
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const start = y * w + x;
+      if (clean[start] === 0 || visited[start] === 1) continue;
+
+      let head = 0;
+      let tail = 0;
+      queue[tail++] = start;
+      visited[start] = 1;
+      let touchesBaseZone = false;
+
+      while (head < tail) {
+        const cur = queue[head++];
+        const cy = (cur / w) | 0;
+        const cx = cur - cy * w;
+        if (cy >= anchorTopY && Math.abs(cx - centerX) <= halfSpanX) {
+          touchesBaseZone = true;
+        }
+        if (cx > x0 && clean[cur - 1] === 1 && visited[cur - 1] === 0) {
+          visited[cur - 1] = 1;
+          queue[tail++] = cur - 1;
+        }
+        if (cx < x1 && clean[cur + 1] === 1 && visited[cur + 1] === 0) {
+          visited[cur + 1] = 1;
+          queue[tail++] = cur + 1;
+        }
+        if (cy > y0 && clean[cur - w] === 1 && visited[cur - w] === 0) {
+          visited[cur - w] = 1;
+          queue[tail++] = cur - w;
+        }
+        if (cy < y1 && clean[cur + w] === 1 && visited[cur + w] === 0) {
+          visited[cur + w] = 1;
+          queue[tail++] = cur + w;
+        }
+      }
+
+      if (touchesBaseZone && tail >= 24) {
+        for (let i = 0; i < tail; i++) {
+          out[queue[i]] = 1;
+        }
       }
     }
   }
+
   return out;
 }
 
 /**
  * Reconstructs a watertight, vertex-colored, metric 3D surface mesh from calibrated multi-view
  * orbit images around a fiducial anchor using:
- *  1. Soft-consensus 3D visual-hull voxel carving
- *  2. Largest-component 3D denoising + box smoothing
- *  3. Naive Surface Nets watertight quad/triangle extraction + Taubin zero-shrink smoothing
+ *  1. High-resolution strict visual-hull voxel carving (auto-discovers exact metric object scale!)
+ *  2. Largest-component 3D denoising + subtle smoothing
+ *  3. Naive Surface Nets watertight surface extraction + Taubin zero-shrink smoothing
  *  4. Normal-weighted, visibility-checked multi-view RGB vertex coloring
  */
 export function reconstructMeshDataFromOrbitViews(
@@ -264,35 +432,25 @@ export function reconstructMeshDataFromOrbitViews(
     gridXY?: number;
     gridZ?: number;
     consensusThreshold?: number;
-    emptyBackgroundViews?: OrbitScanView[];
+    tagSpecs?: BoardTagSpec[];
+    precomputedMasks?: Uint8Array[];
   } = {},
 ): ReconstructedMeshData {
   if (views.length < 3) {
     throw new Error('Need at least 3 orbit viewpoints to reconstruct a 3D mesh.');
   }
 
-  const nx = options.gridXY ?? 44;
-  const ny = options.gridXY ?? 44;
-  const nz = options.gridZ ?? 48;
-  const consensusThreshold = options.consensusThreshold ?? 0.78;
+  const nx = options.gridXY ?? 56;
+  const ny = options.gridXY ?? 56;
+  const nz = options.gridZ ?? 64;
+  // High consensus (0.85+) produces crisp miniature limbs & weapons instead of bloated cylinders!
+  const consensusThreshold = options.consensusThreshold ?? (views.length >= 8 ? 0.85 : 0.8);
 
-  // 1. Compute foreground silhouette masks for all views.
-  const masks = views.map((v) => {
-    let closestEmpty: OrbitScanView | null = null;
-    if (options.emptyBackgroundViews && options.emptyBackgroundViews.length > 0) {
-      const cV = getCameraCenterInBoard(v.pose);
-      let bestD = 0.06;
-      for (const eb of options.emptyBackgroundViews) {
-        const cE = getCameraCenterInBoard(eb.pose);
-        const d = Math.hypot(cV[0] - cE[0], cV[1] - cE[1], cV[2] - cE[2]);
-        if (d < bestD) {
-          bestD = d;
-          closestEmpty = eb;
-        }
-      }
-    }
-    return extractOrbitForegroundMask(v, volume, closestEmpty);
-  });
+  // 1. Obtain foreground silhouette masks for all views.
+  const masks =
+    options.precomputedMasks && options.precomputedMasks.length === views.length
+      ? options.precomputedMasks
+      : views.map((v) => extractOrbitForegroundMask(v, volume, options.tagSpecs));
 
   // 2. Carve padded 3D occupancy scalar field (1-voxel zero border guarantees watertight surface).
   const px = nx + 2;
@@ -314,10 +472,9 @@ export function reconstructMeshDataFromOrbitViews(
       const wy = yStart + (iy + 0.5) * dy;
       for (let ix = 0; ix < nx; ix++) {
         const wx = xStart + (ix + 0.5) * dx;
-        // Cylindrical horizontal mask slightly tightens corners and cuts far-edge noise.
         const relX = wx - volume.centerXM;
         const relY = wy - volume.centerYM;
-        if (relX * relX + relY * relY > volume.radiusM * volume.radiusM * 1.15) continue;
+        if (relX * relX + relY * relY > volume.radiusM * volume.radiusM * 1.05) continue;
 
         let seen = 0;
         let hits = 0;
@@ -332,7 +489,7 @@ export function reconstructMeshDataFromOrbitViews(
           if (masks[k][vp * v.width + u] > 0) hits++;
         }
 
-        if (seen >= Math.min(3, views.length)) {
+        if (seen >= Math.min(4, views.length)) {
           const frac = hits / seen;
           if (frac >= consensusThreshold) {
             field[idx3(ix + 1, iy + 1, iz + 1)] = frac;
@@ -342,33 +499,26 @@ export function reconstructMeshDataFromOrbitViews(
     }
   }
 
-  // Keep only the largest 3D connected component so stray background specks never become floating blobs.
   keepLargestConnectedComponent3D(field, px, py, pz, consensusThreshold);
 
   let occupiedVoxels = 0;
   for (let i = 0; i < field.length; i++) {
     if (field[i] >= consensusThreshold) occupiedVoxels++;
   }
-  if (occupiedVoxels < 8) {
-    throw new Error('Could not isolate a 3D object inside the scan ring. Ensure the unit stands inside the ring with clear background contrast.');
+  if (occupiedVoxels < 10) {
+    throw new Error(
+      'Could not isolate the model inside the fiducial ring. Keep the coaster flat, avoid overlapping the tags, and ensure good lighting.',
+    );
   }
 
-  // 3. 1-pass 3D smoothing filter on the binary/scalar occupancy volume for organic curved surfaces.
   const smooth = smoothScalarField3D(field, px, py, pz);
-
-  // 4. Extract watertight Surface Nets mesh at iso = 0.45.
   const rawMesh = extractSurfaceNets(smooth, px, py, pz, 0.45, xStart - dx, yStart - dy, zStart - dz, dx, dy, dz);
   if (rawMesh.indices.length === 0) {
     throw new Error('Surface extraction produced an empty mesh.');
   }
 
-  // 5. Taubin zero-shrink smoothing (2 passes) removes voxel faceting cleanly.
   taubinSmoothMesh(rawMesh.positions, rawMesh.indices, 2);
-
-  // 6. Compute smooth outward vertex normals in board coordinates.
   const normals = computeVertexNormals(rawMesh.positions, rawMesh.indices);
-
-  // 7. Bake real painted colors from best facing, unoccluded orbit photos onto every vertex!
   const colors = projectVertexColorsFromViews(
     rawMesh.positions,
     normals,
@@ -386,7 +536,7 @@ export function reconstructMeshDataFromOrbitViews(
     consensusThreshold,
   );
 
-  // 8. Shift vertices into object-local centered coordinates (base bottom cleanly at Z = 0, centered XY).
+  // Auto-tight-crop into centered object-local coordinates with exact metric base at Z = 0.
   let minX = Infinity;
   let maxX = -Infinity;
   let minY = Infinity;
@@ -452,7 +602,6 @@ export function encodeScanToGlbBinary(meshData: ReconstructedMeshData, name = 's
   const vCount = meshData.vertexCount;
   const iCount = meshData.indices.length;
 
-  // Convert Board Z-up -> glTF Y-up (-90 deg around X: [x, y, z] -> [x, z, -y]).
   const posGltf = new Float32Array(vCount * 3);
   const normGltf = new Float32Array(vCount * 3);
   let minX = Infinity;
@@ -545,12 +694,10 @@ export function encodeScanToGlbBinary(meshData: ReconstructedMeshData, name = 's
   const view = new DataView(glb);
   const u8 = new Uint8Array(glb);
 
-  // 12-byte GLB header.
   view.setUint32(0, 0x46546c67, true); // "glTF"
-  view.setUint32(4, 2, true); // version 2
+  view.setUint32(4, 2, true);
   view.setUint32(8, totalLength, true);
 
-  // JSON chunk (padded with ASCII space 0x20 per glTF 2.0 spec).
   let offset = 12;
   view.setUint32(offset, jsonPaddedLength, true);
   view.setUint32(offset + 4, 0x4e4f534a, true); // "JSON"
@@ -559,7 +706,6 @@ export function encodeScanToGlbBinary(meshData: ReconstructedMeshData, name = 's
   for (let i = jsonBytes.byteLength; i < jsonPaddedLength; i++) u8[offset + i] = 0x20;
   offset += jsonPaddedLength;
 
-  // BIN chunk (padded with 0x00).
   view.setUint32(offset, binPaddedLength, true);
   view.setUint32(offset + 4, 0x004e4942, true); // "BIN\0"
   offset += 8;
@@ -591,26 +737,83 @@ export async function exportScanToGlb(
   return { glbBuffer, supportPlanes };
 }
 
-/** Full convenience runner: reconstructs mesh + exports binary .glb + extracts terrain support planes. */
+/**
+ * Full automatic 3D scan runner:
+ *  1. Auto-calibrates phone camera focal length from fiducials (no manual FOV slider!)
+ *  2. Runs AI general-object background removal on WebGPU (or row-wise + base-anchored fallback)
+ *  3. Carves 3D voxel visual hull + Surface Nets + multi-view vertex colors + binary .glb export
+ */
 export async function runOrbitScanReconstruction(
-  views: OrbitScanView[],
+  rawViews: OrbitScanView[],
   volume: ScanVolume,
   kind: ScanTargetKind,
   name: string,
-  emptyBackgroundViews?: OrbitScanView[],
+  options: {
+    tagSpecs?: BoardTagSpec[];
+    cutoutEngine?: ForegroundCutoutEngine;
+    onProgress?: (msg: string) => void;
+  } = {},
 ): Promise<OrbitScanResult> {
   const t0 = performance.now();
+  const tagSpecs = options.tagSpecs ?? getScanCoasterTags(kind);
+
+  options.onProgress?.('Auto-calibrating camera lens from fiducials...');
+  const { views, calibratedFovDeg } = autoCalibrateViewsFromTags(rawViews, tagSpecs);
+
+  // Try AI general-object cutout on tight projected ROIs when WebGPU/network is available.
+  let precomputedMasks: Uint8Array[] | undefined;
+  let usedAiCutout = false;
+  if (options.cutoutEngine && options.cutoutEngine.isAvailable) {
+    const loaded = await options.cutoutEngine.ensureLoaded(options.onProgress);
+    if (loaded) {
+      const aiMasks: Uint8Array[] = [];
+      let okAll = true;
+      for (let i = 0; i < views.length; i++) {
+        options.onProgress?.(`Cutting out model silhouette (${i + 1}/${views.length})...`);
+        const roi = projectScanRoi(views[i], volume);
+        if (!roi) {
+          okAll = false;
+          break;
+        }
+        const pad = 16;
+        const m = await options.cutoutEngine.segmentRoi(
+          views[i].rgba,
+          views[i].width,
+          views[i].height,
+          Math.max(0, roi.x0 - pad),
+          Math.max(0, roi.y0 - pad),
+          Math.min(views[i].width - 1, roi.x1 + pad),
+          Math.min(views[i].height - 1, roi.y1 + pad),
+        );
+        if (!m) {
+          okAll = false;
+          break;
+        }
+        aiMasks.push(m);
+      }
+      if (okAll && aiMasks.length === views.length) {
+        precomputedMasks = aiMasks;
+        usedAiCutout = true;
+      }
+    }
+  }
+
+  options.onProgress?.('Carving 3D mesh & projecting painted colors...');
   const meshData = reconstructMeshDataFromOrbitViews(views, volume, {
-    gridXY: kind === 'mini' ? 44 : 52,
-    gridZ: kind === 'mini' ? 52 : 42,
-    consensusThreshold: views.length >= 8 ? 0.75 : 0.72,
-    emptyBackgroundViews,
+    gridXY: kind === 'mini' ? 56 : 60,
+    gridZ: kind === 'mini' ? 64 : 50,
+    consensusThreshold: usedAiCutout ? 0.82 : 0.85,
+    tagSpecs,
+    precomputedMasks,
   });
+
   const { glbBuffer, supportPlanes } = await exportScanToGlb(meshData, name);
   return {
     meshData,
     glbBuffer,
     supportPlanes,
+    calibratedFovDeg,
+    usedAiCutout,
     elapsedMs: Math.round(performance.now() - t0),
   };
 }
@@ -685,7 +888,6 @@ function smoothScalarField3D(
       const base = z * slice + y * px;
       for (let x = 1; x < px - 1; x++) {
         const c = base + x;
-        // 7-point Gaussian-like kernel keeps corners sharper than 27-point box blur.
         const val =
           src[c] * 0.4 +
           (src[c - 1] + src[c + 1] + src[c - px] + src[c + px] + src[c - slice] + src[c + slice]) * 0.1;
@@ -696,9 +898,6 @@ function smoothScalarField3D(
   return dst;
 }
 
-/**
- * Watertight Naive Surface Nets isosurface extractor with verified outward triangle winding.
- */
 function extractSurfaceNets(
   field: Float32Array,
   px: number,
@@ -727,12 +926,11 @@ function extractSurfaceNets(
     [0, 0, 1], [1, 0, 1], [0, 1, 1], [1, 1, 1],
   ];
   const cubeEdges: [number, number][] = [
-    [0, 1], [2, 3], [4, 5], [6, 7], // X edges
-    [0, 2], [1, 3], [4, 6], [5, 7], // Y edges
-    [0, 4], [1, 5], [2, 6], [3, 7], // Z edges
+    [0, 1], [2, 3], [4, 5], [6, 7],
+    [0, 2], [1, 3], [4, 6], [5, 7],
+    [0, 4], [1, 5], [2, 6], [3, 7],
   ];
 
-  // Pass 1: place one dual vertex inside every active surface cell.
   const vals = new Float32Array(8);
   for (let z = 0; z < cz; z++) {
     for (let y = 0; y < cy; y++) {
@@ -785,13 +983,11 @@ function extractSurfaceNets(
     }
   };
 
-  // Pass 2: emit two triangles for every interior grid edge crossing the isosurface.
   for (let z = 1; z < pz - 1; z++) {
     for (let y = 1; y < py - 1; y++) {
       for (let x = 1; x < px - 1; x++) {
         const v0 = field[fIdx(x, y, z)] >= iso;
 
-        // +X edge: (x,y,z) -> (x+1,y,z)
         if (x + 1 < px - 1) {
           const vx = field[fIdx(x + 1, y, z)] >= iso;
           if (v0 !== vx) {
@@ -805,7 +1001,6 @@ function extractSurfaceNets(
           }
         }
 
-        // +Y edge: (x,y,z) -> (x,y+1,z)
         if (y + 1 < py - 1) {
           const vy = field[fIdx(x, y + 1, z)] >= iso;
           if (v0 !== vy) {
@@ -819,7 +1014,6 @@ function extractSurfaceNets(
           }
         }
 
-        // +Z edge: (x,y,z) -> (x,y,z+1)
         if (z + 1 < pz - 1) {
           const vz = field[fIdx(x, y, z + 1)] >= iso;
           if (v0 !== vz) {
@@ -842,7 +1036,6 @@ function extractSurfaceNets(
   };
 }
 
-/** Zero-shrinkage Taubin mesh smoothing (alternating +lambda and -mu Laplacian steps). */
 function taubinSmoothMesh(positions: Float32Array, indices: Uint32Array, iterations: number): void {
   const nVerts = positions.length / 3;
   const neighbors: Set<number>[] = Array.from({ length: nVerts }, () => new Set<number>());
@@ -914,10 +1107,6 @@ function computeVertexNormals(positions: Float32Array, indices: Uint32Array): Fl
   return normals;
 }
 
-/**
- * Projects multi-view camera RGB onto every surface vertex, weighted by normal-to-camera alignment
- * and checked against the carved voxel volume for self-occlusion.
- */
 function projectVertexColorsFromViews(
   positions: Float32Array,
   normals: Float32Array,
@@ -975,7 +1164,7 @@ function projectVertexColorsFromViews(
       const uz = toZ / dist;
 
       const cosAngle = nx * ux + ny * uy + nz * uz;
-      if (cosAngle < 0.08) continue;
+      if (cosAngle < 0.12) continue;
 
       const v = views[k];
       const proj = projectBoardPoint(v.pose, v.intrinsics, [vx, vy, vz]);
@@ -988,7 +1177,6 @@ function projectVertexColorsFromViews(
 
       const w = cosAngle * cosAngle;
       const pIdx = (vp * v.width + u) * 4;
-      // Convert sRGB [0..255] -> linear RGB [0..1] for physically correct Three.js PBR rendering.
       rSum += srgbToLinear(v.rgba[pIdx] / 255) * w;
       gSum += srgbToLinear(v.rgba[pIdx + 1] / 255) * w;
       bSum += srgbToLinear(v.rgba[pIdx + 2] / 255) * w;
@@ -1000,7 +1188,6 @@ function projectVertexColorsFromViews(
       colors[i * 3 + 1] = gSum / wSum;
       colors[i * 3 + 2] = bSum / wSum;
     } else {
-      // Neutral primed miniature grey fallback for underside vertices hidden from all views.
       colors[i * 3] = 0.25;
       colors[i * 3 + 1] = 0.27;
       colors[i * 3 + 2] = 0.3;

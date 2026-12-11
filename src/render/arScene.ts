@@ -153,6 +153,13 @@ export class ArTabletopRenderer {
     this.updateVisibilityForMode();
   }
 
+  /** Smoothly frames a freshly scanned mini or terrain piece up close in 3D Table view. */
+  focusOnPoint(xM: number, yM: number, zM: number, distanceM: number): void {
+    this.orbitCamera.position.set(xM, yM - distanceM * 0.85, zM + distanceM * 0.6);
+    this.controls.target.set(xM, yM, zM);
+    this.controls.update();
+  }
+
   setViewMode(mode: ViewMode): void {
     this.viewMode = mode;
     this.controls.enabled = mode === 'orbit';

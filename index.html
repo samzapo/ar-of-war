@@ -33,7 +33,7 @@
         <!-- Measurement / Toast banner -->
         <div id="status-banner" class="hidden"></div>
 
-        <!-- Interactive 360-degree Fiducial Orbit Scanner HUD -->
+        <!-- Interactive 360-degree Fiducial Orbit Scanner HUD (zero tuning knobs, auto-builds at 12/12) -->
         <div id="scan-hud" class="hidden">
           <div class="scan-hud-top">
             <div class="scan-ring-wrap">
@@ -41,29 +41,16 @@
               <span id="scan-ring-count">0/12</span>
             </div>
             <div class="scan-info">
-              <div class="scan-title" id="scan-hud-title">Scan Miniature Around Fiducial</div>
-              <div class="scan-sub" id="scan-hud-sub">Stand the model inside the golden ring near Tag #0 (or on a 360° Coaster), then tap Start Orbit.</div>
+              <div class="scan-title" id="scan-hud-title">Scanning 360° Around Fiducial</div>
+              <div class="scan-sub" id="scan-hud-sub">Hold or prop phone still and slowly spin the printed Coaster 360° (or walk slowly around it). Auto-builds when 12/12 complete.</div>
             </div>
           </div>
           <div class="scan-controls">
             <input id="input-scan-name" type="text" placeholder="Asset name (e.g. Intercessor #1)" />
-            <div class="scan-sliders">
-              <label>Radius <strong id="scan-radius-val">32</strong>mm
-                <input id="input-scan-radius" type="range" min="18" max="140" step="2" value="32" />
-              </label>
-              <label>Height <strong id="scan-height-val">65</strong>mm
-                <input id="input-scan-height" type="range" min="28" max="180" step="4" value="65" />
-              </label>
-            </div>
             <div class="row">
-              <button id="btn-scan-toggle-capture" class="btn btn-primary">Start Orbit Capture</button>
-              <button id="btn-scan-manual-snap" class="btn btn-secondary">Snap View</button>
-              <button id="btn-scan-reconstruct" class="btn btn-ok" disabled>Build 3D (.GLB)</button>
-            </div>
-            <div class="row">
-              <button id="btn-scan-print-coaster" class="btn btn-secondary">Print 360° Coaster</button>
-              <button id="btn-scan-download-last" class="btn btn-secondary hidden">Download .GLB</button>
-              <button id="btn-scan-cancel" class="btn btn-danger">Close Scanner</button>
+              <button id="btn-scan-reconstruct" class="btn btn-ok" disabled>Finish Now</button>
+              <button id="btn-scan-print-coaster" class="btn btn-secondary">Print Coaster</button>
+              <button id="btn-scan-cancel" class="btn btn-danger">Cancel</button>
             </div>
           </div>
         </div>
@@ -184,10 +171,6 @@
                   <option value="solid">Full Solid 3D</option>
                 </select>
               </label>
-              <label class="field">
-                <span>Camera Vertical FOV: <strong id="fov-value">60</strong>&deg;</span>
-                <input id="input-fov" type="range" min="42" max="80" step="1" value="60" />
-              </label>
               <label class="checkbox-row">
                 <input id="chk-tag-overlay" type="checkbox" checked />
                 <span>Show oriented tag labels &amp; SLAM feature points</span>
@@ -196,6 +179,13 @@
                 <button id="btn-enable-gyro" class="btn btn-secondary">Enable Gyro Bridge</button>
                 <button id="btn-reset-slam" class="btn btn-secondary">Reset SLAM Map</button>
               </div>
+              <details>
+                <summary>Advanced Lens Override (Auto-detected during scan)</summary>
+                <label class="field" style="margin-top:6px;">
+                  <span>Camera Vertical FOV: <strong id="fov-value">60</strong>&deg;</span>
+                  <input id="input-fov" type="range" min="42" max="80" step="1" value="60" />
+                </label>
+              </details>
             </div>
 
             <div class="card">

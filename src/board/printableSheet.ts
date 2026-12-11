@@ -1,4 +1,5 @@
 import { BoardPreset, INCH_TO_M } from '../types/game';
+import { getScanCoasterTags, ScanTargetKind } from '../scan/orbitScanner';
 import { generateTag36h11Svg, getTag36h11Bits, TAG36H11_BLACK_CELLS, TAG36H11_TOTAL_CELLS } from './apriltag36h11';
 import { computeTagDimensionSegments } from './boardConfig';
 
@@ -220,13 +221,101 @@ function buildCuttingMatTilesHtml(preset: BoardPreset): string {
 
 export function openPrintableCalibrationSheet(preset: BoardPreset): void {
   const html = buildPrintableHtml(preset);
+  openOrDownloadHtml(html, `ar-of-war-${preset.id}-tags.html`);
+}
+
+/**
+ * Generates a 1-page 100% scale printable 360-degree Fiducial Scan Coaster (tags #30..#33)
+ * with a dark matte center turntable ring so miniatures or small terrain pieces stay locked
+ * to fiducials from all 360 degrees during camera orbit scanning.
+ */
+export function buildScanCoasterHtml(kind: ScanTargetKind): string {
+  const tags = getScanCoasterTags(kind);
+  const pageMm = kind === 'mini' ? 190 : 280;
+  const cx = pageMm / 2;
+  const cy = pageMm / 2;
+  const ringRadiusMm = kind === 'mini' ? 40 : 88;
+  const tagRingMm = (kind === 'mini' ? 62 : 115);
+
+  const els: string[] = [
+    `<rect x="0" y="0" width="${pageMm}" height="${pageMm}" fill="#16181d"/>`,
+    // Dark center stage circle with faint crosshair to center the mini / terrain.
+    `<circle cx="${cx}" cy="${cy}" r="${ringRadiusMm}" fill="#111318" stroke="#f5b441" stroke-width="0.6" stroke-dasharray="3 2"/>`,
+    `<line x1="${cx - 10}" y1="${cy}" x2="${cx + 10}" y2="${cy}" stroke="#f5b441" stroke-width="0.35"/>`,
+    `<line x1="${cx}" y1="${cy - 10}" x2="${cx}" y2="${cy + 10}" stroke="#f5b441" stroke-width="0.35"/>`,
+    `<text x="${cx}" y="${cy + ringRadiusMm - 4}" text-anchor="middle" font-family="monospace" font-size="3.2" fill="#f5b441">PLACE ${kind === 'mini' ? 'MINIATURE' : 'TERRAIN PIECE'} HERE (CENTER)</text>`,
+    // Center-to-center tag diameter measurement line in mm.
+    `<line x1="${cx - tagRingMm}" y1="${cy}" x2="${cx + tagRingMm}" y2="${cy}" stroke="#38bdf8" stroke-width="0.35" stroke-dasharray="2 1.5" opacity="0.65"/>`,
+    `<text x="${cx}" y="${cy - ringRadiusMm + 6}" text-anchor="middle" font-family="monospace" font-size="2.8" fill="#7dd3fc">TAG SPACING: ${(tagRingMm * 2).toFixed(0)} mm (${tags[0].blackSizeM * 1000} mm tags)</text>`,
+  ];
+
+  for (const tag of tags) {
+    const tx = cx + tag.xM * 1000;
+    const ty = cy - tag.yM * 1000;
+    const blackMm = tag.blackSizeM * 1000;
+    const cellMm = blackMm / TAG36H11_BLACK_CELLS;
+    const totalMm = cellMm * TAG36H11_TOTAL_CELLS;
+    const x0 = tx - totalMm / 2;
+    const y0 = ty - totalMm / 2;
+
+    els.push(`<rect x="${x0.toFixed(3)}" y="${y0.toFixed(3)}" width="${totalMm.toFixed(3)}" height="${totalMm.toFixed(3)}" fill="#ffffff"/>`);
+    els.push(`<rect x="${(x0 + cellMm).toFixed(3)}" y="${(y0 + cellMm).toFixed(3)}" width="${blackMm.toFixed(3)}" height="${blackMm.toFixed(3)}" fill="#000000"/>`);
+
+    const bits = getTag36h11Bits(tag.id);
+    for (let r = 0; r < 6; r++) {
+      for (let c = 0; c < 6; c++) {
+        if (bits[r * 6 + c] === 1) {
+          els.push(
+            `<rect x="${(x0 + (c + 2) * cellMm).toFixed(3)}" y="${(y0 + (r + 2) * cellMm).toFixed(3)}" width="${cellMm.toFixed(3)}" height="${cellMm.toFixed(3)}" fill="#ffffff"/>`,
+          );
+        }
+      }
+    }
+    els.push(`<polygon points="${tx.toFixed(2)},${(y0 - 3.2).toFixed(2)} ${(tx - 1.6).toFixed(2)},${(y0 - 0.8).toFixed(2)} ${(tx + 1.6).toFixed(2)},${(y0 - 0.8).toFixed(2)}" fill="#f5b441"/>`);
+    els.push(`<text x="${tx.toFixed(2)}" y="${(y0 + totalMm + 3.2).toFixed(2)}" text-anchor="middle" font-family="monospace" font-size="2.6" fill="#cbd5e1">#${tag.id}</text>`);
+  }
+
+  // 100 mm print verification bar at bottom.
+  els.push(`<rect x="${(cx - 50).toFixed(2)}" y="${(pageMm - 9).toFixed(2)}" width="100" height="2.2" fill="#e5a93c"/>`);
+  els.push(`<text x="${cx}" y="${(pageMm - 10.5).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.8" fill="#e5a93c">VERIFY SCALE: EXACTLY 100 mm</text>`);
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>AR of War — 360° ${kind === 'mini' ? 'Miniature' : 'Terrain'} Scan Coaster (100% Scale)</title>
+<style>
+  @page { margin: 8mm; }
+  body { margin: 0; font-family: system-ui, sans-serif; color: #111; background: #fff; }
+  .bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4mm; font-size: 12px; }
+  @media print { .no-print { display: none; } }
+</style>
+</head>
+<body>
+  <div class="bar no-print">
+    <div><strong>360° ${kind === 'mini' ? 'Miniature' : 'Terrain'} Scan Coaster</strong> — Print at <strong>100% / Actual Size</strong>. Stand your piece in the center ring and slowly walk your phone around it!</div>
+    <button onclick="window.print()" style="padding:6px 12px;font-weight:600;cursor:pointer;">Print 100% Scale</button>
+  </div>
+  <svg xmlns="http://www.w3.org/2000/svg" width="${pageMm}mm" height="${pageMm}mm" viewBox="0 0 ${pageMm} ${pageMm}">
+    ${els.join('\n    ')}
+  </svg>
+</body>
+</html>`;
+}
+
+export function openPrintableScanCoaster(kind: ScanTargetKind): void {
+  const html = buildScanCoasterHtml(kind);
+  openOrDownloadHtml(html, `ar-of-war-scan-coaster-${kind}.html`);
+}
+
+function openOrDownloadHtml(html: string, filename: string): void {
   const popup = window.open('', '_blank');
   if (!popup) {
     const blob = new Blob([html], { type: 'text/html' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `ar-of-war-${preset.id}-tags.html`;
+    a.download = filename;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 5000);
     return;

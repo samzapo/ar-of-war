@@ -8,6 +8,7 @@ import {
   PlacedUnit,
   SiteState,
 } from '../types/game';
+import { ScanVolume } from '../scan/orbitScanner';
 import {
   createArPlayAreaGuide,
   createCuttingMatGroup,
@@ -42,6 +43,7 @@ export class ArTabletopRenderer {
   private readonly terrainGroup = new THREE.Group();
   private readonly unitsGroup = new THREE.Group();
   private readonly measureGroup = new THREE.Group();
+  private readonly scanGuideGroup = new THREE.Group();
 
   private readonly glbCache = new Map<string, THREE.Group>();
   private readonly raycaster = new THREE.Raycaster();
@@ -94,7 +96,14 @@ export class ArTabletopRenderer {
     this.controls.maxPolarAngle = Math.PI * 0.49;
 
     this.setupLights();
-    this.scene.add(this.matGroup, this.guideGroup, this.terrainGroup, this.unitsGroup, this.measureGroup);
+    this.scene.add(
+      this.matGroup,
+      this.guideGroup,
+      this.terrainGroup,
+      this.unitsGroup,
+      this.measureGroup,
+      this.scanGuideGroup,
+    );
 
     this.setBoardPreset(preset);
     this.startLoop();
@@ -343,6 +352,45 @@ export class ArTabletopRenderer {
 
   clearMeasure(): void {
     clearGroup(this.measureGroup);
+  }
+
+  /** Renders a live 3D translucent cylinder cage on the board/coaster showing the active orbit scan volume. */
+  setScanVolumeGuide(volume: ScanVolume | null): void {
+    clearGroup(this.scanGuideGroup);
+    if (!volume) return;
+
+    const r = volume.radiusM;
+    const h = volume.heightM;
+    const grp = new THREE.Group();
+    grp.position.set(volume.centerXM, volume.centerYM, volume.baseZM);
+
+    // Base glowing ring.
+    const baseRing = new THREE.Mesh(
+      new THREE.RingGeometry(Math.max(0.002, r - 0.003), r, 48),
+      new THREE.MeshBasicMaterial({ color: 0xf5b441, side: THREE.DoubleSide, transparent: true, opacity: 0.9 }),
+    );
+    baseRing.position.z = 0.0012;
+    grp.add(baseRing);
+
+    // Top ring + 4 vertical posts forming a clean 3D scan cage.
+    const topPts: THREE.Vector3[] = [];
+    for (let i = 0; i <= 48; i++) {
+      const a = (2 * Math.PI * i) / 48;
+      topPts.push(new THREE.Vector3(Math.cos(a) * r, Math.sin(a) * r, h));
+    }
+    const lineMat = new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.78 });
+    grp.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(topPts), lineMat));
+
+    const postPts: THREE.Vector3[] = [];
+    for (let k = 0; k < 4; k++) {
+      const a = (Math.PI * 0.5) * k;
+      const x = Math.cos(a) * r;
+      const y = Math.sin(a) * r;
+      postPts.push(new THREE.Vector3(x, y, 0), new THREE.Vector3(x, y, h));
+    }
+    grp.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(postPts), lineMat));
+
+    this.scanGuideGroup.add(grp);
   }
 
   /**

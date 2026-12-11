@@ -1,9 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { getTag36h11Bits, renderTag36h11ToRgba, TAG36H11_BLACK_CELLS, TAG36H11_TOTAL_CELLS } from '../src/board/apriltag36h11';
 import { computeTagDimensionSegments, getBoardPreset, getTagBoardCorners } from '../src/board/boardConfig';
-import { buildPrintableHtml } from '../src/board/printableSheet';
+import { buildPrintableHtml, buildScanCoasterHtml } from '../src/board/printableSheet';
 import { mergeSiteStates } from '../src/net/p2pRoom';
 import { BinaryMaskFrame, localizeMinisFromMasks } from '../src/pose/miniLocalizer';
+import { parseGlbToBoardObject } from '../src/render/models';
+import {
+  exportScanToGlb,
+  OrbitScanView,
+  reconstructMeshDataFromOrbitViews,
+  ScanVolume,
+} from '../src/scan/orbitScanner';
 import { BoardCameraPose, CameraIntrinsics, SiteState, SupportPlane } from '../src/types/game';
 import { detectAprilTags36h11, DetectedAprilTag } from '../src/vision/apriltagDetector';
 import {
@@ -479,5 +486,111 @@ describe('Single-tag anchored Visual Feature SLAM', () => {
     // Must have tracked multiple frames with ZERO tags visible and stayed sub-cm (< 10 mm)!
     expect(sawTagFreeSlamFrames).toBeGreaterThanOrEqual(3);
     expect(maxTagFreeErrMm).toBeLessThan(10.0);
+  });
+});
+
+describe('360-degree fiducial orbit 3D scanner', () => {
+  it('reconstructs a metric, vertex-colored, binary .glb 3D mesh from 12 orbit camera views', async () => {
+    const W = 200;
+    const H = 160;
+    const K = estimateCameraIntrinsics(W, H, 50);
+    const volume: ScanVolume = {
+      centerXM: 0,
+      centerYM: 0,
+      baseZM: 0,
+      radiusM: 0.032,
+      heightM: 0.06,
+    };
+
+    // Synthetic painted miniature: 30 mm wide blue armored body (z = 0..42 mm).
+    const trueRadius = 0.015;
+    const trueHeight = 0.042;
+    const views: OrbitScanView[] = [];
+
+    for (let k = 0; k < 12; k++) {
+      const azDeg = k * 30;
+      const az = (azDeg * Math.PI) / 180;
+      const elev = (30 * Math.PI) / 180;
+      const dist = 0.17;
+      const eye: [number, number, number] = [
+        Math.cos(az) * Math.cos(elev) * dist,
+        Math.sin(az) * Math.cos(elev) * dist,
+        0.02 + Math.sin(elev) * dist,
+      ];
+      const pose = lookAtBoardPose(eye, [0, 0, 0.02]);
+
+      // Dark matte cutting mat background.
+      const rgba = new Uint8ClampedArray(W * H * 4);
+      for (let i = 0; i < rgba.length; i += 4) {
+        rgba[i] = 28;
+        rgba[i + 1] = 32;
+        rgba[i + 2] = 38;
+        rgba[i + 3] = 255;
+      }
+
+      // Raycast cylinder silhouette in bright Ultramarine blue (R=45, G=115, B=235).
+      for (let z = 0; z <= trueHeight; z += 0.002) {
+        for (let r = 0; r <= trueRadius; r += 0.0025) {
+          const steps = r === 0 ? 1 : 20;
+          for (let a = 0; a < steps; a++) {
+            const th = (2 * Math.PI * a) / steps;
+            const p = projectBoardPoint(pose, K, [Math.cos(th) * r, Math.sin(th) * r, z]);
+            const px = Math.round(p.u);
+            const py = Math.round(p.v);
+            for (let dy = -1; dy <= 1; dy++) {
+              for (let dx = -1; dx <= 1; dx++) {
+                const nx = px + dx;
+                const ny = py + dy;
+                if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+                  const idx = (ny * W + nx) * 4;
+                  rgba[idx] = 45;
+                  rgba[idx + 1] = 115;
+                  rgba[idx + 2] = 235;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      views.push({ azimuthDeg: azDeg, elevationDeg: 30, width: W, height: H, rgba, intrinsics: K, pose });
+    }
+
+    const meshData = reconstructMeshDataFromOrbitViews(views, volume, { gridXY: 32, gridZ: 36 });
+    expect(meshData.vertexCount).toBeGreaterThan(80);
+    expect(meshData.triangleCount).toBeGreaterThan(140);
+
+    // Metric dimensions match true 30 mm diameter x 42 mm height within +/- 7 mm.
+    expect(Math.abs(meshData.sizeM[0] - trueRadius * 2) * 1000).toBeLessThan(7.0);
+    expect(Math.abs(meshData.sizeM[1] - trueRadius * 2) * 1000).toBeLessThan(7.0);
+    expect(Math.abs(meshData.sizeM[2] - trueHeight) * 1000).toBeLessThan(7.0);
+
+    // Vertex colors accurately capture the painted blue miniature (B channel strongly > R channel).
+    let rMean = 0;
+    let bMean = 0;
+    for (let i = 0; i < meshData.vertexCount; i++) {
+      rMean += meshData.colors[i * 3];
+      bMean += meshData.colors[i * 3 + 2];
+    }
+    expect(bMean / meshData.vertexCount).toBeGreaterThan((rMean / meshData.vertexCount) * 2.0);
+
+    // Binary .glb export starts with official glTF 2.0 magic bytes AND round-trips cleanly via Three.js GLTFLoader!
+    const { glbBuffer } = await exportScanToGlb(meshData, 'test-marine');
+    expect(glbBuffer.byteLength).toBeGreaterThan(1024);
+    const magic = new DataView(glbBuffer).getUint32(0, true);
+    expect(magic).toBe(0x46546c67);
+
+    const parsed = await parseGlbToBoardObject(glbBuffer);
+    expect(Math.abs(parsed.sizeM[2] - meshData.sizeM[2]) * 1000).toBeLessThan(1.0);
+  });
+
+  it('generates 100% scale printable 360-degree scan coasters for miniatures and terrain', () => {
+    for (const kind of ['mini', 'terrain'] as const) {
+      const html = buildScanCoasterHtml(kind);
+      expect(html).toContain('100 mm');
+      expect(html).toContain('#30');
+      expect(html).toContain('#33');
+      expect(html).toContain('<svg');
+    }
   });
 });

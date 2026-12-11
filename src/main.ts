@@ -1,12 +1,19 @@
 import './styles.css';
 import { BOARD_PRESETS, getBoardPreset, getTagBoardCorners } from './board/boardConfig';
-import { openPrintableCalibrationSheet } from './board/printableSheet';
+import { openPrintableCalibrationSheet, openPrintableScanCoaster } from './board/printableSheet';
 import { buildSampleSkirmish, createDefaultArmyCatalog } from './data/defaultCatalog';
 import { mergeSiteStates, P2pBattleRoom, parseTurnConfigJson, PeerPresence, PeerRole } from './net/p2pRoom';
 import { DinoV2Matcher } from './pose/dinov2Matcher';
 import { executeLocalizationJob } from './pose/miniLocalizer';
 import { ArTabletopRenderer, LocalRenderStyle, ViewMode } from './render/arScene';
 import { computeProceduralSupportPlanes, parseGlbToBoardObject } from './render/models';
+import {
+  getScanCoasterTags,
+  OrbitScanView,
+  runOrbitScanReconstruction,
+  ScanTargetKind,
+  ScanVolume,
+} from './scan/orbitScanner';
 import {
   listGlbHashes,
   loadGlbBlob,
@@ -34,11 +41,28 @@ import {
   UnitAssetMeta,
 } from './types/game';
 import { detectAprilTags36h11, DetectedAprilTag } from './vision/apriltagDetector';
-import { Correspondence2D3D, estimateCameraIntrinsics, solveBoardPoseFromTags } from './vision/pnpSolver';
+import {
+  Correspondence2D3D,
+  estimateCameraIntrinsics,
+  getCameraCenterInBoard,
+  solveBoardPoseFromTags,
+} from './vision/pnpSolver';
 import { PoseTrackerFilter } from './vision/poseFilter';
 import { SlamFeatureViz, VisualFeatureSlam } from './vision/visualSlam';
 
 type ActiveTool = 'none' | 'measure' | 'place-unit' | 'place-terrain';
+
+interface OrbitScanSession {
+  kind: ScanTargetKind;
+  usingCoaster: boolean;
+  volume: ScanVolume;
+  autoCapturing: boolean;
+  sectors: Map<number, OrbitScanView>;
+  extraViews: OrbitScanView[];
+  currentSector: number;
+  lastCaptureMs: number;
+  reconstructing: boolean;
+}
 
 function el<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -120,8 +144,11 @@ class ArOfWarApp {
   private detectTimer = 0;
   private latestRawPose: BoardCameraPose | null = null;
   private latestDetIntrinsics: CameraIntrinsics | null = null;
+  private latestDetRgba: Uint8ClampedArray | null = null;
   private processingFrame = false;
   private sweeping = false;
+  private scanSession: OrbitScanSession | null = null;
+  private lastScannedGlb: { name: string; buffer: ArrayBuffer } | null = null;
 
   // Offscreen canvas for AprilTag detection + sweep keyframe capture.
   private readonly detCanvas = document.createElement('canvas');
@@ -370,6 +397,37 @@ class ArOfWarApp {
       (ev.target as HTMLInputElement).value = '';
     });
 
+    el<HTMLButtonElement>('btn-scan-mini').addEventListener('click', () => void this.openOrbitScanner('mini'));
+    el<HTMLButtonElement>('btn-scan-terrain').addEventListener('click', () => void this.openOrbitScanner('terrain'));
+    el<HTMLButtonElement>('btn-print-mini-coaster').addEventListener('click', () => openPrintableScanCoaster('mini'));
+    el<HTMLButtonElement>('btn-print-terrain-coaster').addEventListener('click', () => openPrintableScanCoaster('terrain'));
+
+    // Live AR 360-degree Orbit Scanner HUD controls.
+    el<HTMLInputElement>('input-scan-radius').addEventListener('input', (ev) => {
+      const mm = Number((ev.target as HTMLInputElement).value);
+      el<HTMLElement>('scan-radius-val').textContent = String(mm);
+      if (this.scanSession) {
+        this.scanSession.volume.radiusM = mm / 1000;
+        this.renderer.setScanVolumeGuide(this.scanSession.volume);
+      }
+    });
+    el<HTMLInputElement>('input-scan-height').addEventListener('input', (ev) => {
+      const mm = Number((ev.target as HTMLInputElement).value);
+      el<HTMLElement>('scan-height-val').textContent = String(mm);
+      if (this.scanSession) {
+        this.scanSession.volume.heightM = mm / 1000;
+        this.renderer.setScanVolumeGuide(this.scanSession.volume);
+      }
+    });
+    el<HTMLButtonElement>('btn-scan-toggle-capture').addEventListener('click', () => this.toggleOrbitAutoCapture());
+    el<HTMLButtonElement>('btn-scan-manual-snap').addEventListener('click', () => this.snapCurrentOrbitView(true));
+    el<HTMLButtonElement>('btn-scan-reconstruct').addEventListener('click', () => void this.finishOrbitReconstruction());
+    el<HTMLButtonElement>('btn-scan-print-coaster').addEventListener('click', () => {
+      openPrintableScanCoaster(this.scanSession?.kind ?? 'mini');
+    });
+    el<HTMLButtonElement>('btn-scan-download-last').addEventListener('click', () => this.downloadLastScannedGlb());
+    el<HTMLButtonElement>('btn-scan-cancel').addEventListener('click', () => this.closeOrbitScanner());
+
     el<HTMLButtonElement>('btn-index-templates').addEventListener('click', () => void this.indexActiveAssetTemplates());
 
     // Bottom quick tools.
@@ -406,8 +464,8 @@ class ArOfWarApp {
     this.tagCanvas.height = h;
   }
 
-  private async setViewMode(mode: ViewMode): Promise<void> {
-    if (this.viewMode === mode) return;
+  private async setViewMode(mode: ViewMode): Promise<boolean> {
+    if (this.viewMode === mode) return true;
     this.viewMode = mode;
 
     el<HTMLButtonElement>('btn-mode-orbit').classList.toggle('chip-active', mode === 'orbit');
@@ -419,18 +477,20 @@ class ArOfWarApp {
         this.viewMode = 'orbit';
         el<HTMLButtonElement>('btn-mode-orbit').classList.add('chip-active');
         el<HTMLButtonElement>('btn-mode-ar').classList.remove('chip-active');
-        return;
+        return false;
       }
       this.videoEl.classList.add('active');
       this.renderer.setViewMode('ar');
       el<HTMLElement>('drawer').classList.remove('drawer-open');
       this.toast('Live AR active — point camera at your printed AprilTag mat.');
+      return true;
     } else {
       this.stopCamera();
       this.videoEl.classList.remove('active');
       this.clearTagOverlay();
       this.renderer.setViewMode('orbit');
       this.setTagBadge('Orbit View', 'pill-muted');
+      return true;
     }
   }
 
@@ -497,18 +557,42 @@ class ArOfWarApp {
 
       this.detCtx.drawImage(this.videoEl, 0, 0, targetW, targetH);
       const imgData = this.detCtx.getImageData(0, 0, targetW, targetH);
+      this.latestDetRgba = imgData.data;
       const tags = detectAprilTags36h11(imgData.data, targetW, targetH);
 
       const detK = estimateCameraIntrinsics(targetW, targetH, this.verticalFovDeg);
       this.latestDetIntrinsics = detK;
       const preset = getBoardPreset(this.localState.boardPresetId);
       const nowMs = performance.now();
-      const tagPose = solveBoardPoseFromTags(tags, preset.tags, detK, nowMs, this.trackerFilter.getLatest());
 
-      // Collect visible board tag 2D-3D correspondences for fused Tag+SLAM refinement.
+      // If scanning on a 360-degree Scan Coaster (tags #30..#33), automatically switch anchor tags to the coaster!
+      let activeTagSpecs = preset.tags;
+      if (this.scanSession) {
+        const coasterTags = getScanCoasterTags(this.scanSession.kind);
+        const coasterIds = new Set(coasterTags.map((t) => t.id));
+        const seesCoaster = tags.some((d) => coasterIds.has(d.id));
+        if (seesCoaster) {
+          activeTagSpecs = coasterTags;
+          if (!this.scanSession.usingCoaster) {
+            this.scanSession.usingCoaster = true;
+            this.scanSession.volume.centerXM = 0;
+            this.scanSession.volume.centerYM = 0;
+            this.scanSession.volume.baseZM = 0;
+            this.renderer.setScanVolumeGuide(this.scanSession.volume);
+            this.visualSlam.reset();
+            this.log('Detected 360° Scan Coaster (#30-#33) — locked scan volume to coaster center.');
+          }
+        } else if (this.scanSession.usingCoaster) {
+          activeTagSpecs = coasterTags;
+        }
+      }
+
+      const tagPose = solveBoardPoseFromTags(tags, activeTagSpecs, detK, nowMs, this.trackerFilter.getLatest());
+
+      // Collect visible tag 2D-3D correspondences for fused Tag+SLAM refinement.
       const tagCorrs: Correspondence2D3D[] = [];
       if (tagPose) {
-        const tagMap = new Map(preset.tags.map((t) => [t.id, t]));
+        const tagMap = new Map(activeTagSpecs.map((t) => [t.id, t]));
         for (const det of tags) {
           const spec = tagMap.get(det.id);
           if (!spec) continue;
@@ -545,7 +629,11 @@ class ArOfWarApp {
         this.drawTagOverlay(tags, slam.trackedFeatures, mapped.scale, mapped.offsetX, mapped.offsetY);
       }
 
-      const anchorId = preset.tags[0]?.id ?? 0;
+      if (this.scanSession && smoothed) {
+        this.updateOrbitScanFromPose(smoothed, detK, imgData.data, nowMs);
+      }
+
+      const anchorId = activeTagSpecs[0]?.id ?? 0;
       if (slam.mode === 'tag+slam') {
         this.setTagBadge(`Tag+SLAM · ${slam.inlierCount} pts`, 'pill-ok');
       } else if (slam.mode === 'tag-lock') {
@@ -875,6 +963,319 @@ class ArOfWarApp {
     this.toast(`Imported terrain "${piece.name}" (${shiftedPlanes.length} elevated floors).`);
   }
 
+  private async openOrbitScanner(kind: ScanTargetKind): Promise<void> {
+    if (this.viewMode !== 'ar') {
+      const ok = await this.setViewMode('ar');
+      if (!ok) return;
+    }
+
+    const preset = getBoardPreset(this.localState.boardPresetId);
+    const anchor = preset.tags[0];
+    const baseSpec = getBaseSpec(el<HTMLSelectElement>('select-glb-base').value);
+
+    const defaultRadiusM =
+      kind === 'mini'
+        ? Math.max(0.024, Math.min(0.09, Math.max(baseSpec.widthM, baseSpec.depthM) * 0.85))
+        : 0.088;
+    const defaultHeightM = kind === 'mini' ? 0.068 : 0.14;
+
+    // Position default scan volume neatly beside the board's anchor fiducial (+Y north of tag).
+    const centerXM = anchor ? anchor.xM : preset.matWidthM * 0.5;
+    const centerYM = anchor ? anchor.yM + anchor.blackSizeM * 0.65 + defaultRadiusM + 0.016 : preset.matDepthM * 0.5;
+
+    this.scanSession = {
+      kind,
+      usingCoaster: false,
+      volume: {
+        centerXM,
+        centerYM,
+        baseZM: 0,
+        radiusM: defaultRadiusM,
+        heightM: defaultHeightM,
+      },
+      autoCapturing: false,
+      sectors: new Map(),
+      extraViews: [],
+      currentSector: -1,
+      lastCaptureMs: 0,
+      reconstructing: false,
+    };
+
+    this.renderer.setScanVolumeGuide(this.scanSession.volume);
+    el<HTMLElement>('drawer').classList.remove('drawer-open');
+    el<HTMLElement>('bottom-bar').classList.add('hidden');
+    el<HTMLElement>('scan-hud').classList.remove('hidden');
+
+    const title = kind === 'mini' ? 'Scan Miniature (Orbit Around Fiducial)' : 'Scan Static Terrain (Orbit Around Fiducial)';
+    el<HTMLElement>('scan-hud-title').textContent = title;
+    el<HTMLElement>('scan-hud-sub').textContent =
+      `Stand your ${kind === 'mini' ? 'unit' : 'terrain piece'} inside the golden ring near Tag #${anchor?.id ?? 0} (or tap the mat to reposition, or use a 360° Coaster), then tap Start Orbit.`;
+
+    const radMm = Math.round(defaultRadiusM * 1000);
+    const hMm = Math.round(defaultHeightM * 1000);
+    el<HTMLInputElement>('input-scan-radius').value = String(radMm);
+    el<HTMLElement>('scan-radius-val').textContent = String(radMm);
+    el<HTMLInputElement>('input-scan-height').value = String(hMm);
+    el<HTMLElement>('scan-height-val').textContent = String(hMm);
+    el<HTMLInputElement>('input-scan-name').value =
+      kind === 'mini' ? `Scanned Mini ${this.localState.assets.length + 1}` : `Scanned Terrain ${this.localState.terrain.length + 1}`;
+
+    el<HTMLButtonElement>('btn-scan-toggle-capture').textContent = 'Start Orbit Capture';
+    el<HTMLButtonElement>('btn-scan-reconstruct').disabled = true;
+    this.renderScanCompassRing();
+  }
+
+  private closeOrbitScanner(): void {
+    this.scanSession = null;
+    this.renderer.setScanVolumeGuide(null);
+    el<HTMLElement>('scan-hud').classList.add('hidden');
+    el<HTMLElement>('bottom-bar').classList.remove('hidden');
+    this.visualSlam.reset();
+    this.hideToast();
+  }
+
+  private toggleOrbitAutoCapture(): void {
+    if (!this.scanSession) return;
+    this.scanSession.autoCapturing = !this.scanSession.autoCapturing;
+    const btn = el<HTMLButtonElement>('btn-scan-toggle-capture');
+    btn.textContent = this.scanSession.autoCapturing ? 'Pause Orbit Capture' : 'Resume Orbit Capture';
+    if (this.scanSession.autoCapturing) {
+      this.toast('Walk/orbit your phone slowly 360° around the model — sectors capture automatically!');
+    }
+  }
+
+  private updateOrbitScanFromPose(
+    pose: BoardCameraPose,
+    K: CameraIntrinsics,
+    rgba: Uint8ClampedArray,
+    nowMs: number,
+  ): void {
+    const sess = this.scanSession;
+    if (!sess || sess.reconstructing) return;
+
+    const cam = getCameraCenterInBoard(pose);
+    const dx = cam[0] - sess.volume.centerXM;
+    const dy = cam[1] - sess.volume.centerYM;
+    const dz = cam[2] - (sess.volume.baseZM + sess.volume.heightM * 0.4);
+    const horiz = Math.hypot(dx, dy);
+    if (horiz < 0.04) return;
+
+    const azDeg = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360;
+    const elevDeg = (Math.atan2(dz, horiz) * 180) / Math.PI;
+    const sector = Math.floor(azDeg / 30) % 12;
+    sess.currentSector = sector;
+
+    if (
+      sess.autoCapturing &&
+      !sess.sectors.has(sector) &&
+      pose.reprojErrorPx < 3.5 &&
+      elevDeg > 8 &&
+      elevDeg < 75 &&
+      nowMs - sess.lastCaptureMs > 260
+    ) {
+      this.recordOrbitSectorView(sector, azDeg, elevDeg, pose, K, rgba, nowMs);
+    }
+
+    this.renderScanCompassRing();
+  }
+
+  private snapCurrentOrbitView(manual: boolean): void {
+    const sess = this.scanSession;
+    if (!sess || !this.latestRawPose || !this.latestDetIntrinsics || !this.latestDetRgba) {
+      this.toast('Lock onto the fiducial tag first so camera pose is calibrated.');
+      return;
+    }
+    const pose = this.latestRawPose;
+    const cam = getCameraCenterInBoard(pose);
+    const dx = cam[0] - sess.volume.centerXM;
+    const dy = cam[1] - sess.volume.centerYM;
+    const dz = cam[2] - (sess.volume.baseZM + sess.volume.heightM * 0.4);
+    const azDeg = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360;
+    const elevDeg = (Math.atan2(dz, Math.max(0.01, Math.hypot(dx, dy))) * 180) / Math.PI;
+    const sector = Math.floor(azDeg / 30) % 12;
+
+    this.recordOrbitSectorView(sector, azDeg, elevDeg, pose, this.latestDetIntrinsics, this.latestDetRgba, performance.now(), manual);
+    this.renderScanCompassRing();
+  }
+
+  private recordOrbitSectorView(
+    sector: number,
+    azDeg: number,
+    elevDeg: number,
+    pose: BoardCameraPose,
+    K: CameraIntrinsics,
+    rgba: Uint8ClampedArray,
+    nowMs: number,
+    allowDuplicateSector = false,
+  ): void {
+    const sess = this.scanSession;
+    if (!sess) return;
+    const view: OrbitScanView = {
+      azimuthDeg: azDeg,
+      elevationDeg: elevDeg,
+      width: K.width,
+      height: K.height,
+      rgba: new Uint8ClampedArray(rgba),
+      intrinsics: { ...K },
+      pose: { R: pose.R.slice(), t: [...pose.t] as [number, number, number], reprojErrorPx: pose.reprojErrorPx, visibleTagIds: pose.visibleTagIds.slice(), timestampMs: nowMs },
+    };
+
+    if (!sess.sectors.has(sector)) {
+      sess.sectors.set(sector, view);
+    } else if (allowDuplicateSector) {
+      sess.extraViews.push(view);
+    }
+    sess.lastCaptureMs = nowMs;
+
+    const total = sess.sectors.size + sess.extraViews.length;
+    el<HTMLButtonElement>('btn-scan-reconstruct').disabled = total < 4;
+    if (sess.sectors.size >= 12) {
+      sess.autoCapturing = false;
+      el<HTMLButtonElement>('btn-scan-toggle-capture').textContent = '360° Complete!';
+      this.toast('All 12/12 orbit angles captured! Tap "Build 3D (.GLB)" to reconstruct.');
+    } else {
+      this.toast(`Captured ${sess.sectors.size}/12 angles (${Math.round(azDeg)}°) — keep orbiting...`);
+    }
+  }
+
+  private renderScanCompassRing(): void {
+    const sess = this.scanSession;
+    if (!sess) return;
+    const svg = document.getElementById('scan-ring-svg');
+    if (!svg) return;
+
+    const parts: string[] = [];
+    const r = 40;
+    const cx = 50;
+    const cy = 50;
+    for (let s = 0; s < 12; s++) {
+      const a0 = ((s * 30 - 90) * Math.PI) / 180;
+      const a1 = (((s + 1) * 30 - 94) * Math.PI) / 180;
+      const x0 = cx + Math.cos(a0) * r;
+      const y0 = cy + Math.sin(a0) * r;
+      const x1 = cx + Math.cos(a1) * r;
+      const y1 = cy + Math.sin(a1) * r;
+
+      const captured = sess.sectors.has(s);
+      const isCurr = s === sess.currentSector;
+      const color = captured ? '#22c55e' : isCurr ? '#f5b441' : 'rgba(148,163,184,0.28)';
+      parts.push(
+        `<path d="M ${x0.toFixed(1)} ${y0.toFixed(1)} A ${r} ${r} 0 0 1 ${x1.toFixed(1)} ${y1.toFixed(1)}" fill="none" stroke="${color}" stroke-width="${isCurr ? 9 : 7}" stroke-linecap="round"/>`,
+      );
+    }
+    svg.innerHTML = parts.join('');
+    el<HTMLElement>('scan-ring-count').textContent = `${sess.sectors.size}/12`;
+  }
+
+  private async finishOrbitReconstruction(): Promise<void> {
+    const sess = this.scanSession;
+    if (!sess || sess.reconstructing) return;
+    const allViews = [...sess.sectors.values(), ...sess.extraViews];
+    if (allViews.length < 4) {
+      this.toast('Capture at least 4 angles around the object first.');
+      return;
+    }
+
+    sess.reconstructing = true;
+    sess.autoCapturing = false;
+    el<HTMLButtonElement>('btn-scan-reconstruct').disabled = true;
+    this.toast(`Carving 3D voxel hull & coloring mesh from ${allViews.length} angles...`);
+
+    // Yield one frame so the toast updates before CPU/GPU meshing runs.
+    await new Promise((r) => setTimeout(r, 30));
+
+    try {
+      const rawName = el<HTMLInputElement>('input-scan-name').value.trim() || `Scanned ${sess.kind}`;
+      const result = await runOrbitScanReconstruction(allViews, sess.volume, sess.kind, rawName);
+      const hash = await sha256Hex(result.glbBuffer);
+
+      await saveGlbBlob(hash, result.glbBuffer);
+      this.knownGlbHashes.add(hash);
+      await this.renderer.registerGlbBlob(hash, result.glbBuffer);
+
+      this.lastScannedGlb = { name: rawName, buffer: result.glbBuffer };
+      el<HTMLButtonElement>('btn-scan-download-last').classList.remove('hidden');
+
+      if (sess.kind === 'mini') {
+        const baseId = el<HTMLSelectElement>('select-glb-base').value;
+        const baseSpec = getBaseSpec(baseId);
+        const heightM = Math.max(0.022, result.meshData.sizeM[2]);
+        const newAsset: UnitAssetMeta = {
+          id: `scan-${hash}`,
+          name: `${rawName} (${baseSpec.label.split(' ')[0]})`,
+          faction: 'Camera Scan',
+          baseId,
+          heightM,
+          colorHex: this.localState.colorHex,
+          silhouette: 'custom-glb',
+          glbHash: hash,
+        };
+        this.localState.assets.push(newAsset);
+        await this.commitLocalState();
+        this.syncUiFromState();
+        el<HTMLSelectElement>('select-active-asset').value = newAsset.id;
+
+        this.log(
+          `Scanned mini "${rawName}" in ${result.elapsedMs}ms (${result.meshData.triangleCount} tris, ${(result.glbBuffer.byteLength / 1024).toFixed(0)} KB .glb, height ${(heightM * 1000).toFixed(0)} mm).`,
+        );
+        this.toast(
+          `Built 3D Mini "${rawName}" (${result.meshData.triangleCount} tris, ${(result.glbBuffer.byteLength / 1024).toFixed(0)} KB)! Ready to Place or Index DINOv2.`,
+        );
+      } else {
+        const preset = getBoardPreset(this.localState.boardPresetId);
+        const placeX = sess.usingCoaster ? preset.playOffsetXM + preset.playWidthM * 0.5 : sess.volume.centerXM;
+        const placeY = sess.usingCoaster ? preset.playOffsetYM + preset.playDepthM * 0.5 : sess.volume.centerYM;
+        const shiftedPlanes: SupportPlane[] = result.supportPlanes.map((p) => ({
+          ...p,
+          minXM: p.minXM + placeX,
+          maxXM: p.maxXM + placeX,
+          minYM: p.minYM + placeY,
+          maxYM: p.maxYM + placeY,
+        }));
+        const piece: TerrainPiece = {
+          id: `${this.siteId}-scan-terrain-${Date.now()}`,
+          siteId: this.siteId,
+          name: rawName,
+          xM: placeX,
+          yM: placeY,
+          zM: 0,
+          yawRad: 0,
+          widthM: result.meshData.sizeM[0],
+          depthM: result.meshData.sizeM[1],
+          heightM: result.meshData.sizeM[2],
+          glbHash: hash,
+          kind: 'custom-glb',
+          supportPlanes: shiftedPlanes,
+        };
+        this.localState.terrain.push(piece);
+        await this.commitLocalState();
+        this.log(
+          `Scanned terrain "${rawName}" in ${result.elapsedMs}ms (${result.meshData.triangleCount} tris, ${(result.glbBuffer.byteLength / 1024).toFixed(0)} KB .glb, ${shiftedPlanes.length} elevated floors).`,
+        );
+        this.toast(
+          `Built 3D Terrain "${rawName}" (${result.meshData.triangleCount} tris, ${shiftedPlanes.length} elevated floors) & synced P2P!`,
+        );
+      }
+
+      this.closeOrbitScanner();
+    } catch (err) {
+      sess.reconstructing = false;
+      el<HTMLButtonElement>('btn-scan-reconstruct').disabled = false;
+      this.toast(`Scan failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private downloadLastScannedGlb(): void {
+    if (!this.lastScannedGlb) return;
+    const blob = new Blob([this.lastScannedGlb.buffer], { type: 'model/gltf-binary' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${this.lastScannedGlb.name.toLowerCase().replace(/[^a-z0-9-_]+/g, '-')}.glb`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
+
   private toggleTool(tool: ActiveTool): void {
     this.activeTool = this.activeTool === tool ? 'none' : tool;
     this.measurePointA = null;
@@ -897,6 +1298,21 @@ class ArOfWarApp {
   }
 
   private handleViewportTap(ev: MouseEvent): void {
+    // When Orbit Scanner is open on the board (not using a centered coaster), tapping the board repositions the golden scan ring!
+    if (this.scanSession && !this.scanSession.usingCoaster) {
+      const pt = this.renderer.pickBoardPoint(ev.clientX, ev.clientY);
+      if (pt) {
+        this.scanSession.volume.centerXM = pt[0];
+        this.scanSession.volume.centerYM = pt[1];
+        this.scanSession.volume.baseZM = pt[2];
+        this.renderer.setScanVolumeGuide(this.scanSession.volume);
+        this.toast(
+          `Centered scan ring at (${(pt[0] * 1000).toFixed(0)} mm, ${(pt[1] * 1000).toFixed(0)} mm) — tap Start Orbit Capture.`,
+        );
+      }
+      return;
+    }
+
     if (this.activeTool === 'none') return;
     const pt = this.renderer.pickBoardPoint(ev.clientX, ev.clientY);
     if (!pt) return;

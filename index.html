@@ -33,6 +33,41 @@
         <!-- Measurement / Toast banner -->
         <div id="status-banner" class="hidden"></div>
 
+        <!-- Interactive 360-degree Fiducial Orbit Scanner HUD -->
+        <div id="scan-hud" class="hidden">
+          <div class="scan-hud-top">
+            <div class="scan-ring-wrap">
+              <svg id="scan-ring-svg" viewBox="0 0 100 100" width="64" height="64"></svg>
+              <span id="scan-ring-count">0/12</span>
+            </div>
+            <div class="scan-info">
+              <div class="scan-title" id="scan-hud-title">Scan Miniature Around Fiducial</div>
+              <div class="scan-sub" id="scan-hud-sub">Stand the model inside the golden ring near Tag #0 (or on a 360° Coaster), then tap Start Orbit.</div>
+            </div>
+          </div>
+          <div class="scan-controls">
+            <input id="input-scan-name" type="text" placeholder="Asset name (e.g. Intercessor #1)" />
+            <div class="scan-sliders">
+              <label>Radius <strong id="scan-radius-val">32</strong>mm
+                <input id="input-scan-radius" type="range" min="18" max="140" step="2" value="32" />
+              </label>
+              <label>Height <strong id="scan-height-val">65</strong>mm
+                <input id="input-scan-height" type="range" min="28" max="180" step="4" value="65" />
+              </label>
+            </div>
+            <div class="row">
+              <button id="btn-scan-toggle-capture" class="btn btn-primary">Start Orbit Capture</button>
+              <button id="btn-scan-manual-snap" class="btn btn-secondary">Snap View</button>
+              <button id="btn-scan-reconstruct" class="btn btn-ok" disabled>Build 3D (.GLB)</button>
+            </div>
+            <div class="row">
+              <button id="btn-scan-print-coaster" class="btn btn-secondary">Print 360° Coaster</button>
+              <button id="btn-scan-download-last" class="btn btn-secondary hidden">Download .GLB</button>
+              <button id="btn-scan-cancel" class="btn btn-danger">Close Scanner</button>
+            </div>
+          </div>
+        </div>
+
         <!-- Bottom quick-action bar -->
         <div id="bottom-bar">
           <button id="btn-capture-baseline" class="action-btn" title="Record empty static terrain frames for change detection">
@@ -194,14 +229,18 @@
                 <select id="select-active-asset"></select>
               </label>
               <div class="row">
+                <button id="btn-scan-mini" class="btn btn-primary">Scan Mini (Camera)</button>
                 <label class="btn btn-secondary file-btn">
-                  Import Mini .GLB
+                  Import .GLB
                   <input id="input-import-mini-glb" type="file" accept=".glb,.gltf" hidden />
                 </label>
+              </div>
+              <div class="row">
                 <button id="btn-index-templates" class="btn btn-secondary">Index DINOv2 Views</button>
+                <button id="btn-print-mini-coaster" class="btn btn-secondary">Print Mini Coaster</button>
               </div>
               <label class="field">
-                <span>Base Size for New .GLB Mini</span>
+                <span>Base Size for Scanned / Imported Mini</span>
                 <select id="select-glb-base"></select>
               </label>
             </div>
@@ -218,11 +257,13 @@
                 <button id="btn-tool-terrain" class="btn btn-secondary">Tap to Place</button>
               </div>
               <div class="row" style="margin-top:8px;">
+                <button id="btn-scan-terrain" class="btn btn-primary">Scan Terrain (Camera)</button>
                 <label class="btn btn-secondary file-btn">
-                  Import Scanned Terrain .GLB
+                  Import .GLB
                   <input id="input-import-terrain-glb" type="file" accept=".glb,.gltf" hidden />
                 </label>
               </div>
+              <button id="btn-print-terrain-coaster" class="btn btn-secondary">Print 360° Terrain Coaster (Optional)</button>
             </div>
 
             <div class="card">

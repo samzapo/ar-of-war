@@ -6,6 +6,7 @@ import { computeTagDimensionSegments } from './boardConfig';
 /**
  * Opens a clean print-ready window containing exact-scale (mm) fiducial markers and clear
  * center-to-center millimeter spacing dimensions for the chosen board preset.
+ * All printable pages use white ink-saver backgrounds so only the fiducials and thin guides use ink.
  */
 export function buildPrintableHtml(preset: BoardPreset): string {
   if (preset.id === 'desk-test-letter' || preset.id === 'desk-test-1tag-slam') {
@@ -21,19 +22,20 @@ function buildDeskTestSheetHtml(preset: BoardPreset): string {
   const dims = computeTagDimensionSegments(preset);
 
   const elements: string[] = [];
-  elements.push(`<rect x="0" y="0" width="${widthMm.toFixed(2)}" height="${heightMm.toFixed(2)}" fill="#16181d" stroke="#000" stroke-width="0.4"/>`);
+  // White ink-saver sheet with thin black outline.
+  elements.push(`<rect x="0" y="0" width="${widthMm.toFixed(2)}" height="${heightMm.toFixed(2)}" fill="#ffffff" stroke="#1e293b" stroke-width="0.45"/>`);
 
-  // 1-inch Warhammer grid lines.
+  // Thin 1-inch Warhammer grid lines (light slate ink).
   for (let x = 0; x <= widthMm + 0.1; x += inchMm) {
-    elements.push(`<line x1="${x.toFixed(2)}" y1="0" x2="${x.toFixed(2)}" y2="${heightMm.toFixed(2)}" stroke="#64748b" stroke-width="0.25"/>`);
+    elements.push(`<line x1="${x.toFixed(2)}" y1="0" x2="${x.toFixed(2)}" y2="${heightMm.toFixed(2)}" stroke="#cbd5e1" stroke-width="0.25"/>`);
   }
   for (let y = 0; y <= heightMm + 0.1; y += inchMm) {
     const svgY = heightMm - y;
-    elements.push(`<line x1="0" y1="${svgY.toFixed(2)}" x2="${widthMm.toFixed(2)}" y2="${svgY.toFixed(2)}" stroke="#64748b" stroke-width="0.25"/>`);
+    elements.push(`<line x1="0" y1="${svgY.toFixed(2)}" x2="${widthMm.toFixed(2)}" y2="${svgY.toFixed(2)}" stroke="#cbd5e1" stroke-width="0.25"/>`);
   }
 
-  // For single-tag SLAM desk sheet, add subtle non-repeating tactical ticks at grid intersections
-  // so visual-feature SLAM has rich, unambiguous corners across the entire sheet!
+  // For single-tag SLAM desk sheet, add thin non-repeating corner ticks at grid intersections
+  // so visual-feature SLAM has rich, unambiguous features with minimal ink!
   if (preset.tags.length === 1) {
     const glyphs = ['+', '×', '◈', '◩', '◪', '▲', '●', '■'];
     let gIdx = 0;
@@ -41,18 +43,17 @@ function buildDeskTestSheetHtml(preset: BoardPreset): string {
       for (let yi = 1; yi < Math.round(heightMm / inchMm); yi++) {
         const gx = xi * inchMm;
         const gy = heightMm - yi * inchMm;
-        // Skip area around Tag #20.
         if (gx < 62 && gy > heightMm - 62) continue;
         const glyph = glyphs[(gIdx++ * 5 + xi * 3 + yi) % glyphs.length];
         elements.push(
-          `<text x="${gx.toFixed(1)}" y="${(gy + 1.2).toFixed(1)}" text-anchor="middle" font-family="monospace" font-size="3.4" fill="#94a3b8" opacity="0.65">${glyph}</text>`,
+          `<text x="${gx.toFixed(1)}" y="${(gy + 1.2).toFixed(1)}" text-anchor="middle" font-family="monospace" font-size="3.4" fill="#475569">${glyph}</text>`,
         );
       }
     }
   }
 
   // Center objective crosshair.
-  elements.push(`<circle cx="${(widthMm / 2).toFixed(2)}" cy="${(heightMm / 2).toFixed(2)}" r="20" fill="none" stroke="#e5a93c" stroke-width="0.4" stroke-dasharray="2 1.5"/>`);
+  elements.push(`<circle cx="${(widthMm / 2).toFixed(2)}" cy="${(heightMm / 2).toFixed(2)}" r="20" fill="none" stroke="#b45309" stroke-width="0.45" stroke-dasharray="2.5 1.8"/>`);
 
   // Dimension lines in mm between tags (or from mat origin for single-tag SLAM).
   for (const seg of dims) {
@@ -62,9 +63,9 @@ function buildDeskTestSheetHtml(preset: BoardPreset): string {
     const y2 = heightMm - seg.y2M * 1000;
     const mx = (x1 + x2) * 0.5;
     const my = (y1 + y2) * 0.5;
-    elements.push(`<line x1="${x1.toFixed(2)}" y1="${y1.toFixed(2)}" x2="${x2.toFixed(2)}" y2="${y2.toFixed(2)}" stroke="#38bdf8" stroke-width="0.45" stroke-dasharray="2 1.2"/>`);
-    elements.push(`<rect x="${(mx - 12).toFixed(2)}" y="${(my - 2.6).toFixed(2)}" width="24" height="5.2" rx="1.2" fill="#0f172a" stroke="#38bdf8" stroke-width="0.3"/>`);
-    elements.push(`<text x="${mx.toFixed(2)}" y="${(my + 1.1).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.8" fill="#7dd3fc">${seg.label}</text>`);
+    elements.push(`<line x1="${x1.toFixed(2)}" y1="${y1.toFixed(2)}" x2="${x2.toFixed(2)}" y2="${y2.toFixed(2)}" stroke="#0284c7" stroke-width="0.4" stroke-dasharray="2 1.2"/>`);
+    elements.push(`<rect x="${(mx - 12).toFixed(2)}" y="${(my - 2.6).toFixed(2)}" width="24" height="5.2" rx="1.2" fill="#ffffff" stroke="#0284c7" stroke-width="0.35"/>`);
+    elements.push(`<text x="${mx.toFixed(2)}" y="${(my + 1.1).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.8" fill="#0369a1">${seg.label}</text>`);
   }
 
   // Embed exact-scale tag36h11 markers at their board coordinates (SVG Y is inverted from board +Y).
@@ -91,27 +92,29 @@ function buildDeskTestSheetHtml(preset: BoardPreset): string {
       }
     }
     // TOP orientation triangle strictly above the white quiet zone.
-    elements.push(`<polygon points="${cxMm.toFixed(2)},${(y0 - 3.6).toFixed(2)} ${(cxMm - 1.8).toFixed(2)},${(y0 - 1.0).toFixed(2)} ${(cxMm + 1.8).toFixed(2)},${(y0 - 1.0).toFixed(2)}" fill="#f5b441"/>`);
+    elements.push(`<polygon points="${cxMm.toFixed(2)},${(y0 - 3.6).toFixed(2)} ${(cxMm - 1.8).toFixed(2)},${(y0 - 1.0).toFixed(2)} ${(cxMm + 1.8).toFixed(2)},${(y0 - 1.0).toFixed(2)}" fill="#b45309"/>`);
     elements.push(
-      `<text x="${cxMm.toFixed(2)}" y="${(y0 - 4.4).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.7" fill="#f5b441">TOP #${tag.id} (${blackMm.toFixed(0)} mm)</text>`,
+      `<text x="${cxMm.toFixed(2)}" y="${(y0 - 4.4).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.7" fill="#0f172a">TOP #${tag.id} (${blackMm.toFixed(0)} mm)</text>`,
     );
   }
 
-  // 100 mm calibration ruler bar along the top-right margin.
+  // Thin 100 mm calibration ruler bar along the top-right margin (ink-friendly hairline + ticks).
   const barX = widthMm - 108;
   const barY = 10;
-  elements.push(`<rect x="${barX.toFixed(2)}" y="${barY.toFixed(2)}" width="100" height="2.4" fill="#e5a93c"/>`);
+  elements.push(`<line x1="${barX.toFixed(2)}" y1="${barY.toFixed(2)}" x2="${(barX + 100).toFixed(2)}" y2="${barY.toFixed(2)}" stroke="#111111" stroke-width="0.6"/>`);
+  elements.push(`<line x1="${barX.toFixed(2)}" y1="${(barY - 2).toFixed(2)}" x2="${barX.toFixed(2)}" y2="${(barY + 2).toFixed(2)}" stroke="#111111" stroke-width="0.6"/>`);
+  elements.push(`<line x1="${(barX + 100).toFixed(2)}" y1="${(barY - 2).toFixed(2)}" x2="${(barX + 100).toFixed(2)}" y2="${(barY + 2).toFixed(2)}" stroke="#111111" stroke-width="0.6"/>`);
   elements.push(
-    `<text x="${(barX + 50).toFixed(2)}" y="${(barY - 1.6).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="3.0" fill="#e5a93c">VERIFY PRINT SCALE: EXACTLY 100 mm (3.94 in)</text>`,
+    `<text x="${(barX + 50).toFixed(2)}" y="${(barY - 2.4).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.9" fill="#111111">VERIFY PRINT SCALE: EXACTLY 100 mm (3.94 in)</text>`,
   );
 
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>AR of War — ${preset.name} (100% Scale)</title>
+<title>AR of War — ${preset.name} (100% Scale · US Letter / A4)</title>
 <style>
-  @page { size: landscape; margin: 8mm; }
+  @page { size: letter landscape; margin: 10mm; }
   body { margin: 0; font-family: system-ui, sans-serif; background: #fff; color: #111; }
   .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4mm; font-size: 11px; }
   .btn { padding: 6px 12px; font-weight: 600; cursor: pointer; }
@@ -120,7 +123,7 @@ function buildDeskTestSheetHtml(preset: BoardPreset): string {
 </head>
 <body>
   <div class="header no-print">
-    <div><strong>AR of War — ${preset.name}</strong> · Print at <strong>100% / Actual Size</strong> (disable "Fit to Page").</div>
+    <div><strong>AR of War — ${preset.name}</strong> · Ink-Saver US Letter / A4 Landscape · Print at <strong>100% / Actual Size</strong> (disable "Fit to Page").</div>
     <button class="btn" onclick="window.print()">Print 100% Scale</button>
   </div>
   <svg xmlns="http://www.w3.org/2000/svg" width="${widthMm.toFixed(2)}mm" height="${heightMm.toFixed(2)}mm" viewBox="0 0 ${widthMm.toFixed(2)} ${heightMm.toFixed(2)}">
@@ -149,14 +152,14 @@ function buildCuttingMatTilesHtml(preset: BoardPreset): string {
     })
     .join('\n');
 
-  // Compact layout schematic showing exact center-to-center mm spacing between tags!
+  // Ink-saver white-background placement schematic showing exact center-to-center mm spacing!
   const mapW = 175;
   const mapH = (mapW * preset.matDepthM) / preset.matWidthM;
   const sx = mapW / preset.matWidthM;
   const sy = mapH / preset.matDepthM;
   const schematic: string[] = [
-    `<rect x="0" y="0" width="${mapW}" height="${mapH.toFixed(1)}" fill="#16181d" stroke="#000" stroke-width="0.5"/>`,
-    `<rect x="${(preset.playOffsetXM * sx).toFixed(1)}" y="${(mapH - (preset.playOffsetYM + preset.playDepthM) * sy).toFixed(1)}" width="${(preset.playWidthM * sx).toFixed(1)}" height="${(preset.playDepthM * sy).toFixed(1)}" fill="none" stroke="#d97706" stroke-width="0.6" stroke-dasharray="2 1"/>`,
+    `<rect x="0" y="0" width="${mapW}" height="${mapH.toFixed(1)}" fill="#ffffff" stroke="#1e293b" stroke-width="0.5"/>`,
+    `<rect x="${(preset.playOffsetXM * sx).toFixed(1)}" y="${(mapH - (preset.playOffsetYM + preset.playDepthM) * sy).toFixed(1)}" width="${(preset.playWidthM * sx).toFixed(1)}" height="${(preset.playDepthM * sy).toFixed(1)}" fill="none" stroke="#b45309" stroke-width="0.6" stroke-dasharray="2 1"/>`,
   ];
 
   for (const seg of dims) {
@@ -166,26 +169,26 @@ function buildCuttingMatTilesHtml(preset: BoardPreset): string {
     const y2 = mapH - seg.y2M * sy;
     const mx = (x1 + x2) * 0.5;
     const my = (y1 + y2) * 0.5;
-    schematic.push(`<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="#38bdf8" stroke-width="0.5"/>`);
-    schematic.push(`<text x="${mx.toFixed(1)}" y="${(my - 1).toFixed(1)}" text-anchor="middle" font-family="monospace" font-size="3.1" font-weight="700" fill="#7dd3fc">${seg.label}</text>`);
+    schematic.push(`<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="#0284c7" stroke-width="0.45"/>`);
+    schematic.push(`<text x="${mx.toFixed(1)}" y="${(my - 1).toFixed(1)}" text-anchor="middle" font-family="monospace" font-size="3.1" font-weight="700" fill="#0369a1">${seg.label}</text>`);
   }
 
   for (const tag of preset.tags) {
     const cx = tag.xM * sx;
     const cy = mapH - tag.yM * sy;
-    schematic.push(`<rect x="${(cx - 4.5).toFixed(1)}" y="${(cy - 4.5).toFixed(1)}" width="9" height="9" rx="1" fill="#0f172a" stroke="#f5b441" stroke-width="0.6"/>`);
-    schematic.push(`<polygon points="${cx.toFixed(1)},${(cy - 4.1).toFixed(1)} ${(cx - 1.6).toFixed(1)},${(cy - 2.1).toFixed(1)} ${(cx + 1.6).toFixed(1)},${(cy - 2.1).toFixed(1)}" fill="#f5b441"/>`);
-    schematic.push(`<text x="${cx.toFixed(1)}" y="${(cy + 2.4).toFixed(1)}" text-anchor="middle" font-family="monospace" font-size="3.6" font-weight="700" fill="#ffffff">#${tag.id}</text>`);
+    schematic.push(`<rect x="${(cx - 4.5).toFixed(1)}" y="${(cy - 4.5).toFixed(1)}" width="9" height="9" rx="1" fill="#ffffff" stroke="#b45309" stroke-width="0.6"/>`);
+    schematic.push(`<polygon points="${cx.toFixed(1)},${(cy - 4.1).toFixed(1)} ${(cx - 1.6).toFixed(1)},${(cy - 2.1).toFixed(1)} ${(cx + 1.6).toFixed(1)},${(cy - 2.1).toFixed(1)}" fill="#b45309"/>`);
+    schematic.push(`<text x="${cx.toFixed(1)}" y="${(cy + 2.4).toFixed(1)}" text-anchor="middle" font-family="monospace" font-size="3.6" font-weight="700" fill="#0f172a">#${tag.id}</text>`);
   }
 
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>AR of War — ${preset.name} Calibration Tags</title>
+<title>AR of War — ${preset.name} Calibration Tags (US Letter / A4)</title>
 <style>
-  @page { margin: 10mm; }
-  body { font-family: system-ui, sans-serif; color: #111; margin: 0; }
+  @page { size: letter portrait; margin: 10mm; }
+  body { font-family: system-ui, sans-serif; color: #111; margin: 0; background: #fff; }
   .toolbar { padding: 10px 0 12px; border-bottom: 1px solid #ddd; margin-bottom: 10px; font-size: 13px; }
   .grid { display: flex; flex-wrap: wrap; gap: 5mm; margin-top: 8mm; }
   .tile { border: 0.35mm dashed #888; padding: 1.5mm; break-inside: avoid; }
@@ -201,9 +204,11 @@ function buildCuttingMatTilesHtml(preset: BoardPreset): string {
     <button onclick="window.print()" style="margin-left:12px;padding:6px 12px;font-weight:600;cursor:pointer;">Print Tags</button>
   </div>
   <div class="scale-bar">
-    <svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="9mm" viewBox="0 0 100 9">
-      <rect x="0" y="0" width="100" height="3.2" fill="#000"/>
-      <text x="50" y="7.8" text-anchor="middle" font-family="monospace" font-size="3.1" font-weight="700">VERIFY SCALE: EXACTLY 100 mm</text>
+    <svg xmlns="http://www.w3.org/2000/svg" width="104mm" height="9mm" viewBox="0 0 104 9">
+      <line x1="2" y1="3" x2="102" y2="3" stroke="#111" stroke-width="0.7"/>
+      <line x1="2" y1="1" x2="2" y2="5" stroke="#111" stroke-width="0.7"/>
+      <line x1="102" y1="1" x2="102" y2="5" stroke="#111" stroke-width="0.7"/>
+      <text x="52" y="8.2" text-anchor="middle" font-family="monospace" font-size="3.1" font-weight="700">VERIFY SCALE: EXACTLY 100 mm</text>
     </svg>
   </div>
   <div class="schematic">
@@ -225,29 +230,44 @@ export function openPrintableCalibrationSheet(preset: BoardPreset): void {
 }
 
 /**
- * Generates a 1-page 100% scale printable 360-degree Fiducial Scan Coaster (tags #30..#33)
- * with a dark matte center turntable ring so miniatures or small terrain pieces stay locked
- * to fiducials from all 360 degrees during camera orbit scanning.
+ * Generates an ink-saver, white-background 1-page 100% scale printable 360-degree Fiducial Scan Coaster
+ * guaranteed to fit standard US Letter (215.9x279.4 mm) and A4 (210x297 mm) paper with generous margins:
+ *  - Mini Coaster: Portrait 175 x 192 mm (4 cardinal tags at r = 60 mm, 80 mm center stage)
+ *  - Terrain Coaster: Landscape 228 x 182 mm (4 corner tags at +/-90 mm x +/-64 mm, 140 mm open center)
  */
 export function buildScanCoasterHtml(kind: ScanTargetKind): string {
   const tags = getScanCoasterTags(kind);
-  const pageMm = kind === 'mini' ? 190 : 280;
-  const cx = pageMm / 2;
-  const cy = pageMm / 2;
-  const ringRadiusMm = kind === 'mini' ? 40 : 88;
-  const tagRingMm = (kind === 'mini' ? 62 : 115);
+  const isMini = kind === 'mini';
+  const widthMm = isMini ? 175 : 228;
+  const heightMm = isMini ? 192 : 182;
+  const pageOrient = isMini ? 'letter portrait' : 'letter landscape';
+
+  const cx = widthMm / 2;
+  // Slightly above vertical center so the 100 mm verification ruler sits cleanly underneath.
+  const cy = isMini ? 88 : 86;
+  const ringRadiusMm = isMini ? 39 : 66;
+  const spacingText = isMini
+    ? 'CARDINAL TAG SPACING: 120 mm (28 mm tags)'
+    : 'CORNER TAG SPACING: 180 mm x 128 mm (30 mm tags)';
 
   const els: string[] = [
-    `<rect x="0" y="0" width="${pageMm}" height="${pageMm}" fill="#16181d"/>`,
-    // Dark center stage circle with faint crosshair to center the mini / terrain.
-    `<circle cx="${cx}" cy="${cy}" r="${ringRadiusMm}" fill="#111318" stroke="#f5b441" stroke-width="0.6" stroke-dasharray="3 2"/>`,
-    `<line x1="${cx - 10}" y1="${cy}" x2="${cx + 10}" y2="${cy}" stroke="#f5b441" stroke-width="0.35"/>`,
-    `<line x1="${cx}" y1="${cy - 10}" x2="${cx}" y2="${cy + 10}" stroke="#f5b441" stroke-width="0.35"/>`,
-    `<text x="${cx}" y="${cy + ringRadiusMm - 4}" text-anchor="middle" font-family="monospace" font-size="3.2" fill="#f5b441">PLACE ${kind === 'mini' ? 'MINIATURE' : 'TERRAIN PIECE'} HERE (CENTER)</text>`,
-    // Center-to-center tag diameter measurement line in mm.
-    `<line x1="${cx - tagRingMm}" y1="${cy}" x2="${cx + tagRingMm}" y2="${cy}" stroke="#38bdf8" stroke-width="0.35" stroke-dasharray="2 1.5" opacity="0.65"/>`,
-    `<text x="${cx}" y="${cy - ringRadiusMm + 6}" text-anchor="middle" font-family="monospace" font-size="2.8" fill="#7dd3fc">TAG SPACING: ${(tagRingMm * 2).toFixed(0)} mm (${tags[0].blackSizeM * 1000} mm tags)</text>`,
+    // White ink-saver page with thin outline only!
+    `<rect x="0.3" y="0.3" width="${(widthMm - 0.6).toFixed(1)}" height="${(heightMm - 0.6).toFixed(1)}" fill="#ffffff" stroke="#cbd5e1" stroke-width="0.4"/>`,
+    // Center target circle & crosshair for placing the mini / terrain.
+    `<circle cx="${cx}" cy="${cy}" r="${ringRadiusMm}" fill="none" stroke="#b45309" stroke-width="0.6" stroke-dasharray="3 2"/>`,
+    `<line x1="${cx - 10}" y1="${cy}" x2="${cx + 10}" y2="${cy}" stroke="#b45309" stroke-width="0.35"/>`,
+    `<line x1="${cx}" y1="${cy - 10}" x2="${cx}" y2="${cy + 10}" stroke="#b45309" stroke-width="0.35"/>`,
+    `<text x="${cx}" y="${cy + ringRadiusMm - 4}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="3.1" fill="#92400e">PLACE ${isMini ? 'MINIATURE' : 'TERRAIN PIECE'} HERE (CENTER)</text>`,
+    `<text x="${cx}" y="${cy - ringRadiusMm + 6}" text-anchor="middle" font-family="monospace" font-size="2.7" fill="#0369a1">${spacingText}</text>`,
   ];
+
+  // Center-to-center mm dimension guides between coaster tags.
+  if (isMini) {
+    els.push(`<line x1="${cx - 60}" y1="${cy}" x2="${cx + 60}" y2="${cy}" stroke="#0284c7" stroke-width="0.3" stroke-dasharray="2 1.5" opacity="0.5"/>`);
+  } else {
+    els.push(`<line x1="${cx - 90}" y1="${cy - 64}" x2="${cx + 90}" y2="${cy - 64}" stroke="#0284c7" stroke-width="0.3" stroke-dasharray="2 1.5" opacity="0.5"/>`);
+    els.push(`<line x1="${cx - 90}" y1="${cy - 64}" x2="${cx - 90}" y2="${cy + 64}" stroke="#0284c7" stroke-width="0.3" stroke-dasharray="2 1.5" opacity="0.5"/>`);
+  }
 
   for (const tag of tags) {
     const tx = cx + tag.xM * 1000;
@@ -271,21 +291,24 @@ export function buildScanCoasterHtml(kind: ScanTargetKind): string {
         }
       }
     }
-    els.push(`<polygon points="${tx.toFixed(2)},${(y0 - 3.2).toFixed(2)} ${(tx - 1.6).toFixed(2)},${(y0 - 0.8).toFixed(2)} ${(tx + 1.6).toFixed(2)},${(y0 - 0.8).toFixed(2)}" fill="#f5b441"/>`);
-    els.push(`<text x="${tx.toFixed(2)}" y="${(y0 + totalMm + 3.2).toFixed(2)}" text-anchor="middle" font-family="monospace" font-size="2.6" fill="#cbd5e1">#${tag.id}</text>`);
+    els.push(`<polygon points="${tx.toFixed(2)},${(y0 - 2.8).toFixed(2)} ${(tx - 1.5).toFixed(2)},${(y0 - 0.6).toFixed(2)} ${(tx + 1.5).toFixed(2)},${(y0 - 0.6).toFixed(2)}" fill="#b45309"/>`);
+    els.push(`<text x="${tx.toFixed(2)}" y="${(y0 + totalMm + 3.0).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.6" fill="#0f172a">#${tag.id}</text>`);
   }
 
-  // 100 mm print verification bar at bottom.
-  els.push(`<rect x="${(cx - 50).toFixed(2)}" y="${(pageMm - 9).toFixed(2)}" width="100" height="2.2" fill="#e5a93c"/>`);
-  els.push(`<text x="${cx}" y="${(pageMm - 10.5).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.8" fill="#e5a93c">VERIFY SCALE: EXACTLY 100 mm</text>`);
+  // Ink-friendly thin 100 mm verification ruler along bottom edge.
+  const barY = heightMm - 6;
+  els.push(`<line x1="${(cx - 50).toFixed(2)}" y1="${barY.toFixed(2)}" x2="${(cx + 50).toFixed(2)}" y2="${barY.toFixed(2)}" stroke="#111111" stroke-width="0.6"/>`);
+  els.push(`<line x1="${(cx - 50).toFixed(2)}" y1="${(barY - 2).toFixed(2)}" x2="${(cx - 50).toFixed(2)}" y2="${(barY + 2).toFixed(2)}" stroke="#111111" stroke-width="0.6"/>`);
+  els.push(`<line x1="${(cx + 50).toFixed(2)}" y1="${(barY - 2).toFixed(2)}" x2="${(cx + 50).toFixed(2)}" y2="${(barY + 2).toFixed(2)}" stroke="#111111" stroke-width="0.6"/>`);
+  els.push(`<text x="${cx}" y="${(barY - 2.4).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.8" fill="#111111">VERIFY SCALE: EXACTLY 100 mm (3.94 in)</text>`);
 
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>AR of War — 360° ${kind === 'mini' ? 'Miniature' : 'Terrain'} Scan Coaster (100% Scale)</title>
+<title>AR of War — 360° ${isMini ? 'Miniature' : 'Terrain'} Scan Coaster (US Letter / A4 · 100% Scale)</title>
 <style>
-  @page { margin: 8mm; }
+  @page { size: ${pageOrient}; margin: 10mm; }
   body { margin: 0; font-family: system-ui, sans-serif; color: #111; background: #fff; }
   .bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4mm; font-size: 12px; }
   @media print { .no-print { display: none; } }
@@ -293,10 +316,10 @@ export function buildScanCoasterHtml(kind: ScanTargetKind): string {
 </head>
 <body>
   <div class="bar no-print">
-    <div><strong>360° ${kind === 'mini' ? 'Miniature' : 'Terrain'} Scan Coaster</strong> — Print at <strong>100% / Actual Size</strong>. Stand your piece in the center ring and slowly walk your phone around it!</div>
+    <div><strong>360° ${isMini ? 'Miniature' : 'Terrain'} Scan Coaster</strong> (${widthMm}×${heightMm} mm · fits standard US Letter &amp; A4, ink-saver white) — Print at <strong>100% / Actual Size</strong>.</div>
     <button onclick="window.print()" style="padding:6px 12px;font-weight:600;cursor:pointer;">Print 100% Scale</button>
   </div>
-  <svg xmlns="http://www.w3.org/2000/svg" width="${pageMm}mm" height="${pageMm}mm" viewBox="0 0 ${pageMm} ${pageMm}">
+  <svg xmlns="http://www.w3.org/2000/svg" width="${widthMm}mm" height="${heightMm}mm" viewBox="0 0 ${widthMm} ${heightMm}">
     ${els.join('\n    ')}
   </svg>
 </body>

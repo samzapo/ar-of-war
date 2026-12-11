@@ -382,6 +382,7 @@ describe('P2P state merging & printable calibration sheets', () => {
       expect(html).toContain('TOP');
       expect(html).toContain('mm');
       expect(html).toContain('<svg');
+      expect(html).not.toContain('fill="#16181d"');
     }
   });
 });
@@ -584,13 +585,24 @@ describe('360-degree fiducial orbit 3D scanner', () => {
     expect(Math.abs(parsed.sizeM[2] - meshData.sizeM[2]) * 1000).toBeLessThan(1.0);
   });
 
-  it('generates 100% scale printable 360-degree scan coasters for miniatures and terrain', () => {
+  it('generates ink-saver US Letter / A4 printable 360-degree scan coasters for miniatures and terrain', () => {
     for (const kind of ['mini', 'terrain'] as const) {
       const html = buildScanCoasterHtml(kind);
       expect(html).toContain('100 mm');
       expect(html).toContain('#30');
       expect(html).toContain('#33');
-      expect(html).toContain('<svg');
+      // Must NOT flood the page with heavy dark background ink.
+      expect(html).not.toContain('fill="#16181d"');
+      expect(html).not.toContain('fill="#111318"');
+      // Verify physical SVG dimensions fit comfortably on US Letter (215.9 x 279.4 mm) & A4 (210 x 297 mm) with margins.
+      const match = html.match(/width="(\d+(?:\.\d+)?)mm"\s+height="(\d+(?:\.\d+)?)mm"/);
+      expect(match).not.toBeNull();
+      const w = Number(match![1]);
+      const h = Number(match![2]);
+      const shortSide = Math.min(w, h);
+      const longSide = Math.max(w, h);
+      expect(shortSide).toBeLessThanOrEqual(195);
+      expect(longSide).toBeLessThanOrEqual(255);
     }
   });
 });

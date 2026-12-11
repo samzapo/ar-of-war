@@ -51,19 +51,28 @@ export interface OrbitScanResult {
 }
 
 /**
- * Optional 1-page printable 360-degree Fiducial Scan Coaster tags (IDs 30..33).
- * Centered at (0, 0, 0) in coaster coordinates:
- *  - Mini ring radius = 62 mm (fits 25-60 mm bases comfortably in center)
- *  - Terrain ring radius = 115 mm (fits small ruins / crates)
+ * Optional 1-page printable 360-degree Fiducial Scan Coaster tags (IDs 30..33), sized to fit
+ * comfortably on standard US Letter (215.9x279.4 mm) and A4 (210x297 mm) paper at 100% scale:
+ *  - Mini coaster (portrait 175x192 mm): 4 cardinal tags at r = 60 mm (80 mm open center stage)
+ *  - Terrain coaster (landscape 228x182 mm): 4 corner tags at (+/-90 mm, +/-64 mm) (180x128 mm spacing, ~140 mm open center)
  */
 export function getScanCoasterTags(kind: ScanTargetKind): BoardTagSpec[] {
-  const r = kind === 'mini' ? 0.062 : 0.115;
-  const tagSize = kind === 'mini' ? 0.028 : 0.036;
+  if (kind === 'mini') {
+    const r = 0.06;
+    return [
+      { id: 30, xM: 0, yM: -r, zM: 0, blackSizeM: 0.028, yawRad: 0, label: 'Coaster-S' },
+      { id: 31, xM: r, yM: 0, zM: 0, blackSizeM: 0.028, yawRad: 0, label: 'Coaster-E' },
+      { id: 32, xM: 0, yM: r, zM: 0, blackSizeM: 0.028, yawRad: 0, label: 'Coaster-N' },
+      { id: 33, xM: -r, yM: 0, zM: 0, blackSizeM: 0.028, yawRad: 0, label: 'Coaster-W' },
+    ];
+  }
+  const rx = 0.09;
+  const ry = 0.064;
   return [
-    { id: 30, xM: 0, yM: -r, zM: 0, blackSizeM: tagSize, yawRad: 0, label: 'Coaster-S' },
-    { id: 31, xM: r, yM: 0, zM: 0, blackSizeM: tagSize, yawRad: 0, label: 'Coaster-E' },
-    { id: 32, xM: 0, yM: r, zM: 0, blackSizeM: tagSize, yawRad: 0, label: 'Coaster-N' },
-    { id: 33, xM: -r, yM: 0, zM: 0, blackSizeM: tagSize, yawRad: 0, label: 'Coaster-W' },
+    { id: 30, xM: -rx, yM: -ry, zM: 0, blackSizeM: 0.03, yawRad: 0, label: 'Coaster-SW' },
+    { id: 31, xM: rx, yM: -ry, zM: 0, blackSizeM: 0.03, yawRad: 0, label: 'Coaster-SE' },
+    { id: 32, xM: rx, yM: ry, zM: 0, blackSizeM: 0.03, yawRad: 0, label: 'Coaster-NE' },
+    { id: 33, xM: -rx, yM: ry, zM: 0, blackSizeM: 0.03, yawRad: 0, label: 'Coaster-NW' },
   ];
 }
 

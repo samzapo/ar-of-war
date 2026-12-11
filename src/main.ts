@@ -976,8 +976,8 @@ class ArOfWarApp {
     const defaultRadiusM =
       kind === 'mini'
         ? Math.max(0.024, Math.min(0.09, Math.max(baseSpec.widthM, baseSpec.depthM) * 0.85))
-        : 0.088;
-    const defaultHeightM = kind === 'mini' ? 0.068 : 0.14;
+        : 0.068;
+    const defaultHeightM = kind === 'mini' ? 0.068 : 0.13;
 
     // Position default scan volume neatly beside the board's anchor fiducial (+Y north of tag).
     const centerXM = anchor ? anchor.xM : preset.matWidthM * 0.5;

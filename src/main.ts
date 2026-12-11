@@ -177,6 +177,7 @@ class ArOfWarApp {
   private showTagOverlay = true;
   private cameraStream: MediaStream | null = null;
   private detectTimer = 0;
+  private toastTimer = 0;
   private latestRawPose: BoardCameraPose | null = null;
   private latestDetIntrinsics: CameraIntrinsics | null = null;
   private processingFrame = false;
@@ -1512,7 +1513,7 @@ class ArOfWarApp {
     const title = kind === 'mini' ? 'Scanning Miniature (Auto 360°)' : 'Scanning Terrain (Auto 360°)';
     el<HTMLElement>('scan-hud-title').textContent = title;
     el<HTMLElement>('scan-hud-sub').textContent =
-      'Slowly rotate the printed Coaster (or walk around the model). At 12/12 it builds in the background so you can immediately scan the next one.';
+      'Orbit smoothly at a medium-low (~25–45°) angle keeping the coaster tags visible. At 12/12 it builds in the background so you can immediately scan the next model.';
     el<HTMLInputElement>('input-scan-name').value =
       kind === 'mini' ? `Scanned Mini ${this.scanSequenceNum}` : `Scanned Terrain ${this.scanSequenceNum}`;
     el<HTMLButtonElement>('btn-scan-next').classList.add('hidden');
@@ -2303,12 +2304,26 @@ class ArOfWarApp {
     b.className = `pill ${cls}`;
   }
 
-  private toast(msg: string): void {
+  private toast(msg: string, durationMs = 3600): void {
     this.statusBanner.textContent = msg;
     this.statusBanner.classList.remove('hidden');
+    if (this.toastTimer) {
+      window.clearTimeout(this.toastTimer);
+      this.toastTimer = 0;
+    }
+    if (durationMs > 0) {
+      this.toastTimer = window.setTimeout(() => {
+        this.statusBanner.classList.add('hidden');
+        this.toastTimer = 0;
+      }, durationMs);
+    }
   }
 
   private hideToast(): void {
+    if (this.toastTimer) {
+      window.clearTimeout(this.toastTimer);
+      this.toastTimer = 0;
+    }
     this.statusBanner.classList.add('hidden');
   }
 

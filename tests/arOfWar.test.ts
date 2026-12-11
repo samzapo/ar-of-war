@@ -26,6 +26,7 @@ import {
   getScanCoasterTags,
   OrbitScanView,
   reconstructMeshDataFromOrbitViews,
+  runOrbitScanReconstruction,
   ScanVolume,
 } from '../src/scan/orbitScanner';
 import { BackgroundScanQueue } from '../src/scan/scanQueue';
@@ -667,6 +668,105 @@ describe('360-degree fiducial orbit 3D scanner', () => {
     const { calibratedFovDeg, views: fixedViews } = autoCalibrateViewsFromTags(views, coasterTags, 52);
     expect(Math.abs(calibratedFovDeg - trueFov)).toBeLessThan(1.5);
     expect(fixedViews[0].pose.reprojErrorPx).toBeLessThan(0.5);
+  });
+
+  it('reconstructs a tall dark-navy T-pose figure on a black coaster with rear AprilTags and white border', async () => {
+    const coasterTags = getScanCoasterTags('mini');
+    const W = 200;
+    const H = 220;
+    const K = estimateCameraIntrinsics(W, H, 58);
+
+    // Tall T-pose robot (arms span 104 mm, height 105 mm) on a dark black coaster with bright white
+    // AprilTag borders directly behind its torso and a bright white outer paper margin!
+    const views: OrbitScanView[] = [];
+    for (let k = 0; k < 12; k++) {
+      const azDeg = k * 30;
+      const az = (azDeg * Math.PI) / 180;
+      const elev = (44 * Math.PI) / 180;
+      const dist = 0.36;
+      const eye: [number, number, number] = [
+        Math.cos(az) * Math.cos(elev) * dist,
+        Math.sin(az) * Math.cos(elev) * dist,
+        0.04 + Math.sin(elev) * dist,
+      ];
+      const pose = lookAtBoardPose(eye, [0, 0, 0.04]);
+
+      // Render true z = 0 plane: gray carpet, white paper sheet, black coaster square, and 4 bright white tags.
+      const rgba = new Uint8ClampedArray(W * H * 4);
+      for (let v = 0; v < H; v++) {
+        for (let u = 0; u < W; u++) {
+          const pt = unprojectPixelToPlaneZ(pose, K, u + 0.5, v + 0.5, 0);
+          let r = 138, g = 138, b = 140; // gray carpet
+          if (pt) {
+            const [wx, wy] = pt;
+            if (Math.abs(wx) <= 0.10 && Math.abs(wy) <= 0.12) {
+              r = 242; g = 242; b = 244; // white paper sheet margin
+            }
+            if (Math.abs(wx) <= 0.085 && Math.abs(wy) <= 0.085) {
+              r = 48; g = 46; b = 46; // dark charcoal coaster
+            }
+            for (const tag of coasterTags) {
+              if (Math.abs(wx - tag.xM) <= 0.017 && Math.abs(wy - tag.yM) <= 0.017) {
+                r = 246; g = 246; b = 246; // bright white tag quiet zone
+                if (Math.abs(wx - tag.xM) <= 0.013 && Math.abs(wy - tag.yM) <= 0.013) {
+                  r = 18; g = 18; b = 18; // black tag interior
+                }
+              }
+            }
+          }
+          const idx = (v * W + u) * 4;
+          rgba[idx] = r; rgba[idx + 1] = g; rgba[idx + 2] = b; rgba[idx + 3] = 255;
+        }
+      }
+
+      // Draw a dark navy T-pose figure: torso (r=16 mm, z=0..102 mm) + outstretched arms (x=-52..+52 mm, z=68..82 mm) + red feet.
+      const splat = (wx: number, wy: number, wz: number, cr: number, cg: number, cb: number) => {
+        const p = projectBoardPoint(pose, K, [wx, wy, wz]);
+        const px = Math.round(p.u), py = Math.round(p.v);
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = px + dx, ny = py + dy;
+            if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+              const idx = (ny * W + nx) * 4;
+              rgba[idx] = cr; rgba[idx + 1] = cg; rgba[idx + 2] = cb;
+            }
+          }
+        }
+      };
+
+      for (let z = 0; z <= 0.102; z += 0.003) {
+        const isFoot = z < 0.016;
+        for (let x = -0.016; x <= 0.016; x += 0.004) {
+          for (let y = -0.013; y <= 0.013; y += 0.004) {
+            splat(x, y, z, isFoot ? 205 : 26, isFoot ? 38 : 54, isFoot ? 45 : 112);
+          }
+        }
+      }
+      for (let x = -0.052; x <= 0.052; x += 0.004) {
+        for (let y = -0.007; y <= 0.007; y += 0.0035) {
+          for (let z = 0.068; z <= 0.082; z += 0.0035) {
+            const isHand = Math.abs(x) > 0.042;
+            splat(x, y, z, isHand ? 210 : 28, isHand ? 35 : 58, isHand ? 42 : 118);
+          }
+        }
+      }
+
+      views.push({ azimuthDeg: azDeg, elevationDeg: 44, width: W, height: H, rgba, intrinsics: K, pose });
+    }
+
+    // Even when passed a small initial nominal mini volume (r=44mm, h=92mm), 2-pass auto-fit must capture
+    // the full outstretched 104 mm arm span and 102 mm height without tag-occlusion holes!
+    const smallVol: ScanVolume = { centerXM: 0, centerYM: 0, baseZM: 0, radiusM: 0.044, heightM: 0.092 };
+    const res = await runOrbitScanReconstruction(views, smallVol, 'mini', 'tpose-robot', {
+      tagSpecs: coasterTags,
+    });
+
+    const maxHorizMm = Math.max(res.meshData.sizeM[0], res.meshData.sizeM[1]) * 1000;
+    const heightMm = res.meshData.sizeM[2] * 1000;
+    expect(maxHorizMm).toBeGreaterThan(88);
+    expect(maxHorizMm).toBeLessThan(122);
+    expect(heightMm).toBeGreaterThan(92);
+    expect(heightMm).toBeLessThan(126);
   });
 
   it('generates ink-saver US Letter / A4 printable 360-degree scan coasters for miniatures and terrain', () => {

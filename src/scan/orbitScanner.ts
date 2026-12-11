@@ -99,68 +99,97 @@ export function getScanCoasterTags(kind: ScanTargetKind): BoardTagSpec[] {
 }
 
 /**
- * Automatically discovers the phone camera's true vertical FOV (focal length) from multi-tag
- * fiducial views via 1D golden-section minimization of mean PnP reprojection error, and re-solves
- * every captured view's instantaneous 6-DoF pose with the calibrated intrinsics.
- * Eliminates manual FOV calibration sliders across arbitrary phones!
+ * Automatically detects whether the user printed the current 60 mm ink-saver mini coaster
+ * or the legacy 62 mm dark coaster, discovers the phone camera's true vertical FOV (focal length)
+ * via 1D golden-section minimization of mean PnP reprojection error, and re-solves every captured
+ * view's instantaneous 6-DoF pose with the calibrated intrinsics.
  */
 export function autoCalibrateViewsFromTags(
   views: OrbitScanView[],
   tagSpecs: BoardTagSpec[],
   fallbackFovDeg = 60,
-): { views: OrbitScanView[]; calibratedFovDeg: number } {
+): { views: OrbitScanView[]; calibratedFovDeg: number; resolvedTagSpecs: BoardTagSpec[] } {
   const multiTagViews = views.filter((v) => (v.detectedTags?.length ?? 0) >= 2);
   if (multiTagViews.length < 2) {
-    return { views, calibratedFovDeg: fallbackFovDeg };
+    return { views, calibratedFovDeg: fallbackFovDeg, resolvedTagSpecs: tagSpecs };
   }
 
-  const evalFov = (fovDeg: number): number => {
-    let errSum = 0;
-    let count = 0;
-    for (const v of multiTagViews) {
-      const K = estimateCameraIntrinsics(v.width, v.height, fovDeg);
-      const pose = solveBoardPoseFromTags(v.detectedTags!, tagSpecs, K, v.pose.timestampMs);
-      if (pose && Number.isFinite(pose.reprojErrorPx)) {
-        errSum += pose.reprojErrorPx;
-        count++;
+  const calibrateForSpecs = (specs: BoardTagSpec[]) => {
+    const evalFov = (fovDeg: number): number => {
+      let errSum = 0;
+      let count = 0;
+      for (const v of multiTagViews) {
+        const K = estimateCameraIntrinsics(v.width, v.height, fovDeg);
+        const pose = solveBoardPoseFromTags(v.detectedTags!, specs, K, v.pose.timestampMs);
+        if (pose && Number.isFinite(pose.reprojErrorPx)) {
+          errSum += pose.reprojErrorPx;
+          count++;
+        } else {
+          errSum += 50;
+          count++;
+        }
+      }
+      return count > 0 ? errSum / count : Infinity;
+    };
+
+    // Golden-section search over realistic smartphone camera vertical FOV [40, 78] deg.
+    let lo = 40;
+    let hi = 78;
+    const invPhi = (Math.sqrt(5) - 1) / 2;
+    let c = hi - invPhi * (hi - lo);
+    let d = lo + invPhi * (hi - lo);
+    let fc = evalFov(c);
+    let fd = evalFov(d);
+
+    for (let iter = 0; iter < 14; iter++) {
+      if (fc < fd) {
+        hi = d;
+        d = c;
+        fd = fc;
+        c = hi - invPhi * (hi - lo);
+        fc = evalFov(c);
       } else {
-        errSum += 50;
-        count++;
+        lo = c;
+        c = d;
+        fc = fd;
+        d = lo + invPhi * (hi - lo);
+        fd = evalFov(d);
       }
     }
-    return count > 0 ? errSum / count : Infinity;
+
+    const bestFov = 0.5 * (lo + hi);
+    const meanErr = evalFov(bestFov);
+    return { bestFov, meanErr, specs };
   };
 
-  // Golden-section search over realistic smartphone camera vertical FOV [40, 78] deg.
-  let lo = 40;
-  let hi = 78;
-  const invPhi = (Math.sqrt(5) - 1) / 2;
-  let c = hi - invPhi * (hi - lo);
-  let d = lo + invPhi * (hi - lo);
-  let fc = evalFov(c);
-  let fd = evalFov(d);
+  // Check if these are the 4 cardinal mini coaster tags (#30..#33); if so, test both 60 mm (current)
+  // and 62 mm (legacy dark printout) so either printed sheet calibrates to sub-pixel accuracy!
+  const isMiniCoaster =
+    tagSpecs.length === 4 &&
+    tagSpecs.every((t) => t.id >= 30 && t.id <= 33) &&
+    Math.abs(tagSpecs[0].xM) < 1e-4 &&
+    Math.abs(tagSpecs[0].yM) > 0.04;
 
-  for (let iter = 0; iter < 14; iter++) {
-    if (fc < fd) {
-      hi = d;
-      d = c;
-      fd = fc;
-      c = hi - invPhi * (hi - lo);
-      fc = evalFov(c);
-    } else {
-      lo = c;
-      c = d;
-      fc = fd;
-      d = lo + invPhi * (hi - lo);
-      fd = evalFov(d);
+  let best = calibrateForSpecs(tagSpecs);
+  if (isMiniCoaster) {
+    const altR = Math.abs(Math.abs(tagSpecs[0].yM) - 0.06) < 0.001 ? 0.062 : 0.06;
+    const b = tagSpecs[0].blackSizeM;
+    const altSpecs: BoardTagSpec[] = [
+      { id: 30, xM: 0, yM: -altR, zM: 0, blackSizeM: b, yawRad: 0, label: 'Coaster-S' },
+      { id: 31, xM: altR, yM: 0, zM: 0, blackSizeM: b, yawRad: 0, label: 'Coaster-E' },
+      { id: 32, xM: 0, yM: altR, zM: 0, blackSizeM: b, yawRad: 0, label: 'Coaster-N' },
+      { id: 33, xM: -altR, yM: 0, zM: 0, blackSizeM: b, yawRad: 0, label: 'Coaster-W' },
+    ];
+    const alt = calibrateForSpecs(altSpecs);
+    if (alt.meanErr + 0.15 < best.meanErr) {
+      best = alt;
     }
   }
 
-  const bestFov = 0.5 * (lo + hi);
   const refinedViews = views.map((v) => {
-    const K = estimateCameraIntrinsics(v.width, v.height, bestFov);
+    const K = estimateCameraIntrinsics(v.width, v.height, best.bestFov);
     if (v.detectedTags && v.detectedTags.length >= 1) {
-      const solved = solveBoardPoseFromTags(v.detectedTags, tagSpecs, K, v.pose.timestampMs);
+      const solved = solveBoardPoseFromTags(v.detectedTags, best.specs, K, v.pose.timestampMs);
       if (solved && solved.reprojErrorPx < 5.0) {
         return { ...v, intrinsics: K, pose: solved };
       }
@@ -168,7 +197,7 @@ export function autoCalibrateViewsFromTags(
     return { ...v, intrinsics: K };
   });
 
-  return { views: refinedViews, calibratedFovDeg: bestFov };
+  return { views: refinedViews, calibratedFovDeg: best.bestFov, resolvedTagSpecs: best.specs };
 }
 
 /** Projects the 3D scan cylinder into an image ROI `[x0, y0, x1, y1]` plus per-row cylinder left/right edges. */
@@ -569,6 +598,556 @@ function cleanAndAnchorSilhouette(
   return out;
 }
 
+function invert3x3(m: number[]): number[] | null {
+  const [a, b, c, d, e, f, g, h, i] = m;
+  const A = e * i - f * h;
+  const B = -(d * i - f * g);
+  const C = d * h - e * g;
+  const D = -(b * i - c * h);
+  const E = a * i - c * g;
+  const F = -(a * h - b * g);
+  const G = b * f - c * e;
+  const H = -(a * f - c * d);
+  const I = a * e - b * d;
+  const det = a * A + b * B + c * C;
+  if (Math.abs(det) < 1e-12) return null;
+  const inv = 1 / det;
+  return [A * inv, D * inv, G * inv, B * inv, E * inv, H * inv, C * inv, F * inv, I * inv];
+}
+
+/** Builds exact 3x3 world-plane (z = zPlane) <-> image homographies H and H^-1 for a calibrated view. */
+function buildPlaneZHomography(
+  view: OrbitScanView,
+  zPlane: number,
+): { H: number[]; Hinv: number[] } | null {
+  const { R, t } = view.pose;
+  const { fx, fy, cx, cy } = view.intrinsics;
+  const p00 = R[0], p01 = R[1], p02 = R[2] * zPlane + t[0];
+  const p10 = R[3], p11 = R[4], p12 = R[5] * zPlane + t[1];
+  const p20 = R[6], p21 = R[7], p22 = R[8] * zPlane + t[2];
+  const H = [
+    fx * p00 + cx * p20, fx * p01 + cx * p21, fx * p02 + cx * p22,
+    fy * p10 + cy * p20, fy * p11 + cy * p21, fy * p12 + cy * p22,
+    p20, p21, p22,
+  ];
+  const Hinv = invert3x3(H);
+  return Hinv ? { H, Hinv } : null;
+}
+
+function medianOfSmall(arr: Float32Array, n: number): number {
+  for (let i = 1; i < n; i++) {
+    const v = arr[i];
+    let j = i - 1;
+    while (j >= 0 && arr[j] > v) {
+      arr[j + 1] = arr[j];
+      j--;
+    }
+    arr[j + 1] = v;
+  }
+  return n % 2 === 1 ? arr[n >> 1] : 0.5 * (arr[(n >> 1) - 1] + arr[n >> 1]);
+}
+
+function colorChromaDiff(r: number, g: number, b: number, br: number, bg: number, bb: number): number {
+  const dRgb = Math.hypot(r - br, g - bg, b - bb);
+  const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+  const bLum = 0.299 * br + 0.587 * bg + 0.114 * bb;
+  const dChr = Math.hypot(
+    (r - lum) - (br - bLum),
+    (g - lum) - (bg - bLum),
+    (b - lum) - (bb - bLum),
+  );
+  return dRgb + 1.15 * dChr;
+}
+
+/**
+ * Multi-view z = baseZM plane-parallax median foreground extractor:
+ *  1. Warps all N calibrated views onto the flat z = baseZM floor plane and takes the per-cell median
+ *     RGB, automatically recovering the exact empty coaster + all 4 AprilTags + border + desk/carpet
+ *     with the 3D miniature completely vanished!
+ *  2. Replaces any foot-occluded center disk using clean paper samples from the tag-free surrounding
+ *     pockets (when uniform), so the model's base/feet stand out sharply.
+ *  3. Projects the clean floor map back into each view with a 5-tap (+/-2 px) minimum chroma-weighted
+ *     difference, eliminating tag-edge & coaster-margin halos without EVER punching holes through
+ *     models that occlude the rear AprilTags.
+ *  4. Falls back seamlessly to row-wise border colors for high-horizon pixels projecting beyond the
+ *     floor map (e.g., tall heads against a distant wall at low camera angles).
+ */
+export function extractMultiViewPlaneParallaxMasks(
+  views: OrbitScanView[],
+  volume: ScanVolume,
+  kind: ScanTargetKind = 'mini',
+  tagSpecs: BoardTagSpec[] = [],
+): Uint8Array[] {
+  if (views.every((v) => v.mask && v.mask.length === v.width * v.height)) {
+    return views.map((v) => v.mask!);
+  }
+  if (views.length < 4) {
+    return views.map((v) => extractOrbitForegroundMask(v, volume, tagSpecs));
+  }
+
+  const homos = views.map((v) => buildPlaneZHomography(v, volume.baseZM));
+  if (homos.some((h) => h === null)) {
+    return views.map((v) => extractOrbitForegroundMask(v, volume, tagSpecs));
+  }
+
+  // 1. Build clean z = baseZM median ortho-map centered on the scan volume.
+  const mapSize = 220;
+  const mapHalf = Math.max(volume.radiusM * 2.2, kind === 'terrain' ? 0.26 : 0.21);
+  const cellStep = (mapHalf * 2) / mapSize;
+  const mapR = new Float32Array(mapSize * mapSize);
+  const mapG = new Float32Array(mapSize * mapSize);
+  const mapB = new Float32Array(mapSize * mapSize);
+  const mapValid = new Uint8Array(mapSize * mapSize);
+
+  const rArr = new Float32Array(views.length);
+  const gArr = new Float32Array(views.length);
+  const bArr = new Float32Array(views.length);
+  const dArr = new Float32Array(views.length);
+
+  for (let my = 0; my < mapSize; my++) {
+    const wy = volume.centerYM - mapHalf + (my + 0.5) * cellStep;
+    for (let mx = 0; mx < mapSize; mx++) {
+      const wx = volume.centerXM - mapHalf + (mx + 0.5) * cellStep;
+      let cnt = 0;
+      for (let k = 0; k < views.length; k++) {
+        const H = homos[k]!.H;
+        const denom = H[6] * wx + H[7] * wy + H[8];
+        if (denom <= 0.04) continue;
+        const u = Math.round((H[0] * wx + H[1] * wy + H[2]) / denom);
+        const vp = Math.round((H[3] * wx + H[4] * wy + H[5]) / denom);
+        const v = views[k];
+        if (u < 1 || u >= v.width - 1 || vp < 1 || vp >= v.height - 1) continue;
+        const idx = (vp * v.width + u) * 4;
+        rArr[cnt] = v.rgba[idx];
+        gArr[cnt] = v.rgba[idx + 1];
+        bArr[cnt] = v.rgba[idx + 2];
+        cnt++;
+      }
+      if (cnt >= 3) {
+        // Compute per-channel median AND cross-view MAD so non-planar backgrounds (walls, vertical
+        // box sides, chair legs) automatically mark themselves invalid and use row-border fallback!
+        const rTmp = rArr.slice(0, cnt);
+        const gTmp = gArr.slice(0, cnt);
+        const bTmp = bArr.slice(0, cnt);
+        const mr = medianOfSmall(rTmp, cnt);
+        const mg = medianOfSmall(gTmp, cnt);
+        const mb = medianOfSmall(bTmp, cnt);
+        for (let i = 0; i < cnt; i++) {
+          dArr[i] = Math.hypot(rArr[i] - mr, gArr[i] - mg, bArr[i] - mb);
+        }
+        medianOfSmall(dArr, cnt);
+        // Require at least ~75% of views to agree on this (X, Y, z0) color; off-plane walls,
+        // vertical box sides, or room clutter disagree across >25% of views and use border fallback!
+        const p75 = dArr[Math.min(cnt - 1, Math.floor((cnt - 1) * 0.75))];
+        if (p75 < 42) {
+          const mIdx = my * mapSize + mx;
+          mapR[mIdx] = mr;
+          mapG[mIdx] = mg;
+          mapB[mIdx] = mb;
+          mapValid[mIdx] = 1;
+        }
+      }
+    }
+  }
+
+  // 2. Sample clean paper/mat color from tag-free pockets surrounding the object center,
+  //    and replace foot-occluded center-stage cells when the coaster stage is uniform.
+  const pR: number[] = [];
+  const pG: number[] = [];
+  const pB: number[] = [];
+  const isNearTag = (wx: number, wy: number): boolean => {
+    for (const tag of tagSpecs) {
+      const pad = tag.blackSizeM * 0.82;
+      if (Math.abs(wx - tag.xM) <= pad && Math.abs(wy - tag.yM) <= pad) return true;
+    }
+    return false;
+  };
+
+  const innerR = kind === 'terrain' ? 0.052 : 0.036;
+  const outerR = kind === 'terrain' ? 0.102 : 0.068;
+  for (let my = 0; my < mapSize; my++) {
+    const wy = volume.centerYM - mapHalf + (my + 0.5) * cellStep;
+    const dy = wy - volume.centerYM;
+    for (let mx = 0; mx < mapSize; mx++) {
+      const wx = volume.centerXM - mapHalf + (mx + 0.5) * cellStep;
+      const dx = wx - volume.centerXM;
+      const mIdx = my * mapSize + mx;
+      if (!mapValid[mIdx]) continue;
+      const dist = Math.hypot(dx, dy);
+      if (dist >= innerR && dist <= outerR && !isNearTag(wx, wy)) {
+        pR.push(mapR[mIdx]);
+        pG.push(mapG[mIdx]);
+        pB.push(mapB[mIdx]);
+      }
+    }
+  }
+
+  let cleanedCenterWithPaper = false;
+  const cleanR = kind === 'terrain' ? 0.05 : 0.035;
+
+  if (pR.length >= 40) {
+    pR.sort((a, b) => a - b);
+    pG.sort((a, b) => a - b);
+    pB.sort((a, b) => a - b);
+    const medR = pR[pR.length >> 1];
+    const medG = pG[pG.length >> 1];
+    const medB = pB[pB.length >> 1];
+
+    // Check uniformity (MAD) so we only fill uniform coaster/mat stages.
+    let madSum = 0;
+    for (let i = 0; i < pR.length; i += 2) {
+      madSum += Math.hypot(pR[i] - medR, pG[i] - medG, pB[i] - medB);
+    }
+    const meanDev = madSum / Math.max(1, Math.ceil(pR.length / 2));
+
+    if (meanDev < 38) {
+      cleanedCenterWithPaper = true;
+      for (let my = 0; my < mapSize; my++) {
+        const wy = volume.centerYM - mapHalf + (my + 0.5) * cellStep;
+        const dy = wy - volume.centerYM;
+        for (let mx = 0; mx < mapSize; mx++) {
+          const wx = volume.centerXM - mapHalf + (mx + 0.5) * cellStep;
+          const dx = wx - volume.centerXM;
+          if (Math.hypot(dx, dy) < cleanR) {
+            const mIdx = my * mapSize + mx;
+            mapR[mIdx] = medR;
+            mapG[mIdx] = medG;
+            mapB[mIdx] = medB;
+            mapValid[mIdx] = 1;
+          }
+        }
+      }
+    }
+  }
+
+  // If no uniform outer coaster ring was available, clear the inner foot-footprint disk from the
+  // floor map so the object's own base never masks itself out; row-border fallback handles it cleanly.
+  if (!cleanedCenterWithPaper) {
+    const footR = Math.min(cleanR, volume.radiusM * 0.72);
+    for (let my = 0; my < mapSize; my++) {
+      const wy = volume.centerYM - mapHalf + (my + 0.5) * cellStep;
+      const dy = wy - volume.centerYM;
+      for (let mx = 0; mx < mapSize; mx++) {
+        const wx = volume.centerXM - mapHalf + (mx + 0.5) * cellStep;
+        const dx = wx - volume.centerXM;
+        if (Math.hypot(dx, dy) < footR) {
+          mapValid[my * mapSize + mx] = 0;
+        }
+      }
+    }
+  }
+
+  // 3. Project the clean floor map into each view and compute 5-tap parallax + chroma masks.
+  const tapOffsets = [
+    [0, 0],
+    [-2, 0],
+    [2, 0],
+    [0, -2],
+    [0, 2],
+  ];
+  const masks: Uint8Array[] = [];
+
+  for (let k = 0; k < views.length; k++) {
+    const v = views[k];
+    if (v.mask && v.mask.length === v.width * v.height) {
+      masks.push(v.mask);
+      continue;
+    }
+
+    const { width, height, rgba } = v;
+    const mask = new Uint8Array(width * height);
+    const roi = projectScanRoi(v, volume);
+    if (!roi) {
+      masks.push(mask);
+      continue;
+    }
+
+    const x0 = Math.max(2, roi.x0);
+    const x1 = Math.min(width - 3, roi.x1);
+    const y0 = Math.max(2, roi.y0);
+    const y1 = Math.min(height - 3, roi.y1);
+    const Hi = homos[k]!.Hinv;
+
+    const px0 = Math.max(0, x0 - 2);
+    const px1 = Math.min(width - 1, x1 + 2);
+    const py0 = Math.max(0, y0 - 2);
+    const py1 = Math.min(height - 1, y1 + 2);
+    const rw = px1 - px0 + 1;
+    const rh = py1 - py0 + 1;
+    const bgR = new Float32Array(rw * rh);
+    const bgG = new Float32Array(rw * rh);
+    const bgB = new Float32Array(rw * rh);
+    const bgOk = new Uint8Array(rw * rh);
+
+    for (let y = py0; y <= py1; y++) {
+      const ry = (y - py0) * rw;
+      const wBaseX = Hi[1] * y + Hi[2];
+      const wBaseY = Hi[4] * y + Hi[5];
+      const wBaseD = Hi[7] * y + Hi[8];
+      for (let x = px0; x <= px1; x++) {
+        const denom = Hi[6] * x + wBaseD;
+        if (Math.abs(denom) < 1e-9) continue;
+        const wx = (Hi[0] * x + wBaseX) / denom;
+        const wy = (Hi[3] * x + wBaseY) / denom;
+        const mx = Math.round((wx - (volume.centerXM - mapHalf)) / cellStep - 0.5);
+        const my = Math.round((wy - (volume.centerYM - mapHalf)) / cellStep - 0.5);
+        if (mx < 0 || mx >= mapSize || my < 0 || my >= mapSize) continue;
+        const mIdx = my * mapSize + mx;
+        if (!mapValid[mIdx]) continue;
+        const ri = ry + (x - px0);
+        bgR[ri] = mapR[mIdx];
+        bgG[ri] = mapG[mIdx];
+        bgB[ri] = mapB[mIdx];
+        bgOk[ri] = 1;
+      }
+    }
+
+    for (let y = y0; y <= y1; y++) {
+      const row = y * width;
+      // Lazy row-border fallback ONLY if a high-horizon / off-plane pixel has no valid floor-map entry.
+      let fallbackComputed = false;
+      let fbValid = false;
+      let fbR = 0, fbG = 0, fbB = 0, fbThresh = 42;
+
+      for (let x = x0; x <= x1; x++) {
+        const pIdx = (row + x) * 4;
+        const cr = rgba[pIdx];
+        const cg = rgba[pIdx + 1];
+        const cb = rgba[pIdx + 2];
+
+        let minScore = Infinity;
+        let matchedBgLum = 128;
+        let validTaps = 0;
+
+        for (let t = 0; t < tapOffsets.length; t++) {
+          const ri = (y + tapOffsets[t][1] - py0) * rw + (x + tapOffsets[t][0] - px0);
+          if (!bgOk[ri]) continue;
+          validTaps++;
+          const br = bgR[ri];
+          const bg = bgG[ri];
+          const bb = bgB[ri];
+          const s = colorChromaDiff(cr, cg, cb, br, bg, bb);
+          if (s < minScore) {
+            minScore = s;
+            matchedBgLum = 0.299 * br + 0.587 * bg + 0.114 * bb;
+          }
+        }
+
+        if (validTaps > 0) {
+          const lum = 0.299 * cr + 0.587 * cg + 0.114 * cb;
+          const sat = Math.max(cr, cg, cb) - Math.min(cr, cg, cb);
+          const isSoftShadow =
+            matchedBgLum > 165 && sat < 16 && lum > matchedBgLum * 0.62 && lum < matchedBgLum;
+          if (!isSoftShadow && minScore > 36) {
+            mask[row + x] = 1;
+          }
+        } else {
+          // Off-plane wall/horizon pixels: estimate background strictly from left/right outer strips (or top row).
+          if (!fallbackComputed) {
+            fallbackComputed = true;
+            let sR = 0, sG = 0, sB = 0, sCnt = 0;
+            for (let off = 4; off <= 24; off += 4) {
+              const lx = x0 - off;
+              const rx = x1 + off;
+              if (lx >= 1) {
+                const p = (row + lx) * 4;
+                sR += rgba[p]; sG += rgba[p + 1]; sB += rgba[p + 2]; sCnt++;
+              }
+              if (rx < width - 1) {
+                const p = (row + rx) * 4;
+                sR += rgba[p]; sG += rgba[p + 1]; sB += rgba[p + 2]; sCnt++;
+              }
+            }
+            if (sCnt === 0) {
+              const edgeRow = Math.max(1, y0 - 2) * width;
+              for (let ex = 2; ex < width - 2; ex += Math.max(2, (width / 16) | 0)) {
+                const p = (edgeRow + ex) * 4;
+                sR += rgba[p]; sG += rgba[p + 1]; sB += rgba[p + 2]; sCnt++;
+              }
+            }
+            if (sCnt > 0) {
+              fbR = sR / sCnt; fbG = sG / sCnt; fbB = sB / sCnt;
+              fbThresh = 42;
+              fbValid = true;
+            }
+          }
+          if (fbValid && colorChromaDiff(cr, cg, cb, fbR, fbG, fbB) > fbThresh) {
+            mask[row + x] = 1;
+          }
+        }
+      }
+    }
+
+    // 3x3 majority denoise + small-speckle removal + internal enclosed hole fill (no base-disconnect deletion!).
+    const clean = new Uint8Array(width * height);
+    for (let y = Math.max(1, y0); y <= Math.min(height - 2, y1); y++) {
+      const r = y * width;
+      for (let x = Math.max(1, x0); x <= Math.min(width - 2, x1); x++) {
+        const s =
+          mask[r - width + x - 1] + mask[r - width + x] + mask[r - width + x + 1] +
+          mask[r + x - 1] + mask[r + x] + mask[r + x + 1] +
+          mask[r + width + x - 1] + mask[r + width + x] + mask[r + width + x + 1];
+        if (s >= 5) clean[r + x] = 1;
+      }
+    }
+
+    const visited = new Uint8Array(width * height);
+    const queue = new Int32Array((x1 - x0 + 3) * (y1 - y0 + 3));
+    const out = new Uint8Array(width * height);
+    const minCompPx = Math.max(24, Math.round((x1 - x0) * (y1 - y0) * 0.0005));
+
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const start = y * width + x;
+        if (clean[start] === 0 || visited[start] === 1) continue;
+        let head = 0;
+        let tail = 0;
+        queue[tail++] = start;
+        visited[start] = 1;
+        while (head < tail) {
+          const cur = queue[head++];
+          const cy = (cur / width) | 0;
+          const cx = cur - cy * width;
+          if (cx > x0 && clean[cur - 1] === 1 && visited[cur - 1] === 0) { visited[cur - 1] = 1; queue[tail++] = cur - 1; }
+          if (cx < x1 && clean[cur + 1] === 1 && visited[cur + 1] === 0) { visited[cur + 1] = 1; queue[tail++] = cur + 1; }
+          if (cy > y0 && clean[cur - width] === 1 && visited[cur - width] === 0) { visited[cur - width] = 1; queue[tail++] = cur - width; }
+          if (cy < y1 && clean[cur + width] === 1 && visited[cur + width] === 0) { visited[cur + width] = 1; queue[tail++] = cur + width; }
+        }
+        if (tail >= minCompPx) {
+          for (let i = 0; i < tail; i++) out[queue[i]] = 1;
+        }
+      }
+    }
+
+    const bgReach = new Uint8Array(width * height);
+    let fHead = 0;
+    let fTail = 0;
+    for (let x = x0; x <= x1; x++) {
+      const top = y0 * width + x;
+      const bot = y1 * width + x;
+      if (out[top] === 0 && bgReach[top] === 0) { bgReach[top] = 1; queue[fTail++] = top; }
+      if (out[bot] === 0 && bgReach[bot] === 0) { bgReach[bot] = 1; queue[fTail++] = bot; }
+    }
+    for (let y = y0; y <= y1; y++) {
+      const left = y * width + x0;
+      const right = y * width + x1;
+      if (out[left] === 0 && bgReach[left] === 0) { bgReach[left] = 1; queue[fTail++] = left; }
+      if (out[right] === 0 && bgReach[right] === 0) { bgReach[right] = 1; queue[fTail++] = right; }
+    }
+    while (fHead < fTail) {
+      const cur = queue[fHead++];
+      const cy = (cur / width) | 0;
+      const cx = cur - cy * width;
+      if (cx > x0 && out[cur - 1] === 0 && bgReach[cur - 1] === 0) { bgReach[cur - 1] = 1; queue[fTail++] = cur - 1; }
+      if (cx < x1 && out[cur + 1] === 0 && bgReach[cur + 1] === 0) { bgReach[cur + 1] = 1; queue[fTail++] = cur + 1; }
+      if (cy > y0 && out[cur - width] === 0 && bgReach[cur - width] === 0) { bgReach[cur - width] = 1; queue[fTail++] = cur - width; }
+      if (cy < y1 && out[cur + width] === 0 && bgReach[cur + width] === 0) { bgReach[cur + width] = 1; queue[fTail++] = cur + width; }
+    }
+    for (let y = y0; y <= y1; y++) {
+      const r = y * width;
+      for (let x = x0; x <= x1; x++) {
+        if (out[r + x] === 0 && bgReach[r + x] === 0) out[r + x] = 1;
+      }
+    }
+
+    masks.push(out);
+  }
+
+  return masks;
+}
+
+/** Fast coarse 3D pass that discovers the exact tight object center and extent inside a generous search volume. */
+function findTightObjectVolume(
+  views: OrbitScanView[],
+  masks: Uint8Array[],
+  searchVolume: ScanVolume,
+  consensusThreshold: number,
+): ScanVolume | null {
+  const nx = 32;
+  const ny = 32;
+  const nz = 36;
+  const px = nx + 2;
+  const py = ny + 2;
+  const pz = nz + 2;
+  const field = new Float32Array(px * py * pz);
+  const dx = (searchVolume.radiusM * 2) / nx;
+  const dy = (searchVolume.radiusM * 2) / ny;
+  const dz = searchVolume.heightM / nz;
+  const xStart = searchVolume.centerXM - searchVolume.radiusM;
+  const yStart = searchVolume.centerYM - searchVolume.radiusM;
+  const zStart = searchVolume.baseZM + 0.0015;
+  const idx3 = (ix: number, iy: number, iz: number) => (iz * py + iy) * px + ix;
+
+  for (let iz = 0; iz < nz; iz++) {
+    const wz = zStart + (iz + 0.5) * dz;
+    for (let iy = 0; iy < ny; iy++) {
+      const wy = yStart + (iy + 0.5) * dy;
+      for (let ix = 0; ix < nx; ix++) {
+        const wx = xStart + (ix + 0.5) * dx;
+        const relX = wx - searchVolume.centerXM;
+        const relY = wy - searchVolume.centerYM;
+        if (relX * relX + relY * relY > searchVolume.radiusM * searchVolume.radiusM * 1.05) continue;
+
+        let seen = 0;
+        let hits = 0;
+        for (let k = 0; k < views.length; k++) {
+          const v = views[k];
+          const p = projectBoardPoint(v.pose, v.intrinsics, [wx, wy, wz]);
+          if (p.zCam <= 0.03) continue;
+          const u = Math.round(p.u);
+          const vp = Math.round(p.v);
+          if (u < 0 || u >= v.width || vp < 0 || vp >= v.height) continue;
+          seen++;
+          if (masks[k][vp * v.width + u] > 0) hits++;
+        }
+        if (seen >= Math.min(4, views.length)) {
+          const frac = hits / seen;
+          if (frac >= consensusThreshold) {
+            field[idx3(ix + 1, iy + 1, iz + 1)] = frac;
+          }
+        }
+      }
+    }
+  }
+
+  keepLargestConnectedComponent3D(field, px, py, pz, consensusThreshold);
+
+  let minX = Infinity, maxX = -Infinity;
+  let minY = Infinity, maxY = -Infinity;
+  let maxZ = -Infinity;
+  let count = 0;
+
+  for (let iz = 1; iz <= nz; iz++) {
+    const wz = zStart + (iz - 0.5) * dz;
+    for (let iy = 1; iy <= ny; iy++) {
+      const wy = yStart + (iy - 0.5) * dy;
+      for (let ix = 1; ix <= nx; ix++) {
+        if (field[idx3(ix, iy, iz)] < consensusThreshold) continue;
+        const wx = xStart + (ix - 0.5) * dx;
+        if (wx < minX) minX = wx;
+        if (wx > maxX) maxX = wx;
+        if (wy < minY) minY = wy;
+        if (wy > maxY) maxY = wy;
+        if (wz > maxZ) maxZ = wz;
+        count++;
+      }
+    }
+  }
+
+  if (count < 6) return null;
+  const padM = 0.012;
+  const cx = 0.5 * (minX + maxX);
+  const cy = 0.5 * (minY + maxY);
+  const halfExtent = Math.max(0.5 * (maxX - minX), 0.5 * (maxY - minY));
+  return {
+    centerXM: cx,
+    centerYM: cy,
+    baseZM: searchVolume.baseZM,
+    radiusM: Math.min(searchVolume.radiusM, Math.max(0.022, halfExtent + padM)),
+    heightM: Math.min(searchVolume.heightM, Math.max(0.028, (maxZ - searchVolume.baseZM) + padM)),
+  };
+}
+
 /**
  * Reconstructs a watertight, vertex-colored, metric 3D surface mesh from calibrated multi-view
  * orbit images around a fiducial anchor using:
@@ -598,11 +1177,11 @@ export function reconstructMeshDataFromOrbitViews(
   // High consensus (0.85+) produces crisp miniature limbs & weapons instead of bloated cylinders!
   const consensusThreshold = options.consensusThreshold ?? (views.length >= 8 ? 0.85 : 0.8);
 
-  // 1. Obtain foreground silhouette masks for all views.
+  // 1. Obtain foreground silhouette masks for all views (prefer multi-view plane-parallax model).
   const masks =
     options.precomputedMasks && options.precomputedMasks.length === views.length
       ? options.precomputedMasks
-      : views.map((v) => extractOrbitForegroundMask(v, volume, options.tagSpecs));
+      : extractMultiViewPlaneParallaxMasks(views, volume, 'mini', options.tagSpecs);
 
   // 2. Carve padded 3D occupancy scalar field (1-voxel zero border guarantees watertight surface).
   const px = nx + 2;
@@ -676,6 +1255,7 @@ export function reconstructMeshDataFromOrbitViews(
     rawMesh.positions,
     normals,
     views,
+    masks,
     field,
     px,
     py,
@@ -960,21 +1540,29 @@ export async function runOrbitScanReconstruction(
   } = {},
 ): Promise<OrbitScanResult> {
   const t0 = performance.now();
-  const tagSpecs = options.tagSpecs ?? getScanCoasterTags(kind);
+  const initialTagSpecs = options.tagSpecs ?? getScanCoasterTags(kind);
 
   options.onProgress?.('Auto-calibrating camera lens from fiducials...');
-  const { views, calibratedFovDeg } = autoCalibrateViewsFromTags(rawViews, tagSpecs);
+  const { views, calibratedFovDeg, resolvedTagSpecs } = autoCalibrateViewsFromTags(rawViews, initialTagSpecs);
 
-  const gridXY = kind === 'mini' ? 54 : 58;
-  const gridZ = kind === 'mini' ? 62 : 48;
-  const consensusThreshold = views.length >= 8 ? 0.84 : 0.78;
+  // Generous coarse search volume so tall figures and outstretched arms/weapons are never clipped.
+  const searchVolume: ScanVolume = {
+    centerXM: volume.centerXM,
+    centerYM: volume.centerYM,
+    baseZM: volume.baseZM,
+    radiusM: Math.max(volume.radiusM, kind === 'mini' ? 0.092 : 0.125),
+    heightM: Math.max(volume.heightM, kind === 'mini' ? 0.155 : 0.2),
+  };
 
-  options.onProgress?.(`Extracting ${views.length} silhouettes & carving 3D mesh...`);
-  let precomputedMasks: Uint8Array[] | undefined;
+  const gridXY = kind === 'mini' ? 68 : 64;
+  const gridZ = kind === 'mini' ? 76 : 56;
+  const consensusThreshold = views.length >= 10 ? 0.9 : views.length >= 8 ? 0.85 : 0.78;
+
+  options.onProgress?.(`Extracting ${views.length} plane-parallax silhouettes & carving 3D mesh...`);
+  const masks = extractMultiViewPlaneParallaxMasks(views, searchVolume, kind, resolvedTagSpecs);
+
   let diagnostics: ScanReconstructionDiagnostics | undefined;
-
   if (options.collectDiagnostics) {
-    precomputedMasks = views.map((v) => extractOrbitForegroundMask(v, volume, tagSpecs));
     const viewDiags: ScanViewDiagnostics[] = views.map((v, idx) => ({
       azimuthDeg: Math.round(v.azimuthDeg * 100) / 100,
       elevationDeg: Math.round(v.elevationDeg * 100) / 100,
@@ -988,8 +1576,8 @@ export async function runOrbitScanReconstruction(
         visibleTagIds: v.pose.visibleTagIds.slice(),
         timestampMs: v.pose.timestampMs,
       },
-      roi: projectScanRoi(v, volume),
-      maskRle: encodeBinaryMaskRle(precomputedMasks![idx], v.width, v.height),
+      roi: projectScanRoi(v, searchVolume),
+      maskRle: encodeBinaryMaskRle(masks[idx], v.width, v.height),
     }));
     diagnostics = {
       calibratedFovDeg,
@@ -1000,14 +1588,17 @@ export async function runOrbitScanReconstruction(
     };
   }
 
+  // 2-pass tight auto-fit: locate exact object bounds in a fast coarse pass, then carve at high resolution!
+  const tightVolume = findTightObjectVolume(views, masks, searchVolume, consensusThreshold) ?? searchVolume;
+
   let meshData: ReconstructedMeshData;
   try {
-    meshData = reconstructMeshDataFromOrbitViews(views, volume, {
+    meshData = reconstructMeshDataFromOrbitViews(views, tightVolume, {
       gridXY,
       gridZ,
       consensusThreshold,
-      tagSpecs,
-      precomputedMasks,
+      tagSpecs: resolvedTagSpecs,
+      precomputedMasks: masks,
     });
   } catch (err) {
     if (diagnostics) {
@@ -1320,6 +1911,7 @@ function projectVertexColorsFromViews(
   positions: Float32Array,
   normals: Float32Array,
   views: OrbitScanView[],
+  masks: Uint8Array[],
   field: Float32Array,
   px: number,
   py: number,
@@ -1336,6 +1928,21 @@ function projectVertexColorsFromViews(
   const colors = new Float32Array(nVerts * 3);
   const camCenters = views.map((v) => getCameraCenterInBoard(v.pose));
   const stepDist = Math.min(dx, dy, dz) * 1.35;
+
+  // Build 1-px eroded interior masks so edge anti-aliasing against coaster/paper never bleeds onto the mesh.
+  const erodedMasks = masks.map((m, k) => {
+    const { width: w, height: h } = views[k];
+    const e = new Uint8Array(w * h);
+    for (let y = 1; y < h - 1; y++) {
+      const r = y * w;
+      for (let x = 1; x < w - 1; x++) {
+        if (m[r + x] && m[r + x - 1] && m[r + x + 1] && m[r - w + x] && m[r + w + x]) {
+          e[r + x] = 1;
+        }
+      }
+    }
+    return e;
+  });
 
   const isOccluded = (vx: number, vy: number, vz: number, dirX: number, dirY: number, dirZ: number, dist: number): boolean => {
     const maxMarch = Math.min(dist - stepDist * 2, Math.max(px * dx, py * dy, pz * dz));
@@ -1362,6 +1969,11 @@ function projectVertexColorsFromViews(
     let bSum = 0;
     let wSum = 0;
 
+    let fbR = 0;
+    let fbG = 0;
+    let fbB = 0;
+    let fbW = 0;
+
     for (let k = 0; k < views.length; k++) {
       const cam = camCenters[k];
       const toX = cam[0] - vx;
@@ -1373,7 +1985,7 @@ function projectVertexColorsFromViews(
       const uz = toZ / dist;
 
       const cosAngle = nx * ux + ny * uy + nz * uz;
-      if (cosAngle < 0.12) continue;
+      if (cosAngle < 0.08) continue;
 
       const v = views[k];
       const proj = projectBoardPoint(v.pose, v.intrinsics, [vx, vy, vz]);
@@ -1384,18 +1996,35 @@ function projectVertexColorsFromViews(
 
       if (isOccluded(vx, vy, vz, ux, uy, uz, dist)) continue;
 
-      const w = cosAngle * cosAngle;
       const pIdx = (vp * v.width + u) * 4;
-      rSum += srgbToLinear(v.rgba[pIdx] / 255) * w;
-      gSum += srgbToLinear(v.rgba[pIdx + 1] / 255) * w;
-      bSum += srgbToLinear(v.rgba[pIdx + 2] / 255) * w;
-      wSum += w;
+      const lr = srgbToLinear(v.rgba[pIdx] / 255);
+      const lg = srgbToLinear(v.rgba[pIdx + 1] / 255);
+      const lb = srgbToLinear(v.rgba[pIdx + 2] / 255);
+      const baseW = cosAngle * cosAngle;
+
+      const mIdx = vp * v.width + u;
+      if (masks[k][mIdx] > 0) {
+        const w = baseW * (erodedMasks[k][mIdx] > 0 ? 1.0 : 0.15);
+        rSum += lr * w;
+        gSum += lg * w;
+        bSum += lb * w;
+        wSum += w;
+      } else {
+        fbR += lr * baseW;
+        fbG += lg * baseW;
+        fbB += lb * baseW;
+        fbW += baseW;
+      }
     }
 
     if (wSum > 1e-5) {
       colors[i * 3] = rSum / wSum;
       colors[i * 3 + 1] = gSum / wSum;
       colors[i * 3 + 2] = bSum / wSum;
+    } else if (fbW > 1e-5) {
+      colors[i * 3] = fbR / fbW;
+      colors[i * 3 + 1] = fbG / fbW;
+      colors[i * 3 + 2] = fbB / fbW;
     } else {
       colors[i * 3] = 0.25;
       colors[i * 3 + 1] = 0.27;

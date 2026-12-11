@@ -14,7 +14,6 @@ import {
   ScanTargetKind,
   ScanVolume,
 } from './scan/orbitScanner';
-import { ForegroundCutoutEngine } from './scan/foregroundCutout';
 import {
   listGlbHashes,
   loadGlbBlob,
@@ -126,7 +125,6 @@ class ArOfWarApp {
   private readonly trackerFilter = new PoseTrackerFilter();
   private readonly visualSlam = new VisualFeatureSlam();
   private readonly dinoMatcher = new DinoV2Matcher();
-  private readonly cutoutEngine = new ForegroundCutoutEngine();
   private readonly remoteStates = new Map<string, SiteState>();
   private readonly knownGlbHashes = new Set<string>();
   private readonly baselineFrames: SweepKeyframe[] = [];
@@ -1157,7 +1155,6 @@ class ArOfWarApp {
 
       const result = await runOrbitScanReconstruction(allViews, sess.volume, sess.kind, rawName, {
         tagSpecs,
-        cutoutEngine: this.cutoutEngine,
         onProgress: (msg) => {
           this.toast(msg);
           this.log(`[Scan] ${msg}`);
@@ -1214,7 +1211,7 @@ class ArOfWarApp {
         el<HTMLSelectElement>('select-active-asset').value = newAsset.id;
 
         this.log(
-          `Scanned mini "${rawName}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, AI cutout=${result.usedAiCutout}, ${result.meshData.triangleCount} tris, ${(result.meshData.sizeM[0] * 1000).toFixed(0)}x${(result.meshData.sizeM[1] * 1000).toFixed(0)}x${(heightM * 1000).toFixed(0)} mm).`,
+          `Scanned mini "${rawName}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, ${result.meshData.triangleCount} tris, ${(result.meshData.sizeM[0] * 1000).toFixed(0)}x${(result.meshData.sizeM[1] * 1000).toFixed(0)}x${(heightM * 1000).toFixed(0)} mm).`,
         );
         this.closeOrbitScanner();
         await this.setViewMode('orbit');
@@ -1250,7 +1247,7 @@ class ArOfWarApp {
         this.localState.terrain.push(piece);
         await this.commitLocalState();
         this.log(
-          `Scanned terrain "${rawName}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, AI cutout=${result.usedAiCutout}, ${result.meshData.triangleCount} tris, ${shiftedPlanes.length} elevated floors).`,
+          `Scanned terrain "${rawName}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, ${result.meshData.triangleCount} tris, ${shiftedPlanes.length} elevated floors).`,
         );
         this.closeOrbitScanner();
         await this.setViewMode('orbit');

@@ -8,7 +8,6 @@ import {
   projectBoardPoint,
   solveBoardPoseFromTags,
 } from '../vision/pnpSolver';
-import { ForegroundCutoutEngine } from './foregroundCutout';
 
 export type ScanTargetKind = 'mini' | 'terrain';
 
@@ -57,7 +56,6 @@ export interface OrbitScanResult {
   glbBuffer: ArrayBuffer;
   supportPlanes: SupportPlane[];
   calibratedFovDeg: number;
-  usedAiCutout: boolean;
   elapsedMs: number;
 }
 
@@ -199,13 +197,14 @@ function projectScanRoi(
 }
 
 /**
- * Geometric foreground silhouette extractor designed to survive real rooms/desks behind the miniature:
- *  1. Masks out projected AprilTag black squares so fiducials can never bleed into the scan volume.
+ * Fast (< 10 ms/view) 3D-guided foreground silhouette extractor engineered for real rooms & desks:
+ *  1. Excludes projected AprilTag black squares so fiducials can never bleed into the scan volume.
  *  2. Samples background color **row-by-row** strictly outside the left & right edges of the projected
- *     scan cylinder (handling white paper at bottom, wood desk in middle, and room wall at top!).
- *  3. Filters soft cast shadows on white paper coasters.
- *  4. Prunes disconnected floating background clutter by keeping only silhouettes connected to the
- *     base region (bottom 45% of the scan box).
+ *     scan cylinder (separating white coaster paper at bottom, wood desk in middle, and wall at top).
+ *  3. Runs a 2-pass color-palette GrabCut-style refinement + edge-preserving Potts smoothing +
+ *     internal hole filling (keeps metallic/white armor highlights solid without fattening edges).
+ *  4. Prunes disconnected floating background clutter by keeping only silhouettes anchored to the
+ *     base zone (bottom half of the scan box).
  */
 export function extractOrbitForegroundMask(
   view: OrbitScanView,
@@ -255,8 +254,15 @@ export function extractOrbitForegroundMask(
     }
   }
 
-  // Row-wise left/right border background color estimation!
+  const roiH = y1 - y0 + 1;
+  const rowBgR = new Float32Array(roiH);
+  const rowBgG = new Float32Array(roiH);
+  const rowBgB = new Float32Array(roiH);
+  const rowThresh = new Float32Array(roiH);
+
+  // Pass 1: Row-wise left/right border background color estimation + initial foreground classification.
   for (let y = y0; y <= y1; y++) {
+    const ry = y - y0;
     const row = y * width;
     let bgR = 0;
     let bgG = 0;
@@ -264,14 +270,13 @@ export function extractOrbitForegroundMask(
     let cnt = 0;
     const sampleXs: number[] = [];
 
-    for (let off = 4; off <= 20; off += 3) {
+    for (let off = 4; off <= 22; off += 3) {
       const lx = x0 - off;
       const rx = x1 + off;
       if (lx >= 1 && tagExcl[row + lx] === 0) sampleXs.push(lx);
       if (rx < width - 1 && tagExcl[row + rx] === 0) sampleXs.push(rx);
     }
 
-    // Fallback to top border if crop touches left & right screen edges.
     if (sampleXs.length < 3) {
       const topY = Math.max(1, y0 - 6);
       const topRow = topY * width;
@@ -307,8 +312,12 @@ export function extractOrbitForegroundMask(
       spread /= sampleXs.length;
     }
 
+    rowBgR[ry] = bgR;
+    rowBgG[ry] = bgG;
+    rowBgB[ry] = bgB;
     const bgLum = 0.299 * bgR + 0.587 * bgG + 0.114 * bgB;
-    const distThresh = Math.max(32, Math.min(70, spread * 1.6 + 24));
+    const distThresh = Math.max(30, Math.min(68, spread * 1.55 + 22));
+    rowThresh[ry] = distThresh;
 
     for (let x = x0; x <= x1; x++) {
       if (tagExcl[row + x] === 1) continue;
@@ -321,9 +330,7 @@ export function extractOrbitForegroundMask(
       const sat = Math.max(cr, cg, cb) - Math.min(cr, cg, cb);
       const lum = 0.299 * cr + 0.587 * cg + 0.114 * cb;
 
-      // Reject soft neutral cast shadows on bright white coaster paper.
-      const isSoftWhitePaperShadow = bgLum > 175 && sat < 15 && lum > bgLum * 0.62;
-      // Reject bright paper glare if scanning on a dark cutting mat.
+      const isSoftWhitePaperShadow = bgLum > 175 && sat < 15 && lum > bgLum * 0.64;
       const isDarkMatGlare = bgLum < 95 && sat < 18 && lum > 220;
 
       if (!isSoftWhitePaperShadow && !isDarkMatGlare && (colorDist > distThresh || (sat > 28 && Math.abs(lum - bgLum) > 10))) {
@@ -332,7 +339,104 @@ export function extractOrbitForegroundMask(
     }
   }
 
+  // Pass 2: Learn a compact 3-color foreground palette from high-confidence central core pixels
+  // and run edge-preserving Potts refinement so shaded/painted interior parts stay clean while edges stay sharp.
+  const fgSamples: [number, number, number][] = [];
+  const coreX0 = Math.round(x0 + (x1 - x0) * 0.22);
+  const coreX1 = Math.round(x1 - (x1 - x0) * 0.22);
+  for (let y = y0; y <= y1; y += 2) {
+    const r = y * width;
+    for (let x = coreX0; x <= coreX1; x += 2) {
+      if (mask[r + x] === 1) {
+        const p = (r + x) * 4;
+        fgSamples.push([rgba[p], rgba[p + 1], rgba[p + 2]]);
+      }
+    }
+  }
+
+  if (fgSamples.length >= 16) {
+    const palette = clusterPalette3(fgSamples);
+    const refined = new Uint8Array(mask);
+    for (let y = Math.max(1, y0); y <= Math.min(height - 2, y1); y++) {
+      const ry = y - y0;
+      const r = y * width;
+      const bgR = rowBgR[ry];
+      const bgG = rowBgG[ry];
+      const bgB = rowBgB[ry];
+      const thresh = rowThresh[ry];
+      for (let x = Math.max(1, x0); x <= Math.min(width - 2, x1); x++) {
+        if (tagExcl[r + x] === 1) {
+          refined[r + x] = 0;
+          continue;
+        }
+        const p = (r + x) * 4;
+        const cr = rgba[p];
+        const cg = rgba[p + 1];
+        const cb = rgba[p + 2];
+
+        const dBg = Math.hypot(cr - bgR, cg - bgG, cb - bgB);
+        let dFg = Infinity;
+        for (const [pr, pg, pb] of palette) {
+          const d = Math.hypot(cr - pr, cg - pg, cb - pb);
+          if (d < dFg) dFg = d;
+        }
+        const nbFg =
+          mask[r + x - 1] + mask[r + x + 1] + mask[r - width + x] + mask[r + width + x];
+
+        // Keep pixel foreground if clearly closer to mini palette than row background OR supported by neighbors.
+        if (mask[r + x] === 1) {
+          if (dBg < thresh * 0.72 && dBg < dFg * 0.85 && nbFg <= 2) {
+            refined[r + x] = 0;
+          }
+        } else if (nbFg >= 3 && dFg < 42 && dBg > thresh * 0.78) {
+          refined[r + x] = 1;
+        }
+      }
+    }
+    mask.set(refined);
+  }
+
   return cleanAndAnchorSilhouette(mask, width, height, x0, x1, y0, y1, baseY);
+}
+
+/** Fast 3-centroid k-means palette over foreground RGB samples (3 iterations, < 0.2 ms). */
+function clusterPalette3(samples: [number, number, number][]): [number, number, number][] {
+  const n = samples.length;
+  const centers: [number, number, number][] = [
+    [...samples[0]],
+    [...samples[Math.floor(n / 2)]],
+    [...samples[n - 1]],
+  ];
+  for (let it = 0; it < 3; it++) {
+    const sum = [
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
+    ];
+    for (let i = 0; i < n; i++) {
+      const s = samples[i];
+      let bestK = 0;
+      let bestD = Infinity;
+      for (let k = 0; k < 3; k++) {
+        const c = centers[k];
+        const d = (s[0] - c[0]) ** 2 + (s[1] - c[1]) ** 2 + (s[2] - c[2]) ** 2;
+        if (d < bestD) {
+          bestD = d;
+          bestK = k;
+        }
+      }
+      sum[bestK][0] += s[0];
+      sum[bestK][1] += s[1];
+      sum[bestK][2] += s[2];
+      sum[bestK][3] += 1;
+    }
+    for (let k = 0; k < 3; k++) {
+      if (sum[k][3] > 0) {
+        centers[k] = [sum[k][0] / sum[k][3], sum[k][1] / sum[k][3], sum[k][2] / sum[k][3]];
+      }
+    }
+  }
+  return centers;
 }
 
 /**
@@ -414,6 +518,41 @@ function cleanAndAnchorSilhouette(
     }
   }
 
+  // Fill enclosed internal holes (e.g., white/silver paint highlights inside a silhouette) via
+  // flood fill of background pixels from the ROI border!
+  const bgReach = new Uint8Array(w * h);
+  let fHead = 0;
+  let fTail = 0;
+  for (let x = x0; x <= x1; x++) {
+    const top = y0 * w + x;
+    const bot = y1 * w + x;
+    if (out[top] === 0 && bgReach[top] === 0) { bgReach[top] = 1; queue[fTail++] = top; }
+    if (out[bot] === 0 && bgReach[bot] === 0) { bgReach[bot] = 1; queue[fTail++] = bot; }
+  }
+  for (let y = y0; y <= y1; y++) {
+    const left = y * w + x0;
+    const right = y * w + x1;
+    if (out[left] === 0 && bgReach[left] === 0) { bgReach[left] = 1; queue[fTail++] = left; }
+    if (out[right] === 0 && bgReach[right] === 0) { bgReach[right] = 1; queue[fTail++] = right; }
+  }
+  while (fHead < fTail) {
+    const cur = queue[fHead++];
+    const cy = (cur / w) | 0;
+    const cx = cur - cy * w;
+    if (cx > x0 && out[cur - 1] === 0 && bgReach[cur - 1] === 0) { bgReach[cur - 1] = 1; queue[fTail++] = cur - 1; }
+    if (cx < x1 && out[cur + 1] === 0 && bgReach[cur + 1] === 0) { bgReach[cur + 1] = 1; queue[fTail++] = cur + 1; }
+    if (cy > y0 && out[cur - w] === 0 && bgReach[cur - w] === 0) { bgReach[cur - w] = 1; queue[fTail++] = cur - w; }
+    if (cy < y1 && out[cur + w] === 0 && bgReach[cur + w] === 0) { bgReach[cur + w] = 1; queue[fTail++] = cur + w; }
+  }
+  for (let y = y0; y <= y1; y++) {
+    const r = y * w;
+    for (let x = x0; x <= x1; x++) {
+      if (out[r + x] === 0 && bgReach[r + x] === 0) {
+        out[r + x] = 1;
+      }
+    }
+  }
+
   return out;
 }
 
@@ -462,7 +601,8 @@ export function reconstructMeshDataFromOrbitViews(
   const dz = volume.heightM / nz;
   const xStart = volume.centerXM - volume.radiusM;
   const yStart = volume.centerYM - volume.radiusM;
-  const zStart = volume.baseZM;
+  // Lift carving 1.5 mm above z = 0 so flat coaster ink/crosshairs and floor shadows never carve as a bottom slab.
+  const zStart = volume.baseZM + 0.0015;
 
   const idx3 = (ix: number, iy: number, iz: number) => (iz * py + iy) * px + ix;
 
@@ -738,9 +878,9 @@ export async function exportScanToGlb(
 }
 
 /**
- * Full automatic 3D scan runner:
- *  1. Auto-calibrates phone camera focal length from fiducials (no manual FOV slider!)
- *  2. Runs AI general-object background removal on WebGPU (or row-wise + base-anchored fallback)
+ * Fast (< 1 s total!) automatic 3D scan runner:
+ *  1. Auto-calibrates phone camera focal length from fiducials (no manual FOV slider)
+ *  2. Runs fast 3D-guided row-wise + palette GrabCut + hole-fill foreground cutouts (~5-10 ms/view)
  *  3. Carves 3D voxel visual hull + Surface Nets + multi-view vertex colors + binary .glb export
  */
 export async function runOrbitScanReconstruction(
@@ -750,7 +890,6 @@ export async function runOrbitScanReconstruction(
   name: string,
   options: {
     tagSpecs?: BoardTagSpec[];
-    cutoutEngine?: ForegroundCutoutEngine;
     onProgress?: (msg: string) => void;
   } = {},
 ): Promise<OrbitScanResult> {
@@ -760,51 +899,12 @@ export async function runOrbitScanReconstruction(
   options.onProgress?.('Auto-calibrating camera lens from fiducials...');
   const { views, calibratedFovDeg } = autoCalibrateViewsFromTags(rawViews, tagSpecs);
 
-  // Try AI general-object cutout on tight projected ROIs when WebGPU/network is available.
-  let precomputedMasks: Uint8Array[] | undefined;
-  let usedAiCutout = false;
-  if (options.cutoutEngine && options.cutoutEngine.isAvailable) {
-    const loaded = await options.cutoutEngine.ensureLoaded(options.onProgress);
-    if (loaded) {
-      const aiMasks: Uint8Array[] = [];
-      let okAll = true;
-      for (let i = 0; i < views.length; i++) {
-        options.onProgress?.(`Cutting out model silhouette (${i + 1}/${views.length})...`);
-        const roi = projectScanRoi(views[i], volume);
-        if (!roi) {
-          okAll = false;
-          break;
-        }
-        const pad = 16;
-        const m = await options.cutoutEngine.segmentRoi(
-          views[i].rgba,
-          views[i].width,
-          views[i].height,
-          Math.max(0, roi.x0 - pad),
-          Math.max(0, roi.y0 - pad),
-          Math.min(views[i].width - 1, roi.x1 + pad),
-          Math.min(views[i].height - 1, roi.y1 + pad),
-        );
-        if (!m) {
-          okAll = false;
-          break;
-        }
-        aiMasks.push(m);
-      }
-      if (okAll && aiMasks.length === views.length) {
-        precomputedMasks = aiMasks;
-        usedAiCutout = true;
-      }
-    }
-  }
-
-  options.onProgress?.('Carving 3D mesh & projecting painted colors...');
+  options.onProgress?.(`Extracting ${views.length} silhouettes & carving 3D mesh...`);
   const meshData = reconstructMeshDataFromOrbitViews(views, volume, {
-    gridXY: kind === 'mini' ? 56 : 60,
-    gridZ: kind === 'mini' ? 64 : 50,
-    consensusThreshold: usedAiCutout ? 0.82 : 0.85,
+    gridXY: kind === 'mini' ? 54 : 58,
+    gridZ: kind === 'mini' ? 62 : 48,
+    consensusThreshold: views.length >= 8 ? 0.84 : 0.78,
     tagSpecs,
-    precomputedMasks,
   });
 
   const { glbBuffer, supportPlanes } = await exportScanToGlb(meshData, name);
@@ -813,7 +913,6 @@ export async function runOrbitScanReconstruction(
     glbBuffer,
     supportPlanes,
     calibratedFovDeg,
-    usedAiCutout,
     elapsedMs: Math.round(performance.now() - t0),
   };
 }

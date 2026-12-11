@@ -565,7 +565,10 @@ describe('360-degree fiducial orbit 3D scanner', () => {
       views.push({ azimuthDeg: azDeg, elevationDeg: 30, width: W, height: H, rgba, intrinsics: K, pose });
     }
 
-    const meshData = reconstructMeshDataFromOrbitViews(views, volume, { gridXY: 32, gridZ: 36 });
+    const t0 = performance.now();
+    const meshData = reconstructMeshDataFromOrbitViews(views, volume, { gridXY: 48, gridZ: 54 });
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(1500);
     expect(meshData.vertexCount).toBeGreaterThan(80);
     expect(meshData.triangleCount).toBeGreaterThan(140);
 

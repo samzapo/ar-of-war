@@ -1,0 +1,621 @@
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { getTag36h11Bits, TAG36H11_BLACK_CELLS, TAG36H11_TOTAL_CELLS } from '../board/apriltag36h11';
+import {
+  BoardPreset,
+  getBaseSpec,
+  INCH_TO_M,
+  PlacedUnit,
+  SupportPlane,
+  TerrainPiece,
+  UnitAssetMeta,
+} from '../types/game';
+
+const gltfLoader = new GLTFLoader();
+
+/**
+ * Builds the cutting mat mesh (Z = 0) with 1-inch grid lines, 44x60" battlefield boundary,
+ * and crisp tag36h11 textures at exact calibrated locations (used in Orbit/Virtual view).
+ */
+export function createCuttingMatGroup(preset: BoardPreset): THREE.Group {
+  const group = new THREE.Group();
+  group.name = 'cutting-mat';
+
+  const canvas = document.createElement('canvas');
+  const pxPerInch = preset.id === 'desk-test-letter' ? 120 : 32;
+  const wIn = preset.matWidthM / INCH_TO_M;
+  const hIn = preset.matDepthM / INCH_TO_M;
+  canvas.width = Math.min(4096, Math.round(wIn * pxPerInch));
+  canvas.height = Math.min(4096, Math.round(hIn * pxPerInch));
+
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const sx = canvas.width / preset.matWidthM;
+    const sy = canvas.height / preset.matDepthM;
+
+    ctx.fillStyle = '#15181d';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // 1-inch grid lines.
+    ctx.strokeStyle = 'rgba(220, 228, 240, 0.24)';
+    ctx.lineWidth = 1;
+    for (let x = 0; x <= preset.matWidthM + 1e-4; x += preset.gridStepM) {
+      const px = x * sx;
+      ctx.beginPath();
+      ctx.moveTo(px, 0);
+      ctx.lineTo(px, canvas.height);
+      ctx.stroke();
+    }
+    for (let y = 0; y <= preset.matDepthM + 1e-4; y += preset.gridStepM) {
+      const py = canvas.height - y * sy;
+      ctx.beginPath();
+      ctx.moveTo(0, py);
+      ctx.lineTo(canvas.width, py);
+      ctx.stroke();
+    }
+
+    // Major 5-inch lines.
+    ctx.strokeStyle = 'rgba(226, 232, 240, 0.42)';
+    ctx.lineWidth = 1.5;
+    for (let x = 0; x <= preset.matWidthM + 1e-4; x += preset.gridStepM * 5) {
+      const px = x * sx;
+      ctx.beginPath();
+      ctx.moveTo(px, 0);
+      ctx.lineTo(px, canvas.height);
+      ctx.stroke();
+    }
+    for (let y = 0; y <= preset.matDepthM + 1e-4; y += preset.gridStepM * 5) {
+      const py = canvas.height - y * sy;
+      ctx.beginPath();
+      ctx.moveTo(0, py);
+      ctx.lineTo(canvas.width, py);
+      ctx.stroke();
+    }
+
+    // Playable battlefield rectangle highlight.
+    const rx = preset.playOffsetXM * sx;
+    const ry = canvas.height - (preset.playOffsetYM + preset.playDepthM) * sy;
+    const rw = preset.playWidthM * sx;
+    const rh = preset.playDepthM * sy;
+    ctx.strokeStyle = 'rgba(245, 180, 65, 0.85)';
+    ctx.lineWidth = Math.max(2, sx * 0.004);
+    ctx.strokeRect(rx, ry, rw, rh);
+
+    // Draw AprilTags onto the mat texture at their calibrated centers.
+    for (const tag of preset.tags) {
+      const cellM = tag.blackSizeM / TAG36H11_BLACK_CELLS;
+      const totalM = cellM * TAG36H11_TOTAL_CELLS;
+      const x0 = (tag.xM - totalM / 2) * sx;
+      const y0 = canvas.height - (tag.yM + totalM / 2) * sy;
+      const cw = cellM * sx;
+      const ch = cellM * sy;
+
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(x0, y0, totalM * sx, totalM * sy);
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(x0 + cw, y0 + ch, tag.blackSizeM * sx, tag.blackSizeM * sy);
+
+      const bits = getTag36h11Bits(tag.id);
+      ctx.fillStyle = '#ffffff';
+      for (let r = 0; r < 6; r++) {
+        for (let c = 0; c < 6; c++) {
+          if (bits[r * 6 + c] === 1) {
+            ctx.fillRect(x0 + (c + 2) * cw, y0 + (r + 2) * ch, cw + 0.3, ch + 0.3);
+          }
+        }
+      }
+    }
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 8;
+
+  const geo = new THREE.PlaneGeometry(preset.matWidthM, preset.matDepthM);
+  const mat = new THREE.MeshStandardMaterial({
+    map: tex,
+    roughness: 0.85,
+    metalness: 0.05,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.position.set(preset.matWidthM / 2, preset.matDepthM / 2, -0.0004);
+  mesh.receiveShadow = true;
+  mesh.name = 'cutting-mat-surface';
+  group.add(mesh);
+
+  return group;
+}
+
+/** Creates an AR-safe translucent grid overlay (play area + 1" perimeter ticks) for live camera AR. */
+export function createArPlayAreaGuide(preset: BoardPreset): THREE.Group {
+  const group = new THREE.Group();
+  group.name = 'ar-play-guide';
+
+  const x0 = preset.playOffsetXM;
+  const y0 = preset.playOffsetYM;
+  const x1 = x0 + preset.playWidthM;
+  const y1 = y0 + preset.playDepthM;
+
+  const pts = [
+    new THREE.Vector3(x0, y0, 0.001),
+    new THREE.Vector3(x1, y0, 0.001),
+    new THREE.Vector3(x1, y1, 0.001),
+    new THREE.Vector3(x0, y1, 0.001),
+    new THREE.Vector3(x0, y0, 0.001),
+  ];
+  const borderGeo = new THREE.BufferGeometry().setFromPoints(pts);
+  const borderMat = new THREE.LineBasicMaterial({ color: 0xf5b441, transparent: true, opacity: 0.85 });
+  group.add(new THREE.Line(borderGeo, borderMat));
+
+  // Centerline for deployment reference.
+  const midX = (x0 + x1) / 2;
+  const midY = (y0 + y1) / 2;
+  const crossGeo = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(midX, y0, 0.001),
+    new THREE.Vector3(midX, y1, 0.001),
+    new THREE.Vector3(x0, midY, 0.001),
+    new THREE.Vector3(x1, midY, 0.001),
+  ]);
+  const crossMat = new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.35 });
+  group.add(new THREE.LineSegments(crossGeo, crossMat));
+
+  return group;
+}
+
+export type OcclusionRenderMode = 'solid' | 'occlude' | 'ghost';
+
+/** Builds a procedural 40k terrain piece (or wraps a loaded GLB) in board Z-up coordinates. */
+export function createTerrainObject(
+  piece: TerrainPiece,
+  siteColorHex: string,
+  mode: OcclusionRenderMode,
+  customGlbScene?: THREE.Object3D | null,
+): THREE.Group {
+  const root = new THREE.Group();
+  root.position.set(piece.xM, piece.yM, piece.zM);
+  root.rotation.set(0, 0, piece.yawRad);
+  root.userData = { terrainId: piece.id, siteId: piece.siteId, kind: 'terrain' };
+
+  const mat = makeTerrainMaterial(siteColorHex, mode);
+
+  if (customGlbScene) {
+    const clone = customGlbScene.clone(true);
+    if (mode !== 'solid') {
+      clone.traverse((child) => {
+        if ((child as THREE.Mesh).isMesh) {
+          (child as THREE.Mesh).material = mat;
+        }
+      });
+    }
+    if (mode === 'occlude') {
+      clone.renderOrder = -10;
+    }
+    root.add(clone);
+    return root;
+  }
+
+  const w = piece.widthM;
+  const d = piece.depthM;
+  const h = piece.heightM;
+  const wallT = 0.012;
+
+  const addBox = (bw: number, bd: number, bh: number, cx: number, cy: number, cz: number) => {
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(bw, bd, bh), mat);
+    mesh.position.set(cx, cy, cz);
+    mesh.castShadow = mode === 'solid';
+    mesh.receiveShadow = mode === 'solid';
+    if (mode === 'occlude') mesh.renderOrder = -10;
+    root.add(mesh);
+  };
+
+  if (piece.kind === 'ruin-2story' || piece.kind === 'ruin-1story') {
+    const floor2Z = piece.kind === 'ruin-2story' ? h * 0.55 : h * 0.88;
+    // Base footprint slab.
+    addBox(w, d, 0.004, 0, 0, 0.002);
+    // L-shaped gothic walls along -X and +Y edges.
+    addBox(wallT, d, h, -w / 2 + wallT / 2, 0, h / 2);
+    addBox(w, wallT, h, 0, d / 2 - wallT / 2, h / 2);
+    // Elevated floor deck (walkable 2nd story in 40k).
+    addBox(w * 0.72, d * 0.68, 0.008, -w * 0.12, d * 0.14, floor2Z);
+    // Battlement merlons along top edges.
+    const merlonCount = 4;
+    for (let i = 0; i < merlonCount; i++) {
+      const t = -0.36 + (0.72 * i) / (merlonCount - 1);
+      addBox(0.022, wallT * 1.15, 0.018, t * w, d / 2 - wallT / 2, h + 0.009);
+    }
+  } else if (piece.kind === 'crate-stack') {
+    addBox(w, d, h * 0.6, 0, 0, h * 0.3);
+    addBox(w * 0.65, d * 0.7, h * 0.4, -w * 0.1, 0, h * 0.8);
+  } else {
+    // Crater rim ring.
+    const ringGeo = new THREE.TorusGeometry(Math.min(w, d) * 0.42, h * 0.5, 10, 24);
+    const ring = new THREE.Mesh(ringGeo, mat);
+    ring.position.set(0, 0, h * 0.25);
+    ring.scale.set(1, d / w, 0.6);
+    if (mode === 'occlude') ring.renderOrder = -10;
+    root.add(ring);
+  }
+
+  return root;
+}
+
+function makeTerrainMaterial(siteColorHex: string, mode: OcclusionRenderMode): THREE.Material {
+  if (mode === 'occlude') {
+    return new THREE.MeshBasicMaterial({
+      colorWrite: false,
+      depthWrite: true,
+    });
+  }
+  if (mode === 'ghost') {
+    return new THREE.MeshStandardMaterial({
+      color: new THREE.Color(siteColorHex),
+      transparent: true,
+      opacity: 0.22,
+      wireframe: false,
+      roughness: 0.8,
+      depthWrite: false,
+    });
+  }
+  const base = new THREE.Color('#647080').lerp(new THREE.Color(siteColorHex), 0.22);
+  return new THREE.MeshStandardMaterial({
+    color: base,
+    roughness: 0.88,
+    metalness: 0.12,
+  });
+}
+
+/** Computes default walkable support planes for a procedural terrain piece in board coordinates. */
+export function computeProceduralSupportPlanes(piece: Omit<TerrainPiece, 'supportPlanes'>): SupportPlane[] {
+  if (piece.kind === 'ruin-2story') {
+    const floorZ = piece.heightM * 0.55 + 0.004;
+    const hw = piece.widthM * 0.36;
+    const hd = piece.depthM * 0.34;
+    return [
+      {
+        id: `${piece.id}-floor2`,
+        zM: piece.zM + floorZ,
+        minXM: piece.xM - hw,
+        maxXM: piece.xM + hw,
+        minYM: piece.yM - hd,
+        maxYM: piece.yM + hd,
+        label: `${piece.name} Floor 2`,
+      },
+    ];
+  }
+  if (piece.kind === 'crate-stack') {
+    return [
+      {
+        id: `${piece.id}-top`,
+        zM: piece.zM + piece.heightM,
+        minXM: piece.xM - piece.widthM * 0.32,
+        maxXM: piece.xM + piece.widthM * 0.32,
+        minYM: piece.yM - piece.depthM * 0.35,
+        maxYM: piece.yM + piece.depthM * 0.35,
+        label: `${piece.name} Top`,
+      },
+    ];
+  }
+  return [];
+}
+
+/**
+ * Builds a Warhammer 40k miniature visual (exact Citadel base + custom GLB or crisp silhouette)
+ * plus optional 1" engagement ring & 2" coherency ring.
+ */
+export function createUnitObject(
+  unit: PlacedUnit,
+  mode: OcclusionRenderMode,
+  showEngagementRing: boolean,
+  showCoherencyRing: boolean,
+  customGlbScene?: THREE.Object3D | null,
+): THREE.Group {
+  const root = new THREE.Group();
+  root.position.set(unit.xM, unit.yM, unit.zM);
+  root.rotation.set(0, 0, unit.yawRad);
+  root.userData = { unitId: unit.id, siteId: unit.siteId, kind: 'unit' };
+
+  const base = getBaseSpec(unit.baseId);
+  const baseHeight = 0.0035;
+
+  const baseMat =
+    mode === 'occlude'
+      ? new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: true })
+      : new THREE.MeshStandardMaterial({
+          color: 0x1e222a,
+          roughness: 0.75,
+          metalness: 0.15,
+          transparent: mode === 'ghost',
+          opacity: mode === 'ghost' ? 0.35 : 1,
+        });
+
+  const bodyMat =
+    mode === 'occlude'
+      ? new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: true })
+      : new THREE.MeshStandardMaterial({
+          color: new THREE.Color(unit.colorHex),
+          roughness: 0.45,
+          metalness: 0.28,
+          transparent: mode === 'ghost',
+          opacity: mode === 'ghost' ? 0.35 : 1,
+        });
+
+  // 1. Citadel base disc / oval / hull footprint.
+  if (base.shape === 'hull') {
+    const hullBase = new THREE.Mesh(
+      new THREE.BoxGeometry(base.widthM, base.depthM, baseHeight),
+      baseMat,
+    );
+    hullBase.position.set(0, 0, baseHeight / 2);
+    if (mode === 'occlude') hullBase.renderOrder = -9;
+    root.add(hullBase);
+  } else {
+    const cyl = new THREE.Mesh(
+      new THREE.CylinderGeometry(base.widthM / 2, base.widthM / 2 + 0.001, baseHeight, 28),
+      baseMat,
+    );
+    cyl.rotation.x = Math.PI / 2;
+    cyl.scale.set(1, 1, base.depthM / base.widthM);
+    cyl.position.set(0, 0, baseHeight / 2);
+    if (mode === 'occlude') cyl.renderOrder = -9;
+    root.add(cyl);
+  }
+
+  // Colored rim + facing arrow (visible when not purely occluding).
+  if (mode !== 'occlude') {
+    const rimRadius = Math.max(base.widthM, base.depthM) * 0.5;
+    const arrowGeo = new THREE.ConeGeometry(Math.min(0.005, rimRadius * 0.24), Math.min(0.011, rimRadius * 0.5), 3);
+    const arrow = new THREE.Mesh(
+      arrowGeo,
+      new THREE.MeshBasicMaterial({ color: 0xf8fafc }),
+    );
+    arrow.rotation.z = -Math.PI / 2;
+    arrow.position.set(base.widthM * 0.5 + 0.005, 0, baseHeight);
+    root.add(arrow);
+  }
+
+  // 2. Miniature body (either custom GLB scan or stylized 40k silhouette).
+  if (customGlbScene) {
+    const clone = customGlbScene.clone(true);
+    clone.position.z += baseHeight;
+    if (mode !== 'solid') {
+      clone.traverse((child) => {
+        if ((child as THREE.Mesh).isMesh) {
+          (child as THREE.Mesh).material = bodyMat;
+        }
+      });
+    }
+    if (mode === 'occlude') clone.renderOrder = -9;
+    root.add(clone);
+  } else {
+    addProceduralSilhouette(root, unit.silhouette, unit.heightM, base.widthM, base.depthM, baseHeight, bodyMat, mode === 'occlude');
+  }
+
+  // 3. Optional Warhammer 40k gameplay rings (1" Engagement Range, 2" Unit Coherency).
+  if (mode !== 'occlude' && showEngagementRing) {
+    const rOuter = Math.max(base.widthM, base.depthM) * 0.5 + INCH_TO_M;
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(rOuter - 0.0018, rOuter, 40),
+      new THREE.MeshBasicMaterial({ color: 0xef4444, side: THREE.DoubleSide, transparent: true, opacity: 0.72 }),
+    );
+    ring.position.z = 0.0012;
+    root.add(ring);
+  }
+
+  if (mode !== 'occlude' && showCoherencyRing) {
+    const rOuter = Math.max(base.widthM, base.depthM) * 0.5 + 2 * INCH_TO_M;
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(rOuter - 0.0016, rOuter, 48),
+      new THREE.MeshBasicMaterial({ color: 0x38bdf8, side: THREE.DoubleSide, transparent: true, opacity: 0.45 }),
+    );
+    ring.position.z = 0.0008;
+    root.add(ring);
+  }
+
+  return root;
+}
+
+function addProceduralSilhouette(
+  root: THREE.Group,
+  kind: UnitAssetMeta['silhouette'],
+  heightM: number,
+  baseW: number,
+  baseD: number,
+  z0: number,
+  mat: THREE.Material,
+  occlude: boolean,
+): void {
+  const h = Math.max(0.02, heightM - z0);
+  const addPart = (geo: THREE.BufferGeometry, x: number, y: number, z: number, rx = 0, ry = 0, rz = 0) => {
+    const m = new THREE.Mesh(geo, mat);
+    m.position.set(x, y, z0 + z);
+    m.rotation.set(rx, ry, rz);
+    m.castShadow = !occlude;
+    m.receiveShadow = !occlude;
+    if (occlude) m.renderOrder = -9;
+    root.add(m);
+  };
+
+  if (kind === 'tank') {
+    addPart(new THREE.BoxGeometry(baseW * 0.96, baseD * 0.92, h * 0.52), 0, 0, h * 0.26);
+    addPart(new THREE.BoxGeometry(baseW * 0.48, baseD * 0.56, h * 0.34), -baseW * 0.05, 0, h * 0.68);
+    // Main gun barrel pointing along +X.
+    addPart(new THREE.CylinderGeometry(h * 0.06, h * 0.07, baseW * 0.55, 10), baseW * 0.38, 0, h * 0.72, 0, 0, Math.PI / 2);
+    return;
+  }
+
+  if (kind === 'dreadnought') {
+    const w = Math.min(baseW, baseD) * 0.72;
+    addPart(new THREE.BoxGeometry(w * 0.75, w * 0.9, h * 0.48), 0, 0, h * 0.64);
+    addPart(new THREE.BoxGeometry(w * 0.3, w * 0.28, h * 0.42), 0, -w * 0.28, h * 0.21);
+    addPart(new THREE.BoxGeometry(w * 0.3, w * 0.28, h * 0.42), 0, w * 0.28, h * 0.21);
+    // Heavy weapon arm facing +X.
+    addPart(new THREE.CylinderGeometry(w * 0.1, w * 0.12, w * 0.85, 10), w * 0.45, -w * 0.5, h * 0.62, 0, 0, Math.PI / 2);
+    addPart(new THREE.BoxGeometry(w * 0.45, w * 0.28, h * 0.26), w * 0.28, w * 0.5, h * 0.58);
+    return;
+  }
+
+  if (kind === 'monster') {
+    const r = Math.min(baseW, baseD) * 0.32;
+    addPart(new THREE.CapsuleGeometry(r * 0.75, h * 0.42, 6, 12), 0, 0, h * 0.45, Math.PI / 2, 0, 0);
+    addPart(new THREE.SphereGeometry(r * 0.55, 12, 10), r * 0.5, 0, h * 0.82);
+    addPart(new THREE.ConeGeometry(r * 0.45, h * 0.48, 8), -r * 0.3, -r * 0.6, h * 0.72, -0.5, 0, 0);
+    addPart(new THREE.ConeGeometry(r * 0.45, h * 0.48, 8), -r * 0.3, r * 0.6, h * 0.72, 0.5, 0, 0);
+    return;
+  }
+
+  // Infantry (marine / terminator): armored torso, pauldrons, head, and weapon pointing +X.
+  const scaleW = kind === 'terminator' ? 0.56 : 0.44;
+  const torsoW = baseW * scaleW;
+  // Legs
+  addPart(new THREE.CylinderGeometry(torsoW * 0.22, torsoW * 0.26, h * 0.42, 8), 0, -torsoW * 0.28, h * 0.21, Math.PI / 2);
+  addPart(new THREE.CylinderGeometry(torsoW * 0.22, torsoW * 0.26, h * 0.42, 8), 0, torsoW * 0.28, h * 0.21, Math.PI / 2);
+  // Torso + backpack
+  addPart(new THREE.BoxGeometry(torsoW * 0.78, torsoW * 0.95, h * 0.36), 0, 0, h * 0.58);
+  addPart(new THREE.BoxGeometry(torsoW * 0.45, torsoW * 0.72, h * 0.28), -torsoW * 0.48, 0, h * 0.62);
+  // Pauldrons
+  addPart(new THREE.SphereGeometry(torsoW * 0.34, 10, 8), 0, -torsoW * 0.58, h * 0.68);
+  addPart(new THREE.SphereGeometry(torsoW * 0.34, 10, 8), 0, torsoW * 0.58, h * 0.68);
+  // Helmet
+  addPart(new THREE.SphereGeometry(torsoW * 0.3, 10, 8), torsoW * 0.05, 0, h * 0.87);
+  // Bolter/weapon facing +X
+  addPart(new THREE.BoxGeometry(torsoW * 1.15, torsoW * 0.22, h * 0.14), torsoW * 0.68, -torsoW * 0.2, h * 0.58);
+}
+
+/**
+ * Parses a GLB ArrayBuffer into a normalized Three.js Group aligned to Board Z-up coordinates:
+ * - Converts standard glTF Y-up -> Board Z-up (+90 deg around X)
+ * - Centers X/Y at origin and places lowest vertex cleanly at Z = 0
+ * - Optionally scales to match `targetHeightM` if provided.
+ */
+export async function parseGlbToBoardObject(
+  buffer: ArrayBuffer,
+  targetHeightM?: number,
+): Promise<{ object: THREE.Group; sizeM: [number, number, number]; supportPlanes: SupportPlane[] }> {
+  const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
+    gltfLoader.parse(buffer, '', (res) => resolve(res), reject);
+  });
+
+  const wrapper = new THREE.Group();
+  const model = gltf.scene;
+  // glTF is Y-up; rotate +90 deg about X so +Y becomes +Z (board up).
+  model.rotation.x = Math.PI / 2;
+  model.updateMatrixWorld(true);
+
+  const box = new THREE.Box3().setFromObject(model);
+  const size = new THREE.Vector3();
+  const center = new THREE.Vector3();
+  box.getSize(size);
+  box.getCenter(center);
+
+  let scale = 1;
+  if (targetHeightM && size.z > 1e-4) {
+    scale = targetHeightM / size.z;
+    model.scale.multiplyScalar(scale);
+    model.updateMatrixWorld(true);
+    box.setFromObject(model);
+    box.getSize(size);
+    box.getCenter(center);
+  }
+
+  model.position.set(-center.x, -center.y, -box.min.z);
+  wrapper.add(model);
+  wrapper.updateMatrixWorld(true);
+
+  const supportPlanes = extractSupportPlanesFromMesh(wrapper, 'glb');
+  return {
+    object: wrapper,
+    sizeM: [size.x, size.y, size.z],
+    supportPlanes,
+  };
+}
+
+/**
+ * Extracts horizontal walkable support planes (e.g., 2nd/3rd story ruin floors) from any Three.js
+ * terrain mesh by clustering upward-facing triangles (normal.z > 0.9) into discrete height bands.
+ */
+export function extractSupportPlanesFromMesh(
+  root: THREE.Object3D,
+  idPrefix: string,
+  minAreaM2 = 0.0012, // ~35x35 mm minimum walkable ledge
+): SupportPlane[] {
+  root.updateMatrixWorld(true);
+  const bands = new Map<
+    number,
+    { zSum: number; area: number; minX: number; maxX: number; minY: number; maxY: number }
+  >();
+
+  const vA = new THREE.Vector3();
+  const vB = new THREE.Vector3();
+  const vC = new THREE.Vector3();
+  const ab = new THREE.Vector3();
+  const ac = new THREE.Vector3();
+  const cross = new THREE.Vector3();
+
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh || !mesh.geometry) return;
+    const pos = mesh.geometry.getAttribute('position');
+    if (!pos) return;
+
+    const index = mesh.geometry.getIndex();
+    const triCount = index ? index.count / 3 : pos.count / 3;
+    const matW = mesh.matrixWorld;
+
+    for (let t = 0; t < triCount; t++) {
+      const i0 = index ? index.getX(t * 3) : t * 3;
+      const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
+      const i2 = index ? index.getX(t * 3 + 2) : t * 3 + 2;
+
+      vA.fromBufferAttribute(pos, i0).applyMatrix4(matW);
+      vB.fromBufferAttribute(pos, i1).applyMatrix4(matW);
+      vC.fromBufferAttribute(pos, i2).applyMatrix4(matW);
+
+      ab.subVectors(vB, vA);
+      ac.subVectors(vC, vA);
+      cross.crossVectors(ab, ac);
+      const twoArea = cross.length();
+      if (twoArea < 1e-8) continue;
+
+      const nz = cross.z / twoArea;
+      if (nz < 0.9) continue; // not a flat horizontal upward-facing surface
+
+      const zMean = (vA.z + vB.z + vC.z) / 3;
+      if (zMean < 0.015) continue; // ignore base/mat floor itself (z = 0 is always included)
+
+      const bin = Math.round(zMean / 0.012); // 12 mm vertical height bands
+      const area = twoArea * 0.5;
+      const cur = bands.get(bin);
+      const minX = Math.min(vA.x, vB.x, vC.x);
+      const maxX = Math.max(vA.x, vB.x, vC.x);
+      const minY = Math.min(vA.y, vB.y, vC.y);
+      const maxY = Math.max(vA.y, vB.y, vC.y);
+
+      if (!cur) {
+        bands.set(bin, { zSum: zMean * area, area, minX, maxX, minY, maxY });
+      } else {
+        cur.zSum += zMean * area;
+        cur.area += area;
+        cur.minX = Math.min(cur.minX, minX);
+        cur.maxX = Math.max(cur.maxX, maxX);
+        cur.minY = Math.min(cur.minY, minY);
+        cur.maxY = Math.max(cur.maxY, maxY);
+      }
+    }
+  });
+
+  const planes: SupportPlane[] = [];
+  let idx = 0;
+  for (const b of bands.values()) {
+    if (b.area < minAreaM2) continue;
+    planes.push({
+      id: `${idPrefix}-layer-${idx++}`,
+      zM: b.zSum / b.area,
+      minXM: b.minX,
+      maxXM: b.maxX,
+      minYM: b.minY,
+      maxYM: b.maxY,
+      label: `Elevated Surface (${(b.zSum / b.area / INCH_TO_M).toFixed(1)}")`,
+    });
+  }
+  return planes.sort((a, b) => a.zM - b.zM);
+}

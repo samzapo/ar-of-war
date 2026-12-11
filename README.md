@@ -1,0 +1,42 @@
+# AR of War
+
+Zero-server, peer-to-peer WebGPU Augmented Reality tabletop for playing **Warhammer 40k** remotely across 2–4 physical tables.
+
+Each location plays on a calibrated grid mat with its own static physical terrain and upright miniatures. **AR of War** merges every location's terrain and armies into a single shared 3D battlefield—using your local physical terrain as an invisible AR depth occluder so remote armies walk behind and hide behind your real plastic ruins.
+
+## Key Architecture Highlights
+
+- **Static GitHub Pages Hosting (Zero Persistent Server):** Connects 2–4 phones directly over **WebRTC DataChannels** using [Trystero](https://trystero.dev) (encrypted Nostr relay signaling). Each site is the sole authoritative owner of its own terrain and units, persisted locally in **IndexedDB** and synced automatically on join/reconnect (including chunked binary `.glb` mesh transfers).
+- **Sub-Pixel AprilTag (`tag36h11`) Multi-Tag Metric PnP:** Pure-TypeScript detector with integral-image adaptive thresholding, gradient edge-line sub-pixel corner refinement, normalized DLT planar initialization, Huber Levenberg-Marquardt `SE(3)` refinement, and iOS/Android gyroscope dead-reckoning—works in both **iOS Safari** and **Android Chrome** (no WebXR `immersive-ar` dependency on iPhone).
+- **Desktop GPU First → Phone WebGPU Later (One Toggle):** Open the exact same GitHub Pages URL on a desktop GPU browser tab and set **Device Role → Desktop GPU Compute Peer**. Phones in the same P2P room automatically offload multi-view sweep localization over WebRTC (no TLS certificates or backend server needed), or run the exact same pipeline locally on phone **WebGPU** (`@huggingface/transformers` `DINOv2-ViT-S/14` + multi-view vertical-column space carving onto terrain support planes).
+- **Warhammer 40k Tabletop Tools:**
+  - Exact presets for a **44×60" Strike Force** battlefield centered on a **70×46" (48×72") cutting mat**, full **46×70" classic mat**, and a **1-page 10×7" US Letter / A4 Desk Test Mat**
+  - Built-in **100% scale printable AprilTag sheet generator** with a 100 mm verification bar
+  - Standardized Citadel round/oval/hull bases, 1" Engagement Range rings, 2" Unit Coherency rings, and **3D Tape Measure + True Line-of-Sight (LoS)** terrain raycasting
+
+## Quick Start (2-Minute Desk Test)
+
+1. Open the app (locally via `npm run dev` or on GitHub Pages).
+2. In **Board & AR**, select **Desk Test Mat (10×7" — Single US Letter / A4 Sheet)** and click **Open 100% Scale Printable Tag Sheet**.
+3. Print at **100% / Actual Size** (verify the 100 mm scale bar).
+4. Open the same room invite link (`#room=sector-40k`) on two phones (or a phone + desktop).
+5. Tap **Live AR**, point at the printed sheet, and watch remote terrain & armies lock onto the grid in 3D.
+6. To test miniature localization: tap **1. Baseline** over empty terrain, place 1–3 upright Warhammer minis on the mat, and tap **2. Sync Sweep** while panning slowly for 2 seconds.
+
+## Local Development
+
+```bash
+npm install
+npm test
+npm run dev
+```
+
+Build for GitHub Pages (`base: '/ar-of-war/'`):
+
+```bash
+npm run build
+```
+
+## Notes on P2P Across Cellular Networks
+
+Direct P2P WebRTC works out of the box over most home Wi-Fi networks using public STUN servers. If two players are behind strict symmetric 5G/cellular NATs, expand **Optional TURN Relay** in the **P2P Room** tab and paste free-tier TURN credentials (e.g., Cloudflare Calls or Metered.ca)—still with zero custom server code to host.

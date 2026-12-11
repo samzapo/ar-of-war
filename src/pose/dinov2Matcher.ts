@@ -1,0 +1,188 @@
+import { getBaseSpec, TemplateViewEmbedding, UnitAssetMeta } from '../types/game';
+
+type FeatureExtractorFn = (
+  input: unknown,
+  options?: { pooling?: string; normalize?: boolean },
+) => Promise<{ data: Float32Array | number[] }>;
+
+const DINOV2_MODEL_ID = 'Xenova/dinov2-small';
+
+/**
+ * Lazy-loaded DINOv2-ViT-S/14 visual matcher using WebGPU (with automatic WASM fallback).
+ * Runs identically in a mobile browser tab or on a Desktop Compute Peer tab.
+ */
+export class DinoV2Matcher {
+  private extractor: FeatureExtractorFn | null = null;
+  private loadingPromise: Promise<void> | null = null;
+  private backend: 'webgpu' | 'wasm' | 'unloaded' = 'unloaded';
+
+  get activeBackend(): 'webgpu' | 'wasm' | 'unloaded' {
+    return this.backend;
+  }
+
+  get isReady(): boolean {
+    return this.extractor !== null;
+  }
+
+  async ensureLoaded(onProgress?: (status: string) => void): Promise<'webgpu' | 'wasm'> {
+    if (this.extractor && this.backend !== 'unloaded') {
+      return this.backend;
+    }
+    if (this.loadingPromise) {
+      await this.loadingPromise;
+      return this.backend === 'webgpu' ? 'webgpu' : 'wasm';
+    }
+
+    this.loadingPromise = (async () => {
+      onProgress?.('Loading @huggingface/transformers runtime...');
+      const transformers = await import('@huggingface/transformers');
+      const hasWebGpu = typeof navigator !== 'undefined' && 'gpu' in navigator;
+
+      const tryLoad = async (device: 'webgpu' | 'wasm') => {
+        onProgress?.(`Loading ${DINOV2_MODEL_ID} on ${device.toUpperCase()}...`);
+        const pipe = await (transformers.pipeline as unknown as (
+          task: string,
+          model: string,
+          opts: Record<string, unknown>,
+        ) => Promise<FeatureExtractorFn>)('image-feature-extraction', DINOV2_MODEL_ID, {
+          device,
+          dtype: device === 'webgpu' ? 'fp16' : 'q8',
+        });
+        this.extractor = pipe;
+        this.backend = device;
+      };
+
+      if (hasWebGpu) {
+        try {
+          await tryLoad('webgpu');
+          onProgress?.('DINOv2-ViT-S ready on WebGPU.');
+          return;
+        } catch (err) {
+          onProgress?.(`WebGPU fallback to WASM (${err instanceof Error ? err.message : String(err)})`);
+        }
+      }
+
+      await tryLoad('wasm');
+      onProgress?.('DINOv2-ViT-S ready on WASM.');
+    })();
+
+    try {
+      await this.loadingPromise;
+      return this.backend === 'webgpu' ? 'webgpu' : 'wasm';
+    } catch (err) {
+      this.loadingPromise = null;
+      throw err;
+    }
+  }
+
+  async embedCanvas(canvas: HTMLCanvasElement): Promise<number[]> {
+    if (!this.extractor) {
+      await this.ensureLoaded();
+    }
+    const { RawImage } = await import('@huggingface/transformers');
+    const rawImage = RawImage.fromCanvas(canvas);
+    const out = await this.extractor!(rawImage, { pooling: 'mean', normalize: true });
+    return normalizeVector(Array.from(out.data));
+  }
+
+  /**
+   * Matches multi-view crop embeddings against candidate assets' precomputed template banks,
+   * jointly estimating the closest asset and board-frame yaw angle.
+   */
+  matchMultiViewCrops(
+    cropObservations: { cameraAzimuthRad: number; cameraElevationDeg: number; embedding: number[] }[],
+    candidates: UnitAssetMeta[],
+    measuredBaseDiamM: number,
+    measuredHeightM: number,
+  ): { asset: UnitAssetMeta; yawRad: number; confidence: number } | null {
+    if (candidates.length === 0) return null;
+
+    let bestAsset = candidates[0];
+    let bestYaw = 0;
+    let bestScore = -Infinity;
+
+    for (const asset of candidates) {
+      const base = getBaseSpec(asset.baseId);
+      const nominalDiam = 0.5 * (base.widthM + base.depthM);
+      const sizePenalty =
+        Math.abs(measuredBaseDiamM - nominalDiam) * 8.0 +
+        Math.abs(measuredHeightM - asset.heightM) * 4.5;
+
+      const templates = asset.templates;
+      if (!templates || templates.length === 0 || cropObservations.length === 0) {
+        const geomScore = Math.max(0.05, 0.7 - sizePenalty);
+        if (geomScore > bestScore) {
+          bestScore = geomScore;
+          bestAsset = asset;
+          bestYaw = 0;
+        }
+        continue;
+      }
+
+      // Evaluate 16 yaw hypotheses in board coordinates (22.5 deg steps).
+      for (let k = 0; k < 16; k++) {
+        const yawHyp = (2 * Math.PI * k) / 16;
+        let simSum = 0;
+        for (const obs of cropObservations) {
+          // Camera viewing azimuth relative to the unit's local +X facing axis.
+          const relAz = wrapAngle2Pi(obs.cameraAzimuthRad - yawHyp);
+          const tmpl = findNearestTemplate(templates, obs.cameraElevationDeg, relAz);
+          if (tmpl) {
+            simSum += dotProduct(obs.embedding, tmpl.embedding);
+          }
+        }
+        const meanSim = simSum / cropObservations.length;
+        const totalScore = meanSim - sizePenalty * 0.25;
+        if (totalScore > bestScore) {
+          bestScore = totalScore;
+          bestAsset = asset;
+          bestYaw = yawHyp;
+        }
+      }
+    }
+
+    return {
+      asset: bestAsset,
+      yawRad: bestYaw,
+      confidence: Math.max(0.1, Math.min(0.99, (bestScore + 1) * 0.5)),
+    };
+  }
+}
+
+function findNearestTemplate(
+  templates: TemplateViewEmbedding[],
+  elevationDeg: number,
+  relAzimuthRad: number,
+): TemplateViewEmbedding | null {
+  let best: TemplateViewEmbedding | null = null;
+  let bestDist = Infinity;
+  for (const t of templates) {
+    const dYaw = Math.abs(Math.atan2(Math.sin(t.yawRad - relAzimuthRad), Math.cos(t.yawRad - relAzimuthRad)));
+    const dElev = Math.abs(t.elevationDeg - elevationDeg) * (Math.PI / 180);
+    const d = dYaw + dElev * 0.5;
+    if (d < bestDist) {
+      bestDist = d;
+      best = t;
+    }
+  }
+  return best;
+}
+
+export function normalizeVector(v: number[]): number[] {
+  let normSq = 0;
+  for (let i = 0; i < v.length; i++) normSq += v[i] * v[i];
+  const inv = 1 / (Math.sqrt(normSq) + 1e-12);
+  return v.map((x) => x * inv);
+}
+
+export function dotProduct(a: number[], b: number[]): number {
+  const n = Math.min(a.length, b.length);
+  let sum = 0;
+  for (let i = 0; i < n; i++) sum += a[i] * b[i];
+  return sum;
+}
+
+function wrapAngle2Pi(a: number): number {
+  const tau = Math.PI * 2;
+  return ((a % tau) + tau) % tau;
+}

@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="theme-color" content="#0b0f17" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <title>AR of War — Remote P2P Warhammer 40k AR Tabletop</title>
+  </head>
+  <body>
+    <div id="app">
+      <!-- Full-bleed viewport: live rear camera + AprilTag debug canvas + Three.js AR scene -->
+      <div id="viewport">
+        <video id="camera-video" playsinline muted autoplay></video>
+        <div id="three-root"></div>
+        <canvas id="tag-overlay"></canvas>
+
+        <!-- Top floating HUD -->
+        <header id="top-hud">
+          <div class="hud-left">
+            <span class="brand">AR OF WAR</span>
+            <span id="badge-gpu" class="pill pill-muted">GPU</span>
+            <span id="badge-peers" class="pill pill-muted">Offline</span>
+            <span id="badge-tags" class="pill pill-muted">Orbit View</span>
+          </div>
+          <div class="hud-right">
+            <button id="btn-mode-orbit" class="chip chip-active" title="3D Virtual Tabletop View">Table</button>
+            <button id="btn-mode-ar" class="chip" title="Live Phone Camera AR View">Live AR</button>
+            <button id="btn-toggle-drawer" class="chip chip-accent" title="Open Controls">Menu</button>
+          </div>
+        </header>
+
+        <!-- Measurement / Toast banner -->
+        <div id="status-banner" class="hidden"></div>
+
+        <!-- Bottom quick-action bar -->
+        <div id="bottom-bar">
+          <button id="btn-capture-baseline" class="action-btn" title="Record empty static terrain frames for change detection">
+            1. Baseline
+          </button>
+          <button id="btn-sync-sweep" class="action-btn action-primary" title="Sweep phone over moved minis (2s) and broadcast poses">
+            2. Sync Sweep
+          </button>
+          <button id="btn-tool-measure" class="action-btn" title="Tap two board points to measure inches & True Line of Sight">
+            Measure / LoS
+          </button>
+          <button id="btn-tool-place" class="action-btn" title="Tap the board to place selected unit">
+            Place Unit
+          </button>
+          <button id="btn-quick-print" class="action-btn" title="Open 100% scale printable AprilTag sheet">
+            Print Tags
+          </button>
+        </div>
+      </div>
+
+      <!-- Collapsible tactical control drawer -->
+      <aside id="drawer" class="drawer-open">
+        <div class="drawer-header">
+          <div class="tabs">
+            <button class="tab tab-active" data-tab="room">P2P Room</button>
+            <button class="tab" data-tab="board">Board & AR</button>
+            <button class="tab" data-tab="army">Army & Terrain</button>
+            <button class="tab" data-tab="compute">Scan & GPU</button>
+          </div>
+          <button id="btn-close-drawer" class="icon-btn" aria-label="Close drawer">&times;</button>
+        </div>
+
+        <div class="drawer-body">
+          <!-- TAB 1: P2P ROOM -->
+          <section id="tab-room" class="tab-panel active">
+            <div class="card">
+              <h3>Zero-Server P2P Room (2–4 Locations)</h3>
+              <p class="hint">Connects directly over WebRTC DataChannels via decentralized Nostr signaling—no persistent server required.</p>
+              <label class="field">
+                <span>Room Code</span>
+                <div class="row">
+                  <input id="input-room-code" type="text" placeholder="sector-40k" />
+                  <button id="btn-join-room" class="btn btn-primary">Join</button>
+                </div>
+              </label>
+              <div class="row">
+                <button id="btn-copy-link" class="btn btn-secondary">Copy Invite Link</button>
+                <button id="btn-leave-room" class="btn btn-danger hidden">Leave</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <h3>This Location / Device Role</h3>
+              <div class="grid-2">
+                <label class="field">
+                  <span>Site Name</span>
+                  <input id="input-site-name" type="text" />
+                </label>
+                <label class="field">
+                  <span>Faction Color</span>
+                  <input id="input-site-color" type="color" value="#3b82f6" />
+                </label>
+              </div>
+              <label class="field">
+                <span>Device Role</span>
+                <select id="select-peer-role">
+                  <option value="player">Player Table (Phone / Viewer)</option>
+                  <option value="compute-peer">Desktop GPU Compute Peer (Serves Phones)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Localization Compute Target</span>
+                <select id="select-compute-target">
+                  <option value="auto">Auto (Desktop Compute Peer if online, else Local WebGPU)</option>
+                  <option value="local">Local Phone WebGPU / CPU Only</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="card">
+              <h3>Connected Sites (<span id="peer-count">0</span>)</h3>
+              <ul id="peer-list" class="item-list">
+                <li class="empty">Not connected to a room yet.</li>
+              </ul>
+            </div>
+
+            <details class="card">
+              <summary>Optional TURN Relay (For Strict 5G Cellular NATs)</summary>
+              <p class="hint">Leave blank for direct Wi-Fi P2P via public STUN. Paste a JSON array of <code>RTCIceServer</code> objects (e.g. Cloudflare Calls / Metered free tier) if players are on restrictive cellular networks.</p>
+              <textarea id="input-turn-json" rows="3" placeholder='[{"urls":"turn:example.com:3478","username":"...","credential":"..."}]'></textarea>
+              <button id="btn-save-turn" class="btn btn-secondary">Save TURN Config</button>
+            </details>
+          </section>
+
+          <!-- TAB 2: BOARD & AR -->
+          <section id="tab-board" class="tab-panel">
+            <div class="card">
+              <h3>Cutting Mat & Fiducial Layout</h3>
+              <label class="field">
+                <span>Board Preset</span>
+                <select id="select-board-preset"></select>
+              </label>
+              <p id="board-preset-desc" class="hint"></p>
+              <button id="btn-print-sheet" class="btn btn-primary">Open 100% Scale Printable Tag Sheet</button>
+            </div>
+
+            <div class="card">
+              <h3>AR Camera & Physical Occlusion</h3>
+              <label class="field">
+                <span>Local Physical Terrain & Minis in Live AR</span>
+                <select id="select-local-style">
+                  <option value="occlude">Occlude Remote Models (Invisible Depth Mask)</option>
+                  <option value="ghost">Translucent Ghost (Verify Alignment)</option>
+                  <option value="solid">Full Solid 3D</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Camera Vertical FOV: <strong id="fov-value">60</strong>&deg;</span>
+                <input id="input-fov" type="range" min="42" max="80" step="1" value="60" />
+              </label>
+              <label class="checkbox-row">
+                <input id="chk-tag-overlay" type="checkbox" checked />
+                <span>Show detected AprilTag corners &amp; IDs</span>
+              </label>
+              <button id="btn-enable-gyro" class="btn btn-secondary">Enable Gyro Bridge (iOS / Mobile)</button>
+            </div>
+
+            <div class="card">
+              <h3>Warhammer 40k Tactical Overlays</h3>
+              <label class="checkbox-row">
+                <input id="chk-engagement-rings" type="checkbox" />
+                <span>1" Engagement Range Rings</span>
+              </label>
+              <label class="checkbox-row">
+                <input id="chk-coherency-rings" type="checkbox" />
+                <span>2" Unit Coherency Rings</span>
+              </label>
+            </div>
+          </section>
+
+          <!-- TAB 3: ARMY & TERRAIN -->
+          <section id="tab-army" class="tab-panel">
+            <div class="card">
+              <h3>Quick Tabletop Setup</h3>
+              <div class="row">
+                <button id="btn-load-sample" class="btn btn-primary">Load Sample 40k Skirmish</button>
+                <button id="btn-clear-local" class="btn btn-danger">Clear My Site</button>
+              </div>
+              <p class="hint">In <strong>Place Unit</strong> or <strong>Place Terrain</strong> mode, tap anywhere on the mat or 2nd-story ruin floor.</p>
+            </div>
+
+            <div class="card">
+              <h3>Active Unit Asset</h3>
+              <label class="field">
+                <span>Unit to Place / Scan Library</span>
+                <select id="select-active-asset"></select>
+              </label>
+              <div class="row">
+                <label class="btn btn-secondary file-btn">
+                  Import Mini .GLB
+                  <input id="input-import-mini-glb" type="file" accept=".glb,.gltf" hidden />
+                </label>
+                <button id="btn-index-templates" class="btn btn-secondary">Index DINOv2 Views</button>
+              </div>
+              <label class="field">
+                <span>Base Size for New .GLB Mini</span>
+                <select id="select-glb-base"></select>
+              </label>
+            </div>
+
+            <div class="card">
+              <h3>Local Static Terrain (Never Moves)</h3>
+              <div class="row">
+                <select id="select-terrain-kind">
+                  <option value="ruin-2story">2-Story Gothic Ruin (6x5x5.5")</option>
+                  <option value="ruin-1story">1-Story L-Ruin (5x4x3.2")</option>
+                  <option value="crate-stack">Armoured Crates (4.5x2.5x2.2")</option>
+                  <option value="crater">Shell Crater (5x5x1")</option>
+                </select>
+                <button id="btn-tool-terrain" class="btn btn-secondary">Tap to Place</button>
+              </div>
+              <div class="row" style="margin-top:8px;">
+                <label class="btn btn-secondary file-btn">
+                  Import Scanned Terrain .GLB
+                  <input id="input-import-terrain-glb" type="file" accept=".glb,.gltf" hidden />
+                </label>
+              </div>
+            </div>
+
+            <div class="card">
+              <h3>My Local Units (<span id="unit-count">0</span>)</h3>
+              <ul id="unit-list" class="item-list"></ul>
+            </div>
+          </section>
+
+          <!-- TAB 4: SCAN & GPU -->
+          <section id="tab-compute" class="tab-panel">
+            <div class="card">
+              <h3>WebGPU &amp; DINOv2-ViT-S Engine</h3>
+              <p id="dinov2-status" class="hint">Status: Lazy-loaded on demand (~22 MB INT8/FP16).</p>
+              <label class="checkbox-row">
+                <input id="chk-use-dinov2" type="checkbox" checked />
+                <span>Use DINOv2-ViT-S visual asset &amp; yaw matching</span>
+              </label>
+              <div class="row">
+                <button id="btn-preload-dinov2" class="btn btn-primary">Preload DINOv2-ViT-S</button>
+                <button id="btn-clear-baseline" class="btn btn-secondary">Clear Baseline (<span id="baseline-count">0</span>)</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <h3>Live Activity &amp; Diagnostics Log</h3>
+              <pre id="activity-log"></pre>
+            </div>
+          </section>
+        </div>
+      </aside>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

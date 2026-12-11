@@ -1,0 +1,25 @@
+{
+  "name": "ar-of-war",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Zero-server P2P WebGPU AR tabletop for remote Warhammer 40k across 2-4 locations",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@huggingface/transformers": "^4.3.2",
+    "three": "^0.187.0",
+    "trystero": "^0.27.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.187.0",
+    "typescript": "^5.8.2",
+    "vite": "^8.4.2",
+    "vitest": "^4.0.0"
+  }
+}

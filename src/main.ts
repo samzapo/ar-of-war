@@ -1,0 +1,1110 @@
+import './styles.css';
+import { BOARD_PRESETS, getBoardPreset } from './board/boardConfig';
+import { openPrintableCalibrationSheet } from './board/printableSheet';
+import { buildSampleSkirmish, createDefaultArmyCatalog } from './data/defaultCatalog';
+import { mergeSiteStates, P2pBattleRoom, parseTurnConfigJson, PeerPresence, PeerRole } from './net/p2pRoom';
+import { DinoV2Matcher } from './pose/dinov2Matcher';
+import { executeLocalizationJob } from './pose/miniLocalizer';
+import { ArTabletopRenderer, LocalRenderStyle, ViewMode } from './render/arScene';
+import { computeProceduralSupportPlanes, parseGlbToBoardObject } from './render/models';
+import {
+  listGlbHashes,
+  loadGlbBlob,
+  loadLocalSiteState,
+  loadSavedTurnJson,
+  saveGlbBlob,
+  saveLocalSiteState,
+  saveTurnJson,
+  sha256Hex,
+} from './storage/localStore';
+import {
+  BoardCameraPose,
+  BoardPresetId,
+  CameraIntrinsics,
+  CITADEL_BASES,
+  getBaseSpec,
+  INCH_TO_M,
+  LocalizationRequest,
+  LocalizationResult,
+  PlacedUnit,
+  SiteState,
+  SupportPlane,
+  SweepKeyframe,
+  TerrainPiece,
+  UnitAssetMeta,
+} from './types/game';
+import { detectAprilTags36h11, DetectedAprilTag } from './vision/apriltagDetector';
+import { estimateCameraIntrinsics, solveBoardPoseFromTags } from './vision/pnpSolver';
+import { PoseTrackerFilter } from './vision/poseFilter';
+
+type ActiveTool = 'none' | 'measure' | 'place-unit' | 'place-terrain';
+
+function el<T extends HTMLElement>(id: string): T {
+  const node = document.getElementById(id);
+  if (!node) throw new Error(`Missing required element #${id}`);
+  return node as T;
+}
+
+function generateSiteId(): string {
+  const saved = localStorage.getItem('ar-of-war:site-id');
+  if (saved) return saved;
+  const fresh = `site-${Math.random().toString(36).slice(2, 8)}`;
+  localStorage.setItem('ar-of-war:site-id', fresh);
+  return fresh;
+}
+
+function getRoomFromHash(): string {
+  const match = window.location.hash.match(/room=([a-zA-Z0-9-_]+)/);
+  return match ? match[1] : 'sector-40k';
+}
+
+function randomFactionColor(): string {
+  const palette = ['#3b82f6', '#ef4444', '#22c55e', '#a855f7', '#f59e0b', '#06b6d4'];
+  return palette[Math.floor(Math.random() * palette.length)];
+}
+
+/**
+ * Computes exact viewport intrinsics corresponding to a `<video>` displayed with CSS `object-fit: cover`.
+ */
+function mapVideoIntrinsicsToCoverViewport(
+  vidIntrinsics: CameraIntrinsics,
+  viewW: number,
+  viewH: number,
+): { intrinsics: CameraIntrinsics; scale: number; offsetX: number; offsetY: number } {
+  const scale = Math.max(viewW / vidIntrinsics.width, viewH / vidIntrinsics.height);
+  const offsetX = (vidIntrinsics.width * scale - viewW) * 0.5;
+  const offsetY = (vidIntrinsics.height * scale - viewH) * 0.5;
+  return {
+    intrinsics: {
+      fx: vidIntrinsics.fx * scale,
+      fy: vidIntrinsics.fy * scale,
+      cx: vidIntrinsics.cx * scale - offsetX,
+      cy: vidIntrinsics.cy * scale - offsetY,
+      width: viewW,
+      height: viewH,
+    },
+    scale,
+    offsetX,
+    offsetY,
+  };
+}
+
+class ArOfWarApp {
+  private readonly siteId = generateSiteId();
+  private readonly videoEl = el<HTMLVideoElement>('camera-video');
+  private readonly threeRoot = el<HTMLDivElement>('three-root');
+  private readonly tagCanvas = el<HTMLCanvasElement>('tag-overlay');
+  private readonly tagCtx = this.tagCanvas.getContext('2d');
+  private readonly statusBanner = el<HTMLDivElement>('status-banner');
+  private readonly activityLog = el<HTMLPreElement>('activity-log');
+
+  private readonly trackerFilter = new PoseTrackerFilter();
+  private readonly dinoMatcher = new DinoV2Matcher();
+  private readonly remoteStates = new Map<string, SiteState>();
+  private readonly knownGlbHashes = new Set<string>();
+  private readonly baselineFrames: SweepKeyframe[] = [];
+
+  private localState: SiteState;
+  private renderer: ArTabletopRenderer;
+  private p2p: P2pBattleRoom;
+
+  private viewMode: ViewMode = 'orbit';
+  private peerRole: PeerRole = 'player';
+  private activeTool: ActiveTool = 'none';
+  private measurePointA: [number, number, number] | null = null;
+  private verticalFovDeg = 60;
+  private showTagOverlay = true;
+  private cameraStream: MediaStream | null = null;
+  private detectTimer = 0;
+  private latestRawPose: BoardCameraPose | null = null;
+  private latestDetIntrinsics: CameraIntrinsics | null = null;
+  private sweeping = false;
+
+  // Offscreen canvas for AprilTag detection + sweep keyframe capture.
+  private readonly detCanvas = document.createElement('canvas');
+  private readonly detCtx = this.detCanvas.getContext('2d', { willReadFrequently: true });
+
+  constructor() {
+    const initialColor = randomFactionColor();
+    const initialPreset: BoardPresetId = 'strike-force-44x60';
+    const defaultAssets = createDefaultArmyCatalog(initialColor);
+
+    this.localState = {
+      siteId: this.siteId,
+      siteName: `Table-${this.siteId.slice(-4).toUpperCase()}`,
+      colorHex: initialColor,
+      boardPresetId: initialPreset,
+      terrain: [],
+      units: [],
+      assets: defaultAssets,
+      updatedAt: Date.now(),
+    };
+
+    this.renderer = new ArTabletopRenderer(
+      this.threeRoot,
+      getBoardPreset(initialPreset),
+      this.siteId,
+    );
+
+    this.p2p = new P2pBattleRoom({
+      onPeersChanged: (peers) => this.renderPeerList(peers),
+      onRemoteSiteState: (state, peerId) => void this.handleRemoteSiteState(state, peerId),
+      onGlbReceived: (hash, buf, peerId) => void this.handleGlbReceived(hash, buf, peerId),
+      onGlbRequested: (hash) => loadGlbBlob(hash),
+      onComputeRequest: (req, peerId) => this.handleIncomingComputeJob(req, peerId),
+      onStatusLog: (msg) => this.log(msg),
+    });
+
+    this.populateControls();
+    this.bindEvents();
+    void this.hydrateFromIndexedDb();
+  }
+
+  private async hydrateFromIndexedDb(): Promise<void> {
+    const roomCode = getRoomFromHash();
+    el<HTMLInputElement>('input-room-code').value = roomCode;
+    el<HTMLInputElement>('input-turn-json').value = loadSavedTurnJson();
+
+    const hashes = await listGlbHashes();
+    for (const h of hashes) {
+      this.knownGlbHashes.add(h);
+      const buf = await loadGlbBlob(h);
+      if (buf) {
+        try {
+          await this.renderer.registerGlbBlob(h, buf);
+        } catch {
+          // Ignore corrupt local blob.
+        }
+      }
+    }
+
+    const saved = await loadLocalSiteState(roomCode);
+    if (saved) {
+      this.localState = { ...saved, siteId: this.siteId };
+      this.renderer.setBoardPreset(getBoardPreset(this.localState.boardPresetId));
+      this.log(`Restored local site "${this.localState.siteName}" (${this.localState.units.length} units, ${this.localState.terrain.length} terrain).`);
+    } else {
+      // Seed an immediate sample skirmish on first visit so the 3D board is rich right away.
+      this.loadSampleSkirmish(false);
+    }
+
+    this.syncUiFromState();
+    this.refreshMergedScene();
+
+    // Update WebGPU capability badge.
+    const gpuBadge = el<HTMLSpanElement>('badge-gpu');
+    if (this.renderer.isWebGpuSupported) {
+      gpuBadge.textContent = 'WebGPU';
+      gpuBadge.className = 'pill pill-ok';
+    } else {
+      gpuBadge.textContent = 'WebGL2';
+      gpuBadge.className = 'pill pill-warn';
+    }
+
+    // Auto-join if user opened an invite link with #room=...
+    if (window.location.hash.includes('room=')) {
+      void this.joinCurrentRoom();
+    }
+  }
+
+  private populateControls(): void {
+    const presetSel = el<HTMLSelectElement>('select-board-preset');
+    presetSel.innerHTML = '';
+    for (const preset of Object.values(BOARD_PRESETS)) {
+      const opt = document.createElement('option');
+      opt.value = preset.id;
+      opt.textContent = preset.name;
+      presetSel.appendChild(opt);
+    }
+
+    const baseSel = el<HTMLSelectElement>('select-glb-base');
+    baseSel.innerHTML = '';
+    for (const b of CITADEL_BASES) {
+      const opt = document.createElement('option');
+      opt.value = b.id;
+      opt.textContent = b.label;
+      if (b.id === 'round-32') opt.selected = true;
+      baseSel.appendChild(opt);
+    }
+  }
+
+  private bindEvents(): void {
+    // Drawer tabs & toggle.
+    const drawer = el<HTMLElement>('drawer');
+    el<HTMLButtonElement>('btn-toggle-drawer').addEventListener('click', () => {
+      drawer.classList.toggle('drawer-open');
+    });
+    el<HTMLButtonElement>('btn-close-drawer').addEventListener('click', () => {
+      drawer.classList.remove('drawer-open');
+    });
+
+    document.querySelectorAll<HTMLButtonElement>('.tab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.tab;
+        document.querySelectorAll('.tab').forEach((b) => b.classList.remove('tab-active'));
+        document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
+        btn.classList.add('tab-active');
+        document.getElementById(`tab-${target}`)?.classList.add('active');
+      });
+    });
+
+    // View mode switching (3D Virtual Table vs Live Phone AR).
+    el<HTMLButtonElement>('btn-mode-orbit').addEventListener('click', () => void this.setViewMode('orbit'));
+    el<HTMLButtonElement>('btn-mode-ar').addEventListener('click', () => void this.setViewMode('ar'));
+
+    // P2P room controls.
+    el<HTMLButtonElement>('btn-join-room').addEventListener('click', () => void this.joinCurrentRoom());
+    el<HTMLButtonElement>('btn-leave-room').addEventListener('click', () => void this.leaveRoom());
+    el<HTMLButtonElement>('btn-copy-link').addEventListener('click', () => void this.copyInviteLink());
+
+    el<HTMLInputElement>('input-site-name').addEventListener('change', (ev) => {
+      this.localState.siteName = (ev.target as HTMLInputElement).value.trim() || this.localState.siteName;
+      void this.p2p.updateLocalPresence({ siteName: this.localState.siteName });
+      void this.commitLocalState();
+    });
+
+    el<HTMLInputElement>('input-site-color').addEventListener('change', (ev) => {
+      const color = (ev.target as HTMLInputElement).value;
+      this.localState.colorHex = color;
+      this.localState.units = this.localState.units.map((u) => ({ ...u, colorHex: color }));
+      this.localState.assets = this.localState.assets.map((a) =>
+        a.faction === 'Astartes' ? { ...a, colorHex: color } : a,
+      );
+      void this.p2p.updateLocalPresence({ colorHex: color });
+      void this.commitLocalState();
+    });
+
+    el<HTMLSelectElement>('select-peer-role').addEventListener('change', (ev) => {
+      this.peerRole = (ev.target as HTMLSelectElement).value as PeerRole;
+      void this.p2p.updateLocalPresence({ role: this.peerRole });
+      if (this.peerRole === 'compute-peer') {
+        this.toast('Desktop Compute Peer active — ready to process sweeps from phones in this room!');
+        this.log('Switched to Desktop Compute Peer role.');
+      }
+    });
+
+    el<HTMLButtonElement>('btn-save-turn').addEventListener('click', () => {
+      const raw = el<HTMLTextAreaElement>('input-turn-json').value;
+      try {
+        parseTurnConfigJson(raw);
+        saveTurnJson(raw);
+        this.toast('Saved TURN config. Rejoin room to apply.');
+      } catch (err) {
+        this.toast(`Invalid TURN JSON: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
+
+    // Board preset & printable calibration sheet.
+    el<HTMLSelectElement>('select-board-preset').addEventListener('change', (ev) => {
+      const presetId = (ev.target as HTMLSelectElement).value as BoardPresetId;
+      this.localState.boardPresetId = presetId;
+      const preset = getBoardPreset(presetId);
+      this.renderer.setBoardPreset(preset);
+      el<HTMLParagraphElement>('board-preset-desc').textContent = preset.description;
+      void this.commitLocalState();
+      this.toast(`Switched board layout to ${preset.name}`);
+    });
+
+    const openPrint = () => openPrintableCalibrationSheet(getBoardPreset(this.localState.boardPresetId));
+    el<HTMLButtonElement>('btn-print-sheet').addEventListener('click', openPrint);
+    el<HTMLButtonElement>('btn-quick-print').addEventListener('click', openPrint);
+
+    // AR camera & occlusion settings.
+    el<HTMLSelectElement>('select-local-style').addEventListener('change', (ev) => {
+      this.renderer.setLocalRenderStyle((ev.target as HTMLSelectElement).value as LocalRenderStyle);
+    });
+    el<HTMLInputElement>('input-fov').addEventListener('input', (ev) => {
+      this.verticalFovDeg = Number((ev.target as HTMLInputElement).value);
+      el<HTMLElement>('fov-value').textContent = String(this.verticalFovDeg);
+    });
+    el<HTMLInputElement>('chk-tag-overlay').addEventListener('change', (ev) => {
+      this.showTagOverlay = (ev.target as HTMLInputElement).checked;
+      if (!this.showTagOverlay) this.clearTagOverlay();
+    });
+    el<HTMLButtonElement>('btn-enable-gyro').addEventListener('click', async () => {
+      const ok = await this.trackerFilter.enableGyro();
+      this.toast(ok ? 'Gyroscope dead-reckoning bridge enabled.' : 'Gyroscope permission unavailable on this device.');
+    });
+
+    const updateRings = () => {
+      this.renderer.setRings(
+        el<HTMLInputElement>('chk-engagement-rings').checked,
+        el<HTMLInputElement>('chk-coherency-rings').checked,
+      );
+    };
+    el<HTMLInputElement>('chk-engagement-rings').addEventListener('change', updateRings);
+    el<HTMLInputElement>('chk-coherency-rings').addEventListener('change', updateRings);
+
+    // Army & Terrain tools.
+    el<HTMLButtonElement>('btn-load-sample').addEventListener('click', () => this.loadSampleSkirmish(true));
+    el<HTMLButtonElement>('btn-clear-local').addEventListener('click', () => {
+      this.localState.units = [];
+      this.localState.terrain = [];
+      void this.commitLocalState();
+      this.toast('Cleared local site terrain and units.');
+    });
+
+    el<HTMLInputElement>('input-import-mini-glb').addEventListener('change', (ev) => {
+      const file = (ev.target as HTMLInputElement).files?.[0];
+      if (file) void this.importMiniGlb(file);
+      (ev.target as HTMLInputElement).value = '';
+    });
+
+    el<HTMLInputElement>('input-import-terrain-glb').addEventListener('change', (ev) => {
+      const file = (ev.target as HTMLInputElement).files?.[0];
+      if (file) void this.importTerrainGlb(file);
+      (ev.target as HTMLInputElement).value = '';
+    });
+
+    el<HTMLButtonElement>('btn-index-templates').addEventListener('click', () => void this.indexActiveAssetTemplates());
+
+    // Bottom quick tools.
+    el<HTMLButtonElement>('btn-tool-measure').addEventListener('click', () => this.toggleTool('measure'));
+    el<HTMLButtonElement>('btn-tool-place').addEventListener('click', () => this.toggleTool('place-unit'));
+    el<HTMLButtonElement>('btn-tool-terrain').addEventListener('click', () => {
+      this.toggleTool('place-terrain');
+      drawer.classList.remove('drawer-open');
+    });
+
+    // Baseline capture & multi-view Sync Sweep.
+    el<HTMLButtonElement>('btn-capture-baseline').addEventListener('click', () => void this.captureBaselineFrames());
+    el<HTMLButtonElement>('btn-sync-sweep').addEventListener('click', () => void this.runSyncSweep());
+    el<HTMLButtonElement>('btn-clear-baseline').addEventListener('click', () => {
+      this.baselineFrames.length = 0;
+      el<HTMLElement>('baseline-count').textContent = '0';
+      this.toast('Cleared empty-terrain baseline frames.');
+    });
+    el<HTMLButtonElement>('btn-preload-dinov2').addEventListener('click', () => void this.preloadDinov2());
+
+    // Canvas click / tap interaction for Measure/LoS, Place Unit, Place Terrain.
+    this.renderer.domElement.addEventListener('click', (ev) => this.handleViewportTap(ev));
+
+    window.addEventListener('resize', () => this.handleResize());
+    this.handleResize();
+  }
+
+  private handleResize(): void {
+    const vp = el<HTMLDivElement>('viewport');
+    const w = vp.clientWidth || window.innerWidth;
+    const h = vp.clientHeight || window.innerHeight;
+    this.renderer.resize(w, h);
+    this.tagCanvas.width = w;
+    this.tagCanvas.height = h;
+  }
+
+  private async setViewMode(mode: ViewMode): Promise<void> {
+    if (this.viewMode === mode) return;
+    this.viewMode = mode;
+
+    el<HTMLButtonElement>('btn-mode-orbit').classList.toggle('chip-active', mode === 'orbit');
+    el<HTMLButtonElement>('btn-mode-ar').classList.toggle('chip-active', mode === 'ar');
+
+    if (mode === 'ar') {
+      const ok = await this.startCamera();
+      if (!ok) {
+        this.viewMode = 'orbit';
+        el<HTMLButtonElement>('btn-mode-orbit').classList.add('chip-active');
+        el<HTMLButtonElement>('btn-mode-ar').classList.remove('chip-active');
+        return;
+      }
+      this.videoEl.classList.add('active');
+      this.renderer.setViewMode('ar');
+      el<HTMLElement>('drawer').classList.remove('drawer-open');
+      this.toast('Live AR active — point camera at your printed AprilTag mat.');
+    } else {
+      this.stopCamera();
+      this.videoEl.classList.remove('active');
+      this.clearTagOverlay();
+      this.renderer.setViewMode('orbit');
+      this.setTagBadge('Orbit View', 'pill-muted');
+    }
+  }
+
+  private async startCamera(): Promise<boolean> {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      this.toast('Camera API requires HTTPS (GitHub Pages) or localhost.');
+      return false;
+    }
+    try {
+      this.cameraStream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
+        audio: false,
+      });
+      this.videoEl.srcObject = this.cameraStream;
+      await this.videoEl.play();
+      this.trackerFilter.reset();
+      this.startDetectionLoop();
+      this.log(`Camera started (${this.videoEl.videoWidth}x${this.videoEl.videoHeight}).`);
+      return true;
+    } catch (err) {
+      this.toast(`Camera access failed: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }
+
+  private stopCamera(): void {
+    if (this.detectTimer) {
+      window.clearInterval(this.detectTimer);
+      this.detectTimer = 0;
+    }
+    if (this.cameraStream) {
+      for (const track of this.cameraStream.getTracks()) track.stop();
+      this.cameraStream = null;
+    }
+    this.videoEl.srcObject = null;
+    this.latestRawPose = null;
+  }
+
+  private startDetectionLoop(): void {
+    if (this.detectTimer) window.clearInterval(this.detectTimer);
+    // Run AprilTag detection at ~15 Hz on a 640px-wide canvas while Three.js renders at 60 fps.
+    this.detectTimer = window.setInterval(() => this.processCameraFrame(), 65);
+  }
+
+  private processCameraFrame(): void {
+    if (this.viewMode !== 'ar' || this.videoEl.readyState < 2 || !this.detCtx) return;
+    const vw = this.videoEl.videoWidth;
+    const vh = this.videoEl.videoHeight;
+    if (vw === 0 || vh === 0) return;
+
+    const targetW = Math.min(640, vw);
+    const targetH = Math.round((vh * targetW) / vw);
+    if (this.detCanvas.width !== targetW || this.detCanvas.height !== targetH) {
+      this.detCanvas.width = targetW;
+      this.detCanvas.height = targetH;
+    }
+
+    this.detCtx.drawImage(this.videoEl, 0, 0, targetW, targetH);
+    const imgData = this.detCtx.getImageData(0, 0, targetW, targetH);
+    const tags = detectAprilTags36h11(imgData.data, targetW, targetH);
+
+    const detK = estimateCameraIntrinsics(targetW, targetH, this.verticalFovDeg);
+    this.latestDetIntrinsics = detK;
+    const preset = getBoardPreset(this.localState.boardPresetId);
+    const solved = solveBoardPoseFromTags(tags, preset.tags, detK, performance.now(), this.trackerFilter.getLatest());
+    const smoothed = this.trackerFilter.update(solved, performance.now());
+    this.latestRawPose = smoothed;
+
+    const vp = el<HTMLDivElement>('viewport');
+    const mapped = mapVideoIntrinsicsToCoverViewport(detK, vp.clientWidth, vp.clientHeight);
+    this.renderer.setArCameraPose(smoothed, mapped.intrinsics);
+
+    if (this.showTagOverlay) {
+      this.drawTagOverlay(tags, mapped.scale, mapped.offsetX, mapped.offsetY);
+    }
+
+    if (solved) {
+      this.setTagBadge(
+        `${solved.visibleTagIds.length} tag${solved.visibleTagIds.length > 1 ? 's' : ''} · ${solved.reprojErrorPx.toFixed(1)}px`,
+        'pill-ok',
+      );
+    } else if (smoothed) {
+      this.setTagBadge('Gyro Hold', 'pill-warn');
+    } else {
+      this.setTagBadge('Seeking Tags...', 'pill-muted');
+    }
+  }
+
+  private drawTagOverlay(tags: DetectedAprilTag[], scale: number, offsetX: number, offsetY: number): void {
+    if (!this.tagCtx) return;
+    this.tagCtx.clearRect(0, 0, this.tagCanvas.width, this.tagCanvas.height);
+    if (tags.length === 0) return;
+
+    this.tagCtx.lineWidth = 2;
+    this.tagCtx.font = 'bold 12px monospace';
+    for (const tag of tags) {
+      this.tagCtx.strokeStyle = '#22c55e';
+      this.tagCtx.beginPath();
+      tag.corners.forEach((pt, idx) => {
+        const x = pt.x * scale - offsetX;
+        const y = pt.y * scale - offsetY;
+        if (idx === 0) this.tagCtx!.moveTo(x, y);
+        else this.tagCtx!.lineTo(x, y);
+      });
+      this.tagCtx.closePath();
+      this.tagCtx.stroke();
+
+      const cx = tag.center.x * scale - offsetX;
+      const cy = tag.center.y * scale - offsetY;
+      this.tagCtx.fillStyle = 'rgba(11, 15, 23, 0.8)';
+      this.tagCtx.fillRect(cx - 18, cy - 10, 36, 18);
+      this.tagCtx.fillStyle = '#4ade80';
+      this.tagCtx.textAlign = 'center';
+      this.tagCtx.fillText(`#${tag.id}`, cx, cy + 3);
+    }
+  }
+
+  private clearTagOverlay(): void {
+    this.tagCtx?.clearRect(0, 0, this.tagCanvas.width, this.tagCanvas.height);
+  }
+
+  private async captureBaselineFrames(): Promise<void> {
+    if (this.viewMode !== 'ar') {
+      this.toast('Switch to Live AR and point at your empty terrain first.');
+      return;
+    }
+    const frames = await this.recordCalibratedSweep(6, 1600, 'Capturing static terrain baseline');
+    if (frames.length === 0) {
+      this.toast('No locked AprilTag frames captured — keep at least 1 mat tag in view.');
+      return;
+    }
+    this.baselineFrames.push(...frames);
+    el<HTMLElement>('baseline-count').textContent = String(this.baselineFrames.length);
+    this.log(`Stored ${frames.length} empty-terrain baseline keyframes (total: ${this.baselineFrames.length}).`);
+    this.toast(`Baseline saved (${this.baselineFrames.length} views). Deploy minis, then tap Sync Sweep!`);
+  }
+
+  private async runSyncSweep(): Promise<void> {
+    if (this.sweeping) return;
+    if (this.viewMode !== 'ar') {
+      this.toast('Switch to Live AR to sweep physical minis, or use Place Unit in Table View.');
+      return;
+    }
+
+    this.sweeping = true;
+    try {
+      const sweepFrames = await this.recordCalibratedSweep(8, 2200, 'Sweeping moved miniatures');
+      if (sweepFrames.length < 2) {
+        this.toast('Need at least 2 tag-locked frames during sweep. Keep perimeter AprilTags visible.');
+        return;
+      }
+
+      const supportPlanes: SupportPlane[] = [];
+      for (const piece of this.localState.terrain) {
+        supportPlanes.push(...piece.supportPlanes);
+      }
+
+      const req: LocalizationRequest = {
+        jobId: `job-${Date.now()}`,
+        siteId: this.siteId,
+        boardPresetId: this.localState.boardPresetId,
+        supportPlanes,
+        baselineFrames: this.baselineFrames.slice(-12),
+        sweepFrames,
+        candidateAssets: this.localState.assets,
+        useDinov2: el<HTMLInputElement>('chk-use-dinov2').checked,
+      };
+
+      const targetPref = el<HTMLSelectElement>('select-compute-target').value;
+      const computePeers = this.p2p.getComputePeers();
+      let result;
+
+      if (targetPref === 'auto' && computePeers.length > 0) {
+        const peer = computePeers[0];
+        this.toast(`Offloading ${sweepFrames.length} frames to Desktop Compute Peer (${peer.siteName})...`);
+        this.log(`Sending localization job ${req.jobId} -> Desktop Compute Peer ${peer.siteName}`);
+        result = await this.p2p.runRemoteCompute(req, peer.peerId);
+      } else {
+        this.toast(`Running local ${this.renderer.isWebGpuSupported ? 'WebGPU' : 'CPU'} multi-view localization...`);
+        result = await executeLocalizationJob(
+          req,
+          this.dinoMatcher,
+          this.renderer.isWebGpuSupported ? 'local-webgpu' : 'local-cpu',
+          (msg) => this.log(msg),
+        );
+      }
+
+      this.localState.units = result.units;
+      await this.commitLocalState();
+      this.log(
+        `Sync complete via ${result.computeBackend} in ${result.elapsedMs}ms: ${result.units.length} minis localized (DINOv2: ${result.diagnostics.dinov2Used}).`,
+      );
+      this.toast(`Synced ${result.units.length} minis in ${result.elapsedMs}ms (${result.computeBackend}).`);
+    } catch (err) {
+      this.toast(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      this.sweeping = false;
+    }
+  }
+
+  private async recordCalibratedSweep(
+    targetCount: number,
+    durationMs: number,
+    label: string,
+  ): Promise<SweepKeyframe[]> {
+    const frames: SweepKeyframe[] = [];
+    const intervalMs = Math.max(180, Math.floor(durationMs / targetCount));
+
+    for (let i = 0; i < targetCount; i++) {
+      this.toast(`${label} (${i + 1}/${targetCount}) — pan phone slowly...`);
+      await new Promise((r) => setTimeout(r, intervalMs));
+      if (!this.latestRawPose || !this.latestDetIntrinsics || this.detCanvas.width === 0) continue;
+      frames.push({
+        frameIndex: i,
+        width: this.detCanvas.width,
+        height: this.detCanvas.height,
+        intrinsics: this.latestDetIntrinsics,
+        pose: this.latestRawPose,
+        jpegDataUrl: this.detCanvas.toDataURL('image/jpeg', 0.78),
+      });
+    }
+    return frames;
+  }
+
+  private async handleIncomingComputeJob(
+    req: LocalizationRequest,
+    peerId: string,
+  ): Promise<LocalizationResult> {
+    this.log(`Compute Peer received job ${req.jobId} (${req.sweepFrames.length} frames) from ${peerId.slice(0, 8)}...`);
+    this.toast(`Processing remote sweep (${req.sweepFrames.length} frames) on this GPU...`);
+    const res = await executeLocalizationJob(req, this.dinoMatcher, 'desktop-peer', (m) => this.log(`[Compute] ${m}`));
+    this.log(`Compute job ${req.jobId} finished in ${res.elapsedMs}ms (${res.units.length} units).`);
+    this.toast(`Served remote phone: ${res.units.length} minis in ${res.elapsedMs}ms.`);
+    return res;
+  }
+
+  private async preloadDinov2(): Promise<void> {
+    const statusEl = el<HTMLParagraphElement>('dinov2-status');
+    try {
+      const backend = await this.dinoMatcher.ensureLoaded((msg) => {
+        statusEl.textContent = msg;
+        this.log(msg);
+      });
+      statusEl.textContent = `Ready on ${backend.toUpperCase()} (Xenova/dinov2-small).`;
+      this.toast(`DINOv2-ViT-S ready on ${backend.toUpperCase()}!`);
+    } catch (err) {
+      statusEl.textContent = `Load error: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  private async indexActiveAssetTemplates(): Promise<void> {
+    const assetId = el<HTMLSelectElement>('select-active-asset').value;
+    const asset = this.localState.assets.find((a) => a.id === assetId);
+    if (!asset) return;
+
+    this.toast(`Indexing 24 canonical views for ${asset.name} with DINOv2-ViT-S...`);
+    try {
+      await this.dinoMatcher.ensureLoaded((m) => this.log(m));
+      const previewUnit: PlacedUnit = {
+        id: 'preview',
+        siteId: this.siteId,
+        assetId: asset.id,
+        label: asset.name,
+        xM: 0,
+        yM: 0,
+        zM: 0,
+        yawRad: 0,
+        baseId: asset.baseId,
+        heightM: asset.heightM,
+        colorHex: asset.colorHex,
+        silhouette: asset.silhouette,
+        glbHash: asset.glbHash,
+        confidence: 1,
+      };
+      const views = this.renderer.renderAssetTemplateViews(previewUnit, [28, 58], 12, 160);
+      const templates = [];
+      for (const v of views) {
+        const embedding = await this.dinoMatcher.embedCanvas(v.canvas);
+        templates.push({
+          elevationDeg: v.elevationDeg,
+          yawRad: v.yawRad,
+          embedding,
+        });
+      }
+      asset.templates = templates;
+      await this.commitLocalState();
+      this.log(`Indexed ${templates.length} DINOv2 template views for ${asset.name}.`);
+      this.toast(`Indexed ${templates.length} DINOv2 templates for ${asset.name}!`);
+    } catch (err) {
+      this.toast(`Template indexing failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private async importMiniGlb(file: File): Promise<void> {
+    const buffer = await file.arrayBuffer();
+    const hash = await sha256Hex(buffer);
+    const baseId = el<HTMLSelectElement>('select-glb-base').value;
+    const baseSpec = getBaseSpec(baseId);
+
+    const parsed = await parseGlbToBoardObject(buffer);
+    const heightM = Math.max(0.022, Math.min(0.25, parsed.sizeM[2] || 0.04));
+
+    await saveGlbBlob(hash, buffer);
+    this.knownGlbHashes.add(hash);
+    await this.renderer.registerGlbBlob(hash, buffer, heightM);
+
+    const cleanName = file.name.replace(/\.(glb|gltf)$/i, '');
+    const newAsset: UnitAssetMeta = {
+      id: `glb-${hash}`,
+      name: `${cleanName} (${baseSpec.label.split(' ')[0]})`,
+      faction: 'Custom Scan',
+      baseId,
+      heightM,
+      colorHex: this.localState.colorHex,
+      silhouette: 'custom-glb',
+      glbHash: hash,
+    };
+
+    this.localState.assets.push(newAsset);
+    await this.commitLocalState();
+    this.syncUiFromState();
+    el<HTMLSelectElement>('select-active-asset').value = newAsset.id;
+    this.log(`Imported mini GLB "${file.name}" (hash ${hash}, height ${(heightM * 1000).toFixed(0)} mm).`);
+    this.toast(`Imported ${cleanName}! Tap "Place Unit" or "Index DINOv2 Views".`);
+  }
+
+  private async importTerrainGlb(file: File): Promise<void> {
+    const buffer = await file.arrayBuffer();
+    const hash = await sha256Hex(buffer);
+    const parsed = await parseGlbToBoardObject(buffer);
+
+    await saveGlbBlob(hash, buffer);
+    this.knownGlbHashes.add(hash);
+    await this.renderer.registerGlbBlob(hash, buffer);
+
+    const preset = getBoardPreset(this.localState.boardPresetId);
+    const cx = preset.playOffsetXM + preset.playWidthM * 0.5;
+    const cy = preset.playOffsetYM + preset.playDepthM * 0.5;
+
+    const shiftedPlanes: SupportPlane[] = parsed.supportPlanes.map((p) => ({
+      ...p,
+      minXM: p.minXM + cx,
+      maxXM: p.maxXM + cx,
+      minYM: p.minYM + cy,
+      maxYM: p.maxYM + cy,
+    }));
+
+    const piece: TerrainPiece = {
+      id: `${this.siteId}-terrain-${Date.now()}`,
+      siteId: this.siteId,
+      name: file.name.replace(/\.(glb|gltf)$/i, ''),
+      xM: cx,
+      yM: cy,
+      zM: 0,
+      yawRad: 0,
+      widthM: parsed.sizeM[0] || 0.15,
+      depthM: parsed.sizeM[1] || 0.15,
+      heightM: parsed.sizeM[2] || 0.12,
+      glbHash: hash,
+      kind: 'custom-glb',
+      supportPlanes: shiftedPlanes,
+    };
+
+    this.localState.terrain.push(piece);
+    await this.commitLocalState();
+    this.log(`Imported terrain GLB "${piece.name}" (${shiftedPlanes.length} elevated support floors detected).`);
+    this.toast(`Imported terrain "${piece.name}" (${shiftedPlanes.length} elevated floors).`);
+  }
+
+  private toggleTool(tool: ActiveTool): void {
+    this.activeTool = this.activeTool === tool ? 'none' : tool;
+    this.measurePointA = null;
+    if (this.activeTool !== 'measure') {
+      this.renderer.clearMeasure();
+    }
+
+    el<HTMLButtonElement>('btn-tool-measure').classList.toggle('action-active', this.activeTool === 'measure');
+    el<HTMLButtonElement>('btn-tool-place').classList.toggle('action-active', this.activeTool === 'place-unit');
+
+    if (this.activeTool === 'measure') {
+      this.toast('Measure / LoS: Tap start point (unit or board), then tap target.');
+    } else if (this.activeTool === 'place-unit') {
+      this.toast('Place Unit: Tap mat or 2nd-story ruin floor to deploy selected model.');
+    } else if (this.activeTool === 'place-terrain') {
+      this.toast('Place Terrain: Tap anywhere on the mat to drop static terrain.');
+    } else {
+      this.hideToast();
+    }
+  }
+
+  private handleViewportTap(ev: MouseEvent): void {
+    if (this.activeTool === 'none') return;
+    const pt = this.renderer.pickBoardPoint(ev.clientX, ev.clientY);
+    if (!pt) return;
+
+    if (this.activeTool === 'measure') {
+      if (!this.measurePointA) {
+        this.measurePointA = pt;
+        this.toast('Origin locked — tap destination to measure distance & True LoS.');
+      } else {
+        const res = this.renderer.measureAndCheckLoS(this.measurePointA, pt);
+        const losTag = res.lineOfSightClear ? 'CLEAR LoS' : 'BLOCKED BY TERRAIN';
+        this.toast(`${res.distanceInches.toFixed(1)}" (${Math.round(res.distanceMm)} mm) · ${losTag}`);
+        this.measurePointA = null;
+      }
+      return;
+    }
+
+    if (this.activeTool === 'place-unit') {
+      const assetId = el<HTMLSelectElement>('select-active-asset').value;
+      const asset = this.localState.assets.find((a) => a.id === assetId) ?? this.localState.assets[0];
+      const unit: PlacedUnit = {
+        id: `${this.siteId}-u-${Date.now()}`,
+        siteId: this.siteId,
+        assetId: asset.id,
+        label: asset.name,
+        xM: pt[0],
+        yM: pt[1],
+        zM: pt[2],
+        yawRad: 0,
+        baseId: asset.baseId,
+        heightM: asset.heightM,
+        colorHex: asset.colorHex,
+        silhouette: asset.silhouette,
+        glbHash: asset.glbHash,
+        confidence: 1,
+      };
+      this.localState.units.push(unit);
+      void this.commitLocalState();
+      this.toast(
+        `Placed ${asset.name} at (${(pt[0] / INCH_TO_M).toFixed(1)}", ${(pt[1] / INCH_TO_M).toFixed(1)}", z=${(pt[2] * 1000).toFixed(0)}mm)`,
+      );
+      return;
+    }
+
+    if (this.activeTool === 'place-terrain') {
+      const kind = el<HTMLSelectElement>('select-terrain-kind').value as TerrainPiece['kind'];
+      const isDesk = this.localState.boardPresetId === 'desk-test-letter';
+      const dims =
+        kind === 'ruin-2story'
+          ? isDesk
+            ? [0.075, 0.065, 0.068]
+            : [6 * INCH_TO_M, 5 * INCH_TO_M, 5.5 * INCH_TO_M]
+          : kind === 'ruin-1story'
+            ? isDesk
+              ? [0.065, 0.052, 0.042]
+              : [5 * INCH_TO_M, 4 * INCH_TO_M, 3.2 * INCH_TO_M]
+            : kind === 'crate-stack'
+              ? isDesk
+                ? [0.055, 0.032, 0.032]
+                : [4.5 * INCH_TO_M, 2.5 * INCH_TO_M, 2.2 * INCH_TO_M]
+              : isDesk
+                ? [0.06, 0.06, 0.014]
+                : [5 * INCH_TO_M, 5 * INCH_TO_M, 1 * INCH_TO_M];
+
+      const basePiece = {
+        id: `${this.siteId}-t-${Date.now()}`,
+        siteId: this.siteId,
+        name: kind.replace('-', ' '),
+        xM: pt[0],
+        yM: pt[1],
+        zM: 0,
+        yawRad: 0,
+        widthM: dims[0],
+        depthM: dims[1],
+        heightM: dims[2],
+        kind,
+      };
+      const piece: TerrainPiece = {
+        ...basePiece,
+        supportPlanes: computeProceduralSupportPlanes(basePiece),
+      };
+      this.localState.terrain.push(piece);
+      void this.commitLocalState();
+      this.toggleTool('none');
+      this.toast(`Placed static ${piece.name} (${piece.supportPlanes.length} elevated support surfaces).`);
+    }
+  }
+
+  private loadSampleSkirmish(notify: boolean): void {
+    const preset = getBoardPreset(this.localState.boardPresetId);
+    const sample = buildSampleSkirmish(preset, this.siteId, this.localState.colorHex, this.localState.assets);
+    this.localState.terrain = sample.terrain;
+    this.localState.units = sample.units;
+    void this.commitLocalState();
+    if (notify) this.toast('Loaded sample Warhammer 40k ruins & squad.');
+  }
+
+  private async joinCurrentRoom(): Promise<void> {
+    const roomCode = el<HTMLInputElement>('input-room-code').value.trim() || 'sector-40k';
+    window.history.replaceState(null, '', `#room=${encodeURIComponent(roomCode)}`);
+
+    let turnConfig;
+    const rawTurn = el<HTMLTextAreaElement>('input-turn-json').value.trim();
+    if (rawTurn) {
+      try {
+        turnConfig = parseTurnConfigJson(rawTurn);
+      } catch (err) {
+        this.toast(`Ignoring invalid TURN JSON: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    await this.p2p.connect(
+      roomCode,
+      {
+        siteId: this.siteId,
+        siteName: this.localState.siteName,
+        role: this.peerRole,
+        colorHex: this.localState.colorHex,
+        webgpu: this.renderer.isWebGpuSupported,
+      },
+      this.localState,
+      { turnConfig },
+    );
+
+    el<HTMLButtonElement>('btn-leave-room').classList.remove('hidden');
+    this.updatePeerBadge();
+  }
+
+  private async leaveRoom(): Promise<void> {
+    await this.p2p.disconnect();
+    this.remoteStates.clear();
+    this.refreshMergedScene();
+    el<HTMLButtonElement>('btn-leave-room').classList.add('hidden');
+    this.renderPeerList([]);
+    this.updatePeerBadge();
+    this.toast('Disconnected from P2P room.');
+  }
+
+  private async copyInviteLink(): Promise<void> {
+    const roomCode = el<HTMLInputElement>('input-room-code').value.trim() || 'sector-40k';
+    const url = `${window.location.origin}${window.location.pathname}#room=${encodeURIComponent(roomCode)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      this.toast('Invite link copied! Open on another phone or desktop GPU tab.');
+    } catch {
+      this.toast(`Share URL: ${url}`);
+    }
+  }
+
+  private async handleRemoteSiteState(state: SiteState, peerId: string): Promise<void> {
+    this.remoteStates.set(state.siteId, state);
+    this.refreshMergedScene();
+    this.renderPeerList(this.p2p.getPeers());
+
+    // Automatically fetch any missing custom .glb terrain or miniature meshes P2P!
+    const neededHashes = new Set<string>();
+    for (const t of state.terrain) if (t.glbHash) neededHashes.add(t.glbHash);
+    for (const u of state.units) if (u.glbHash) neededHashes.add(u.glbHash);
+
+    for (const hash of neededHashes) {
+      if (!this.knownGlbHashes.has(hash)) {
+        this.log(`Fetching missing 3D scan ${hash} P2P from ${state.siteName}...`);
+        await this.p2p.fetchGlbFromPeer(hash, peerId);
+      }
+    }
+  }
+
+  private async handleGlbReceived(hash: string, buf: ArrayBuffer, peerId: string): Promise<void> {
+    this.knownGlbHashes.add(hash);
+    await saveGlbBlob(hash, buf);
+    await this.renderer.registerGlbBlob(hash, buf);
+    this.log(`Received 3D scan ${hash} (${(buf.byteLength / 1024).toFixed(0)} KB) from ${peerId.slice(0, 8)}.`);
+  }
+
+  private async commitLocalState(): Promise<void> {
+    this.localState.updatedAt = Date.now();
+    this.refreshMergedScene();
+    this.renderUnitList();
+    const roomCode = el<HTMLInputElement>('input-room-code').value.trim() || 'sector-40k';
+    await saveLocalSiteState(roomCode, this.localState);
+    await this.p2p.broadcastLocalState(this.localState);
+  }
+
+  private refreshMergedScene(): void {
+    const merged = mergeSiteStates(this.localState, this.remoteStates);
+    this.renderer.updateSites(merged);
+  }
+
+  private syncUiFromState(): void {
+    el<HTMLInputElement>('input-site-name').value = this.localState.siteName;
+    el<HTMLInputElement>('input-site-color').value = this.localState.colorHex;
+    el<HTMLSelectElement>('select-board-preset').value = this.localState.boardPresetId;
+    el<HTMLParagraphElement>('board-preset-desc').textContent = getBoardPreset(this.localState.boardPresetId).description;
+
+    const assetSel = el<HTMLSelectElement>('select-active-asset');
+    assetSel.innerHTML = '';
+    for (const a of this.localState.assets) {
+      const opt = document.createElement('option');
+      opt.value = a.id;
+      const tmplBadge = a.templates?.length ? ` [${a.templates.length} views]` : '';
+      opt.textContent = `${a.name}${tmplBadge}`;
+      assetSel.appendChild(opt);
+    }
+    this.renderUnitList();
+  }
+
+  private renderUnitList(): void {
+    const list = el<HTMLUListElement>('unit-list');
+    el<HTMLElement>('unit-count').textContent = String(this.localState.units.length);
+    list.innerHTML = '';
+
+    if (this.localState.units.length === 0) {
+      const li = document.createElement('li');
+      li.className = 'empty';
+      li.textContent = 'No units placed yet.';
+      list.appendChild(li);
+      return;
+    }
+
+    for (const u of this.localState.units) {
+      const li = document.createElement('li');
+      const posText = `(${(u.xM / INCH_TO_M).toFixed(1)}", ${(u.yM / INCH_TO_M).toFixed(1)}"${u.zM > 0.01 ? `, +${(u.zM / INCH_TO_M).toFixed(1)}"` : ''})`;
+      li.innerHTML = `<span><span class="swatch" style="background:${u.colorHex}"></span>${u.label} <small style="color:#94a3b8">${posText}</small></span>`;
+
+      const delBtn = document.createElement('button');
+      delBtn.className = 'btn btn-danger';
+      delBtn.style.padding = '3px 7px';
+      delBtn.textContent = '×';
+      delBtn.addEventListener('click', () => {
+        this.localState.units = this.localState.units.filter((x) => x.id !== u.id);
+        void this.commitLocalState();
+      });
+      li.appendChild(delBtn);
+      list.appendChild(li);
+    }
+  }
+
+  private renderPeerList(peers: PeerPresence[]): void {
+    const list = el<HTMLUListElement>('peer-list');
+    el<HTMLElement>('peer-count').textContent = String(peers.length);
+    this.updatePeerBadge();
+    list.innerHTML = '';
+
+    if (!this.p2p.isConnected) {
+      list.innerHTML = '<li class="empty">Not connected to a room yet.</li>';
+      return;
+    }
+    if (peers.length === 0) {
+      list.innerHTML = '<li class="empty">Waiting for remote sites or Desktop Compute Peer...</li>';
+      return;
+    }
+
+    for (const p of peers) {
+      const st = this.remoteStates.get(p.siteId);
+      const roleTag = p.role === 'compute-peer' ? 'GPU Peer' : `${st?.units.length ?? 0} minis`;
+      const li = document.createElement('li');
+      li.innerHTML = `<span><span class="swatch" style="background:${p.colorHex}"></span><strong>${p.siteName}</strong></span><span class="pill ${p.role === 'compute-peer' ? 'pill-ok' : 'pill-muted'}">${roleTag}</span>`;
+      list.appendChild(li);
+    }
+  }
+
+  private updatePeerBadge(): void {
+    const badge = el<HTMLSpanElement>('badge-peers');
+    if (!this.p2p.isConnected) {
+      badge.textContent = 'Offline';
+      badge.className = 'pill pill-muted';
+      return;
+    }
+    const peers = this.p2p.getPeers();
+    const gpuCount = this.p2p.getComputePeers().length;
+    badge.textContent = `${peers.length + 1} Sites${gpuCount > 0 ? ' + GPU' : ''}`;
+    badge.className = peers.length > 0 ? 'pill pill-ok' : 'pill pill-warn';
+  }
+
+  private setTagBadge(text: string, cls: string): void {
+    const b = el<HTMLSpanElement>('badge-tags');
+    b.textContent = text;
+    b.className = `pill ${cls}`;
+  }
+
+  private toast(msg: string): void {
+    this.statusBanner.textContent = msg;
+    this.statusBanner.classList.remove('hidden');
+  }
+
+  private hideToast(): void {
+    this.statusBanner.classList.add('hidden');
+  }
+
+  private log(msg: string): void {
+    const ts = new Date().toLocaleTimeString([], { hour12: false });
+    this.activityLog.textContent = `[${ts}] ${msg}\n${this.activityLog.textContent}`.slice(0, 6000);
+  }
+}
+
+new ArOfWarApp();

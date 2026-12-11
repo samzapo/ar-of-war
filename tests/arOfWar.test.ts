@@ -1,0 +1,367 @@
+import { describe, expect, it } from 'vitest';
+import { getTag36h11Bits, renderTag36h11ToRgba, TAG36H11_BLACK_CELLS, TAG36H11_TOTAL_CELLS } from '../src/board/apriltag36h11';
+import { getBoardPreset, getTagBoardCorners } from '../src/board/boardConfig';
+import { buildPrintableHtml } from '../src/board/printableSheet';
+import { mergeSiteStates } from '../src/net/p2pRoom';
+import { BinaryMaskFrame, localizeMinisFromMasks } from '../src/pose/miniLocalizer';
+import { BoardCameraPose, CameraIntrinsics, SiteState, SupportPlane } from '../src/types/game';
+import { detectAprilTags36h11, DetectedAprilTag } from '../src/vision/apriltagDetector';
+import {
+  estimateCameraIntrinsics,
+  getCameraCenterInBoard,
+  projectBoardPoint,
+  solveBoardPoseFromTags,
+  unprojectPixelToPlaneZ,
+} from '../src/vision/pnpSolver';
+
+/** Creates an OpenCV board-to-camera pose looking from `eye` toward `target` (Z-up board). */
+function lookAtBoardPose(
+  eye: [number, number, number],
+  target: [number, number, number],
+): BoardCameraPose {
+  // Camera +Z points from eye to target.
+  const f = normalize3([target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]]);
+  // Camera +X = normalize(f x up_world), camera +Y = f x (+X) (points downward in image).
+  const up: [number, number, number] = [0, 0, 1];
+  const r = normalize3(cross3(f, up));
+  const d = cross3(f, r);
+  const R = [r[0], r[1], r[2], d[0], d[1], d[2], f[0], f[1], f[2]];
+  const t: [number, number, number] = [
+    -(R[0] * eye[0] + R[1] * eye[1] + R[2] * eye[2]),
+    -(R[3] * eye[0] + R[4] * eye[1] + R[5] * eye[2]),
+    -(R[6] * eye[0] + R[7] * eye[1] + R[8] * eye[2]),
+  ];
+  return { R, t, reprojErrorPx: 0, visibleTagIds: [], timestampMs: 0 };
+}
+
+function normalize3(v: [number, number, number]): [number, number, number] {
+  const n = Math.hypot(v[0], v[1], v[2]);
+  return [v[0] / n, v[1] / n, v[2] / n];
+}
+
+function cross3(
+  a: [number, number, number],
+  b: [number, number, number],
+): [number, number, number] {
+  return [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+}
+
+/** Pastes a rendered RGBA tag onto a larger background buffer, rotated by rot90*90 deg CW. */
+function placeTagOnCanvas(
+  bgW: number,
+  bgH: number,
+  tagId: number,
+  cellPx: number,
+  offX: number,
+  offY: number,
+  rot90CW: number,
+): { data: Uint8ClampedArray; expectedCorners: [number, number][] } {
+  const tag = renderTag36h11ToRgba(tagId, cellPx);
+  const s = tag.width;
+  const data = new Uint8ClampedArray(bgW * bgH * 4);
+  // Dark gray cutting mat background.
+  for (let i = 0; i < data.length; i += 4) {
+    data[i] = 36;
+    data[i + 1] = 40;
+    data[i + 2] = 48;
+    data[i + 3] = 255;
+  }
+
+  const rotPt = (x: number, y: number, steps: number): [number, number] => {
+    let rx = x;
+    let ry = y;
+    for (let k = 0; k < steps; k++) {
+      const nx = s - 1 - ry;
+      const ny = rx;
+      rx = nx;
+      ry = ny;
+    }
+    return [rx, ry];
+  };
+
+  for (let y = 0; y < s; y++) {
+    for (let x = 0; x < s; x++) {
+      const [rx, ry] = rotPt(x, y, rot90CW);
+      const src = (y * s + x) * 4;
+      const dst = ((offY + ry) * bgW + (offX + rx)) * 4;
+      data[dst] = tag.data[src];
+      data[dst + 1] = tag.data[src + 1];
+      data[dst + 2] = tag.data[src + 2];
+      data[dst + 3] = 255;
+    }
+  }
+
+  const rotCorner = (x: number, y: number, steps: number): [number, number] => {
+    let rx = x;
+    let ry = y;
+    for (let k = 0; k < steps; k++) {
+      const nx = s - ry;
+      const ny = rx;
+      rx = nx;
+      ry = ny;
+    }
+    return [offX + rx, offY + ry];
+  };
+
+  const expectedCorners = tag.blackCorners.map(([cx, cy]) => rotCorner(cx, cy, rot90CW));
+  return { data, expectedCorners };
+}
+
+describe('AprilTag tag36h11 detector', () => {
+  it('detects tag IDs and canonical corner order across all 4 rotations', () => {
+    for (let rot = 0; rot < 4; rot++) {
+      const { data, expectedCorners } = placeTagOnCanvas(240, 240, 20 + rot, 12, 60, 60, rot);
+      const dets = detectAprilTags36h11(data, 240, 240);
+      expect(dets.length).toBe(1);
+      expect(dets[0].id).toBe(20 + rot);
+      expect(dets[0].hamming).toBe(0);
+
+      for (let i = 0; i < 4; i++) {
+        const errPx = Math.hypot(
+          dets[0].corners[i].x - expectedCorners[i][0],
+          dets[0].corners[i].y - expectedCorners[i][1],
+        );
+        expect(errPx).toBeLessThan(1.5);
+      }
+    }
+  });
+});
+
+describe('Multi-tag metric PnP board pose solver', () => {
+  it('recovers camera pose to < 3 mm and board unprojection to < 2 mm under pixel noise', () => {
+    const preset = getBoardPreset('desk-test-letter');
+    const K: CameraIntrinsics = estimateCameraIntrinsics(640, 480, 58);
+    const trueEye: [number, number, number] = [0.13, -0.14, 0.28];
+    const truePose = lookAtBoardPose(trueEye, [0.127, 0.089, 0]);
+
+    // Project all 6 desk tags with deterministic +/- 0.3 px noise.
+    const dets: DetectedAprilTag[] = preset.tags.map((tag, tIdx) => {
+      const worldCorners = getTagBoardCorners(tag);
+      const imgCorners = worldCorners.map((wc, cIdx) => {
+        const p = projectBoardPoint(truePose, K, wc);
+        const jitterX = (((tIdx * 7 + cIdx * 3) % 5) - 2) * 0.14;
+        const jitterY = (((tIdx * 5 + cIdx * 11) % 5) - 2) * 0.14;
+        return { x: p.u + jitterX, y: p.v + jitterY };
+      }) as DetectedAprilTag['corners'];
+      return {
+        id: tag.id,
+        corners: imgCorners,
+        center: { x: 0, y: 0 },
+        hamming: 0,
+        decisionMargin: 80,
+      };
+    });
+
+    const solved = solveBoardPoseFromTags(dets, preset.tags, K, 1000);
+    expect(solved).not.toBeNull();
+    expect(solved!.visibleTagIds.length).toBe(6);
+    expect(solved!.reprojErrorPx).toBeLessThan(0.6);
+
+    const estEye = getCameraCenterInBoard(solved!);
+    const posErrMm =
+      Math.hypot(estEye[0] - trueEye[0], estEye[1] - trueEye[1], estEye[2] - trueEye[2]) * 1000;
+    expect(posErrMm).toBeLessThan(3.0);
+
+    // Check unprojecting an arbitrary mini base point on Z = 0.
+    const targetPt: [number, number, number] = [0.11, 0.095, 0];
+    const proj = projectBoardPoint(truePose, K, targetPt);
+    const unproj = unprojectPixelToPlaneZ(solved!, K, proj.u, proj.v, 0);
+    expect(unproj).not.toBeNull();
+    const groundErrMm = Math.hypot(unproj![0] - targetPt[0], unproj![1] - targetPt[1]) * 1000;
+    expect(groundErrMm).toBeLessThan(2.0);
+  });
+
+  it('end-to-end: detects perspective-rendered AprilTags from raw camera pixels and recovers < 4 mm camera pose', () => {
+    const preset = getBoardPreset('desk-test-letter');
+    const W = 640;
+    const H = 480;
+    const K = estimateCameraIntrinsics(W, H, 56);
+    const trueEye: [number, number, number] = [0.127, -0.145, 0.25];
+    const truePose = lookAtBoardPose(trueEye, [0.127, 0.088, 0]);
+
+    // Raycast every pixel onto Z = 0 to render a clean perspective camera photo of the Desk Test Mat!
+    const rgba = new Uint8ClampedArray(W * H * 4);
+    for (let v = 0; v < H; v++) {
+      for (let u = 0; u < W; u++) {
+        const idx = (v * W + u) * 4;
+        const pt = unprojectPixelToPlaneZ(truePose, K, u + 0.5, v + 0.5, 0);
+        let lum = 36; // dark cutting mat
+        if (pt) {
+          for (const tag of preset.tags) {
+            const cellM = tag.blackSizeM / TAG36H11_BLACK_CELLS;
+            const halfTotal = (cellM * TAG36H11_TOTAL_CELLS) / 2;
+            const dx = pt[0] - tag.xM;
+            const dy = pt[1] - tag.yM;
+            if (Math.abs(dx) <= halfTotal && Math.abs(dy) <= halfTotal) {
+              // Tag cell coords: col 0..9 left->right (+X), row 0..9 top->bottom (-Y on board).
+              const col = Math.floor((dx + halfTotal) / cellM);
+              const row = Math.floor((halfTotal - dy) / cellM);
+              if (row === 0 || row === 9 || col === 0 || col === 9) {
+                lum = 248; // white quiet zone
+              } else if (row === 1 || row === 8 || col === 1 || col === 8) {
+                lum = 12; // black border
+              } else {
+                const bits = getTag36h11Bits(tag.id);
+                lum = bits[(row - 2) * 6 + (col - 2)] === 1 ? 248 : 12;
+              }
+              break;
+            }
+          }
+        }
+        rgba[idx] = lum;
+        rgba[idx + 1] = lum;
+        rgba[idx + 2] = lum;
+        rgba[idx + 3] = 255;
+      }
+    }
+
+    const detected = detectAprilTags36h11(rgba, W, H);
+    expect(detected.length).toBeGreaterThanOrEqual(4);
+
+    const solved = solveBoardPoseFromTags(detected, preset.tags, K, 2000);
+    expect(solved).not.toBeNull();
+    expect(solved!.reprojErrorPx).toBeLessThan(1.0);
+
+    const estEye = getCameraCenterInBoard(solved!);
+    const posErrMm =
+      Math.hypot(estEye[0] - trueEye[0], estEye[1] - trueEye[1], estEye[2] - trueEye[2]) * 1000;
+    expect(posErrMm).toBeLessThan(4.0);
+  });
+});
+
+describe('Multi-view support-plane miniature localizer', () => {
+  it('localizes upright Floor 0 & Floor 2 miniatures to sub-cm accuracy and rejects flat shadows', () => {
+    const K = estimateCameraIntrinsics(320, 240, 56);
+    const floor2Plane: SupportPlane = {
+      id: 'ruin-floor2',
+      zM: 0.065,
+      minXM: 0.05,
+      maxXM: 0.13,
+      minYM: 0.09,
+      maxYM: 0.15,
+      label: 'Ruin Floor 2',
+    };
+
+    const gtMinis = [
+      { xM: 0.10, yM: 0.065, zM: 0.0, radiusM: 0.015, heightM: 0.038 },
+      { xM: 0.165, yM: 0.065, zM: 0.0, radiusM: 0.016, heightM: 0.042 },
+      { xM: 0.09, yM: 0.12, zM: 0.065, radiusM: 0.014, heightM: 0.036 },
+    ];
+    // Flat shadow patch on floor Z = 0 (height = 0) should be rejected by vertical column carving!
+    const flatShadow = { xM: 0.20, yM: 0.11, zM: 0.0, radiusM: 0.018 };
+
+    // Render 6 synthetic orbiting sweep cameras around the desk mat.
+    const frames: BinaryMaskFrame[] = [];
+    for (let k = 0; k < 6; k++) {
+      const ang = -Math.PI * 0.78 + (Math.PI * 0.56 * k) / 5;
+      const eye: [number, number, number] = [
+        0.13 + Math.cos(ang) * 0.28,
+        0.09 + Math.sin(ang) * 0.28,
+        0.24,
+      ];
+      const pose = lookAtBoardPose(eye, [0.13, 0.09, 0.03]);
+      const mask = new Uint8Array(K.width * K.height);
+
+      // Rasterize each upright 3D cylinder into the camera mask.
+      for (const m of gtMinis) {
+        for (let z = 0; z <= m.heightM; z += 0.003) {
+          for (let r = 0; r <= m.radiusM; r += 0.004) {
+            const steps = r === 0 ? 1 : 12;
+            for (let a = 0; a < steps; a++) {
+              const theta = (2 * Math.PI * a) / steps;
+              const p = projectBoardPoint(pose, K, [
+                m.xM + Math.cos(theta) * r,
+                m.yM + Math.sin(theta) * r,
+                m.zM + z,
+              ]);
+              const px = Math.round(p.u);
+              const py = Math.round(p.v);
+              for (let dy = -1; dy <= 1; dy++) {
+                for (let dx = -1; dx <= 1; dx++) {
+                  const nx = px + dx;
+                  const ny = py + dy;
+                  if (nx >= 0 && nx < K.width && ny >= 0 && ny < K.height) {
+                    mask[ny * K.width + nx] = 1;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // Rasterize flat floor shadow (z = 0 only).
+      for (let r = 0; r <= flatShadow.radiusM; r += 0.004) {
+        for (let a = 0; a < 12; a++) {
+          const theta = (2 * Math.PI * a) / 12;
+          const p = projectBoardPoint(pose, K, [
+            flatShadow.xM + Math.cos(theta) * r,
+            flatShadow.yM + Math.sin(theta) * r,
+            0,
+          ]);
+          const px = Math.round(p.u);
+          const py = Math.round(p.v);
+          if (px >= 0 && px < K.width && py >= 0 && py < K.height) {
+            mask[py * K.width + px] = 1;
+          }
+        }
+      }
+
+      frames.push({ width: K.width, height: K.height, mask, intrinsics: K, pose });
+    }
+
+    const found = localizeMinisFromMasks(frames, [floor2Plane], {
+      cellSizeM: 0.004,
+      boundsM: [0.02, 0.24, 0.02, 0.16],
+    });
+
+    // Exactly 3 real minis detected (flat shadow rejected!).
+    expect(found.length).toBe(3);
+
+    for (const gt of gtMinis) {
+      const closest = found.reduce((best, cur) => {
+        const dCur = Math.hypot(cur.xM - gt.xM, cur.yM - gt.yM, cur.zM - gt.zM);
+        const dBest = Math.hypot(best.xM - gt.xM, best.yM - gt.yM, best.zM - gt.zM);
+        return dCur < dBest ? cur : best;
+      });
+      const errMm = Math.hypot(closest.xM - gt.xM, closest.yM - gt.yM) * 1000;
+      const zErrMm = Math.abs(closest.zM - gt.zM) * 1000;
+      expect(errMm).toBeLessThan(6.0);
+      expect(zErrMm).toBeLessThan(2.0);
+    }
+  });
+});
+
+describe('P2P state merging & printable calibration sheets', () => {
+  it('merges 4 independent player sites conflict-free with local site first', () => {
+    const mk = (id: string, name: string, updatedAt: number): SiteState => ({
+      siteId: id,
+      siteName: name,
+      colorHex: '#3b82f6',
+      boardPresetId: 'strike-force-44x60',
+      terrain: [],
+      units: [],
+      assets: [],
+      updatedAt,
+    });
+    const local = mk('site-a', 'Table A', 100);
+    const remotes = new Map<string, SiteState>([
+      ['site-c', mk('site-c', 'Table C', 200)],
+      ['site-b', mk('site-b', 'Table B', 150)],
+    ]);
+    const merged = mergeSiteStates(local, remotes);
+    expect(merged.map((s) => s.siteId)).toEqual(['site-a', 'site-b', 'site-c']);
+  });
+
+  it('generates printable HTML with 100 mm scale check bar for all board presets', () => {
+    for (const id of ['strike-force-44x60', 'classic-46x70', 'desk-test-letter'] as const) {
+      const html = buildPrintableHtml(getBoardPreset(id));
+      expect(html).toContain('100 mm');
+      expect(html).toContain('<svg');
+    }
+  });
+});

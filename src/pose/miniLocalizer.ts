@@ -539,8 +539,9 @@ export async function executeLocalizationJob(
 
   onProgress?.('Running multi-view support-plane space carving (5 mm grid)...');
   const margin = 0.02;
+  const isDesk = preset.id === 'desk-test-letter' || preset.id === 'desk-test-1tag-slam';
   const detected = localizeMinisFromMasks(decodedSweeps, req.supportPlanes, {
-    cellSizeM: preset.id === 'desk-test-letter' ? 0.004 : 0.006,
+    cellSizeM: isDesk ? 0.004 : 0.006,
     boundsM: [
       preset.playOffsetXM + margin,
       preset.playOffsetXM + preset.playWidthM - margin,

@@ -1,5 +1,5 @@
 import './styles.css';
-import { BOARD_PRESETS, getBoardPreset } from './board/boardConfig';
+import { BOARD_PRESETS, getBoardPreset, getTagBoardCorners } from './board/boardConfig';
 import { openPrintableCalibrationSheet } from './board/printableSheet';
 import { buildSampleSkirmish, createDefaultArmyCatalog } from './data/defaultCatalog';
 import { mergeSiteStates, P2pBattleRoom, parseTurnConfigJson, PeerPresence, PeerRole } from './net/p2pRoom';
@@ -34,8 +34,9 @@ import {
   UnitAssetMeta,
 } from './types/game';
 import { detectAprilTags36h11, DetectedAprilTag } from './vision/apriltagDetector';
-import { estimateCameraIntrinsics, solveBoardPoseFromTags } from './vision/pnpSolver';
+import { Correspondence2D3D, estimateCameraIntrinsics, solveBoardPoseFromTags } from './vision/pnpSolver';
 import { PoseTrackerFilter } from './vision/poseFilter';
+import { SlamFeatureViz, VisualFeatureSlam } from './vision/visualSlam';
 
 type ActiveTool = 'none' | 'measure' | 'place-unit' | 'place-terrain';
 
@@ -99,6 +100,7 @@ class ArOfWarApp {
   private readonly activityLog = el<HTMLPreElement>('activity-log');
 
   private readonly trackerFilter = new PoseTrackerFilter();
+  private readonly visualSlam = new VisualFeatureSlam();
   private readonly dinoMatcher = new DinoV2Matcher();
   private readonly remoteStates = new Map<string, SiteState>();
   private readonly knownGlbHashes = new Set<string>();
@@ -118,6 +120,7 @@ class ArOfWarApp {
   private detectTimer = 0;
   private latestRawPose: BoardCameraPose | null = null;
   private latestDetIntrinsics: CameraIntrinsics | null = null;
+  private processingFrame = false;
   private sweeping = false;
 
   // Offscreen canvas for AprilTag detection + sweep keyframe capture.
@@ -126,7 +129,7 @@ class ArOfWarApp {
 
   constructor() {
     const initialColor = randomFactionColor();
-    const initialPreset: BoardPresetId = 'strike-force-44x60';
+    const initialPreset: BoardPresetId = 'strike-force-1tag-slam';
     const defaultAssets = createDefaultArmyCatalog(initialColor);
 
     this.localState = {
@@ -145,6 +148,7 @@ class ArOfWarApp {
       getBoardPreset(initialPreset),
       this.siteId,
     );
+    this.visualSlam.setBoardPreset(getBoardPreset(initialPreset));
 
     this.p2p = new P2pBattleRoom({
       onPeersChanged: (peers) => this.renderPeerList(peers),
@@ -181,7 +185,9 @@ class ArOfWarApp {
     const saved = await loadLocalSiteState(roomCode);
     if (saved) {
       this.localState = { ...saved, siteId: this.siteId };
-      this.renderer.setBoardPreset(getBoardPreset(this.localState.boardPresetId));
+      const restoredPreset = getBoardPreset(this.localState.boardPresetId);
+      this.renderer.setBoardPreset(restoredPreset);
+      this.visualSlam.setBoardPreset(restoredPreset);
       this.log(`Restored local site "${this.localState.siteName}" (${this.localState.units.length} units, ${this.localState.terrain.length} terrain).`);
     } else {
       // Seed an immediate sample skirmish on first visit so the 3D board is rich right away.
@@ -300,6 +306,8 @@ class ArOfWarApp {
       this.localState.boardPresetId = presetId;
       const preset = getBoardPreset(presetId);
       this.renderer.setBoardPreset(preset);
+      this.visualSlam.setBoardPreset(preset);
+      this.trackerFilter.reset();
       el<HTMLParagraphElement>('board-preset-desc').textContent = preset.description;
       void this.commitLocalState();
       this.toast(`Switched board layout to ${preset.name}`);
@@ -324,6 +332,12 @@ class ArOfWarApp {
     el<HTMLButtonElement>('btn-enable-gyro').addEventListener('click', async () => {
       const ok = await this.trackerFilter.enableGyro();
       this.toast(ok ? 'Gyroscope dead-reckoning bridge enabled.' : 'Gyroscope permission unavailable on this device.');
+    });
+    el<HTMLButtonElement>('btn-reset-slam').addEventListener('click', () => {
+      this.visualSlam.reset();
+      this.trackerFilter.reset();
+      this.clearTagOverlay();
+      this.toast('SLAM map cleared — point briefly at anchor Tag to re-lock.');
     });
 
     const updateRings = () => {
@@ -437,6 +451,7 @@ class ArOfWarApp {
       this.videoEl.srcObject = this.cameraStream;
       await this.videoEl.play();
       this.trackerFilter.reset();
+      this.visualSlam.reset();
       this.startDetectionLoop();
       this.log(`Camera started (${this.videoEl.videoWidth}x${this.videoEl.videoHeight}).`);
       return true;
@@ -461,80 +476,150 @@ class ArOfWarApp {
 
   private startDetectionLoop(): void {
     if (this.detectTimer) window.clearInterval(this.detectTimer);
-    // Run AprilTag detection at ~15 Hz on a 640px-wide canvas while Three.js renders at 60 fps.
-    this.detectTimer = window.setInterval(() => this.processCameraFrame(), 65);
+    // Run AprilTag + KLT Visual SLAM at ~20 Hz on a 560px canvas while Three.js renders at 60 fps.
+    this.detectTimer = window.setInterval(() => this.processCameraFrame(), 50);
   }
 
   private processCameraFrame(): void {
-    if (this.viewMode !== 'ar' || this.videoEl.readyState < 2 || !this.detCtx) return;
-    const vw = this.videoEl.videoWidth;
-    const vh = this.videoEl.videoHeight;
-    if (vw === 0 || vh === 0) return;
+    if (this.processingFrame || this.viewMode !== 'ar' || this.videoEl.readyState < 2 || !this.detCtx) return;
+    this.processingFrame = true;
+    try {
+      const vw = this.videoEl.videoWidth;
+      const vh = this.videoEl.videoHeight;
+      if (vw === 0 || vh === 0) return;
 
-    const targetW = Math.min(640, vw);
-    const targetH = Math.round((vh * targetW) / vw);
-    if (this.detCanvas.width !== targetW || this.detCanvas.height !== targetH) {
-      this.detCanvas.width = targetW;
-      this.detCanvas.height = targetH;
-    }
+      const targetW = Math.min(560, vw);
+      const targetH = Math.round((vh * targetW) / vw);
+      if (this.detCanvas.width !== targetW || this.detCanvas.height !== targetH) {
+        this.detCanvas.width = targetW;
+        this.detCanvas.height = targetH;
+      }
 
-    this.detCtx.drawImage(this.videoEl, 0, 0, targetW, targetH);
-    const imgData = this.detCtx.getImageData(0, 0, targetW, targetH);
-    const tags = detectAprilTags36h11(imgData.data, targetW, targetH);
+      this.detCtx.drawImage(this.videoEl, 0, 0, targetW, targetH);
+      const imgData = this.detCtx.getImageData(0, 0, targetW, targetH);
+      const tags = detectAprilTags36h11(imgData.data, targetW, targetH);
 
-    const detK = estimateCameraIntrinsics(targetW, targetH, this.verticalFovDeg);
-    this.latestDetIntrinsics = detK;
-    const preset = getBoardPreset(this.localState.boardPresetId);
-    const solved = solveBoardPoseFromTags(tags, preset.tags, detK, performance.now(), this.trackerFilter.getLatest());
-    const smoothed = this.trackerFilter.update(solved, performance.now());
-    this.latestRawPose = smoothed;
+      const detK = estimateCameraIntrinsics(targetW, targetH, this.verticalFovDeg);
+      this.latestDetIntrinsics = detK;
+      const preset = getBoardPreset(this.localState.boardPresetId);
+      const nowMs = performance.now();
+      const tagPose = solveBoardPoseFromTags(tags, preset.tags, detK, nowMs, this.trackerFilter.getLatest());
 
-    const vp = el<HTMLDivElement>('viewport');
-    const mapped = mapVideoIntrinsicsToCoverViewport(detK, vp.clientWidth, vp.clientHeight);
-    this.renderer.setArCameraPose(smoothed, mapped.intrinsics);
+      // Collect visible board tag 2D-3D correspondences for fused Tag+SLAM refinement.
+      const tagCorrs: Correspondence2D3D[] = [];
+      if (tagPose) {
+        const tagMap = new Map(preset.tags.map((t) => [t.id, t]));
+        for (const det of tags) {
+          const spec = tagMap.get(det.id);
+          if (!spec) continue;
+          const worldCorners = getTagBoardCorners(spec);
+          for (let i = 0; i < 4; i++) {
+            tagCorrs.push({
+              X: worldCorners[i][0],
+              Y: worldCorners[i][1],
+              Z: worldCorners[i][2],
+              u: det.corners[i].x,
+              v: det.corners[i].y,
+            });
+          }
+        }
+      }
 
-    if (this.showTagOverlay) {
-      this.drawTagOverlay(tags, mapped.scale, mapped.offsetX, mapped.offsetY);
-    }
-
-    if (solved) {
-      this.setTagBadge(
-        `${solved.visibleTagIds.length} tag${solved.visibleTagIds.length > 1 ? 's' : ''} · ${solved.reprojErrorPx.toFixed(1)}px`,
-        'pill-ok',
+      const slam = this.visualSlam.processFrame(
+        imgData.data,
+        targetW,
+        targetH,
+        detK,
+        tagPose,
+        tagCorrs,
+        nowMs,
       );
-    } else if (smoothed) {
-      this.setTagBadge('Gyro Hold', 'pill-warn');
-    } else {
-      this.setTagBadge('Seeking Tags...', 'pill-muted');
+      const smoothed = this.trackerFilter.update(slam.pose, nowMs);
+      this.latestRawPose = smoothed;
+
+      const vp = el<HTMLDivElement>('viewport');
+      const mapped = mapVideoIntrinsicsToCoverViewport(detK, vp.clientWidth, vp.clientHeight);
+      this.renderer.setArCameraPose(smoothed, mapped.intrinsics);
+
+      if (this.showTagOverlay) {
+        this.drawTagOverlay(tags, slam.trackedFeatures, mapped.scale, mapped.offsetX, mapped.offsetY);
+      }
+
+      const anchorId = preset.tags[0]?.id ?? 0;
+      if (slam.mode === 'tag+slam') {
+        this.setTagBadge(`Tag+SLAM · ${slam.inlierCount} pts`, 'pill-ok');
+      } else if (slam.mode === 'tag-lock') {
+        this.setTagBadge(`Tag #${tagPose?.visibleTagIds[0] ?? anchorId} Lock`, 'pill-ok');
+      } else if (slam.mode === 'slam' && slam.pose) {
+        this.setTagBadge(`SLAM · ${slam.inlierCount} pts · ${slam.pose.reprojErrorPx.toFixed(1)}px`, 'pill-ok');
+      } else if (smoothed) {
+        this.setTagBadge('Gyro Hold', 'pill-warn');
+      } else {
+        this.setTagBadge(`Point at Tag #${anchorId}...`, 'pill-muted');
+      }
+    } finally {
+      this.processingFrame = false;
     }
   }
 
-  private drawTagOverlay(tags: DetectedAprilTag[], scale: number, offsetX: number, offsetY: number): void {
+  private drawTagOverlay(
+    tags: DetectedAprilTag[],
+    slamFeatures: SlamFeatureViz[],
+    scale: number,
+    offsetX: number,
+    offsetY: number,
+  ): void {
     if (!this.tagCtx) return;
     this.tagCtx.clearRect(0, 0, this.tagCanvas.width, this.tagCanvas.height);
-    if (tags.length === 0) return;
 
-    this.tagCtx.lineWidth = 2;
-    this.tagCtx.font = 'bold 12px monospace';
-    for (const tag of tags) {
-      this.tagCtx.strokeStyle = '#22c55e';
+    // 1. Draw live SLAM visual features (green = 3D triangulated terrain, cyan = board plane).
+    for (const f of slamFeatures) {
+      if (!f.inlier) continue;
+      const x = f.x * scale - offsetX;
+      const y = f.y * scale - offsetY;
+      this.tagCtx.fillStyle = f.kind === 'triangulated-3d' ? '#4ade80' : '#38bdf8';
       this.tagCtx.beginPath();
-      tag.corners.forEach((pt, idx) => {
-        const x = pt.x * scale - offsetX;
-        const y = pt.y * scale - offsetY;
-        if (idx === 0) this.tagCtx!.moveTo(x, y);
-        else this.tagCtx!.lineTo(x, y);
-      });
+      this.tagCtx.arc(x, y, f.kind === 'triangulated-3d' ? 3.2 : 2.3, 0, Math.PI * 2);
+      this.tagCtx.fill();
+    }
+
+    // 2. Draw oriented tag number + TOP arrow over detected fiducials.
+    this.tagCtx.lineWidth = 2;
+    this.tagCtx.font = 'bold 13px monospace';
+    for (const tag of tags) {
+      const pts = tag.corners.map((pt) => ({
+        x: pt.x * scale - offsetX,
+        y: pt.y * scale - offsetY,
+      }));
+      this.tagCtx.strokeStyle = '#f5b441';
+      this.tagCtx.beginPath();
+      pts.forEach((p, idx) => (idx === 0 ? this.tagCtx!.moveTo(p.x, p.y) : this.tagCtx!.lineTo(p.x, p.y)));
       this.tagCtx.closePath();
       this.tagCtx.stroke();
 
+      // Orientation angle from top edge (corner 0 -> corner 1).
       const cx = tag.center.x * scale - offsetX;
       const cy = tag.center.y * scale - offsetY;
-      this.tagCtx.fillStyle = 'rgba(11, 15, 23, 0.8)';
-      this.tagCtx.fillRect(cx - 18, cy - 10, 36, 18);
-      this.tagCtx.fillStyle = '#4ade80';
+      const angle = Math.atan2(pts[1].y - pts[0].y, pts[1].x - pts[0].x);
+      const topMidX = (pts[0].x + pts[1].x) * 0.5;
+      const topMidY = (pts[0].y + pts[1].y) * 0.5;
+
+      // Highlight top edge arrow.
+      this.tagCtx.strokeStyle = '#4ade80';
+      this.tagCtx.beginPath();
+      this.tagCtx.moveTo(cx, cy);
+      this.tagCtx.lineTo(topMidX, topMidY);
+      this.tagCtx.stroke();
+
+      this.tagCtx.save();
+      this.tagCtx.translate(cx, cy);
+      this.tagCtx.rotate(angle);
+      this.tagCtx.fillStyle = 'rgba(11, 15, 23, 0.85)';
+      this.tagCtx.fillRect(-24, -12, 48, 22);
+      this.tagCtx.fillStyle = '#f5b441';
       this.tagCtx.textAlign = 'center';
-      this.tagCtx.fillText(`#${tag.id}`, cx, cy + 3);
+      this.tagCtx.fillText(`▲ #${tag.id}`, 0, 3);
+      this.tagCtx.restore();
     }
   }
 
@@ -858,7 +943,9 @@ class ArOfWarApp {
 
     if (this.activeTool === 'place-terrain') {
       const kind = el<HTMLSelectElement>('select-terrain-kind').value as TerrainPiece['kind'];
-      const isDesk = this.localState.boardPresetId === 'desk-test-letter';
+      const isDesk =
+        this.localState.boardPresetId === 'desk-test-letter' ||
+        this.localState.boardPresetId === 'desk-test-1tag-slam';
       const dims =
         kind === 'ruin-2story'
           ? isDesk

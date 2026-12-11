@@ -1,18 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import { getTag36h11Bits, renderTag36h11ToRgba, TAG36H11_BLACK_CELLS, TAG36H11_TOTAL_CELLS } from '../src/board/apriltag36h11';
-import { getBoardPreset, getTagBoardCorners } from '../src/board/boardConfig';
+import { computeTagDimensionSegments, getBoardPreset, getTagBoardCorners } from '../src/board/boardConfig';
 import { buildPrintableHtml } from '../src/board/printableSheet';
 import { mergeSiteStates } from '../src/net/p2pRoom';
 import { BinaryMaskFrame, localizeMinisFromMasks } from '../src/pose/miniLocalizer';
 import { BoardCameraPose, CameraIntrinsics, SiteState, SupportPlane } from '../src/types/game';
 import { detectAprilTags36h11, DetectedAprilTag } from '../src/vision/apriltagDetector';
 import {
+  Correspondence2D3D,
   estimateCameraIntrinsics,
   getCameraCenterInBoard,
   projectBoardPoint,
   solveBoardPoseFromTags,
   unprojectPixelToPlaneZ,
 } from '../src/vision/pnpSolver';
+import { VisualFeatureSlam } from '../src/vision/visualSlam';
 
 /** Creates an OpenCV board-to-camera pose looking from `eye` toward `target` (Z-up board). */
 function lookAtBoardPose(
@@ -357,11 +359,125 @@ describe('P2P state merging & printable calibration sheets', () => {
     expect(merged.map((s) => s.siteId)).toEqual(['site-a', 'site-b', 'site-c']);
   });
 
-  it('generates printable HTML with 100 mm scale check bar for all board presets', () => {
-    for (const id of ['strike-force-44x60', 'classic-46x70', 'desk-test-letter'] as const) {
-      const html = buildPrintableHtml(getBoardPreset(id));
+  it('generates printable HTML with 100 mm scale bar, TOP orientation arrows, and mm spacing for all presets', () => {
+    for (const id of [
+      'strike-force-1tag-slam',
+      'desk-test-1tag-slam',
+      'strike-force-44x60',
+      'classic-46x70',
+      'desk-test-letter',
+    ] as const) {
+      const preset = getBoardPreset(id);
+      const dims = computeTagDimensionSegments(preset);
+      expect(dims.length).toBeGreaterThan(0);
+      const html = buildPrintableHtml(preset);
       expect(html).toContain('100 mm');
+      expect(html).toContain('TOP');
+      expect(html).toContain('mm');
       expect(html).toContain('<svg');
     }
+  });
+});
+
+describe('Single-tag anchored Visual Feature SLAM', () => {
+  it('locks from 1 anchor tag and tracks accurately via image features after panning completely off-tag', () => {
+    const preset = getBoardPreset('desk-test-1tag-slam');
+    const tag = preset.tags[0];
+    const W = 320;
+    const H = 240;
+    const K = estimateCameraIntrinsics(W, H, 54);
+    const slam = new VisualFeatureSlam();
+    slam.setBoardPreset(preset);
+
+    // Helper rendering a perspective view of the textured cutting mat with ONLY Tag #20 in the corner.
+    const renderSyntheticFrame = (pose: BoardCameraPose): Uint8ClampedArray => {
+      const rgba = new Uint8ClampedArray(W * H * 4);
+      const cellM = tag.blackSizeM / TAG36H11_BLACK_CELLS;
+      const halfTotal = (cellM * TAG36H11_TOTAL_CELLS) / 2;
+      const bits = getTag36h11Bits(tag.id);
+
+      for (let v = 0; v < H; v++) {
+        for (let u = 0; u < W; u++) {
+          const idx = (v * W + u) * 4;
+          const pt = unprojectPixelToPlaneZ(pose, K, u + 0.5, v + 0.5, 0);
+          let lum = 36;
+          if (pt) {
+            const dx = pt[0] - tag.xM;
+            const dy = pt[1] - tag.yM;
+            if (Math.abs(dx) <= halfTotal && Math.abs(dy) <= halfTotal) {
+              const col = Math.floor((dx + halfTotal) / cellM);
+              const row = Math.floor((halfTotal - dy) / cellM);
+              if (row === 0 || row === 9 || col === 0 || col === 9) {
+                lum = 248;
+              } else if (row === 1 || row === 8 || col === 1 || col === 8) {
+                lum = 12;
+              } else {
+                lum = bits[(row - 2) * 6 + (col - 2)] === 1 ? 248 : 12;
+              }
+            } else if (pt[0] >= 0 && pt[0] <= preset.matWidthM && pt[1] >= 0 && pt[1] <= preset.matDepthM) {
+              // Textured cutting mat: 12 mm grid + deterministic high-contrast tactical corner tiles.
+              const gx = Math.floor(pt[0] / 0.012);
+              const gy = Math.floor(pt[1] / 0.012);
+              const fx = (pt[0] / 0.012) - gx;
+              const fy = (pt[1] / 0.012) - gy;
+              const hash = ((gx * 73856093) ^ (gy * 19349663)) & 7;
+              if (fx < 0.1 || fy < 0.1) {
+                lum = 145;
+              } else if (fx > 0.3 && fx < 0.7 && fy > 0.3 && fy < 0.7 && hash < 4) {
+                lum = hash % 2 === 0 ? 210 : 95;
+              }
+            }
+          }
+          rgba[idx] = lum;
+          rgba[idx + 1] = lum;
+          rgba[idx + 2] = lum;
+          rgba[idx + 3] = 255;
+        }
+      }
+      return rgba;
+    };
+
+    // Pan smoothly from X = 0.06 m (seeing Tag #20) to X = 0.18 m (Tag #20 completely off-screen!).
+    let sawTagFreeSlamFrames = 0;
+    let maxTagFreeErrMm = 0;
+
+    for (let step = 0; step <= 8; step++) {
+      const shiftX = step * 0.015; // 15 mm per frame, 120 mm total pan!
+      const trueEye: [number, number, number] = [0.055 + shiftX, -0.055, 0.145];
+      const target: [number, number, number] = [0.055 + shiftX, 0.045, 0];
+      const truePose = lookAtBoardPose(trueEye, target);
+
+      const rgba = renderSyntheticFrame(truePose);
+      const dets = detectAprilTags36h11(rgba, W, H);
+      const tagPose = solveBoardPoseFromTags(dets, preset.tags, K, step * 50);
+
+      const tagCorrs: Correspondence2D3D[] = [];
+      if (tagPose) {
+        const wc = getTagBoardCorners(tag);
+        for (const det of dets) {
+          if (det.id !== tag.id) continue;
+          for (let i = 0; i < 4; i++) {
+            tagCorrs.push({ X: wc[i][0], Y: wc[i][1], Z: wc[i][2], u: det.corners[i].x, v: det.corners[i].y });
+          }
+        }
+      }
+
+      const res = slam.processFrame(rgba, W, H, K, tagPose, tagCorrs, step * 50);
+      expect(res.pose).not.toBeNull();
+
+      const estEye = getCameraCenterInBoard(res.pose!);
+      const errMm = Math.hypot(estEye[0] - trueEye[0], estEye[1] - trueEye[1], estEye[2] - trueEye[2]) * 1000;
+
+      if (dets.length === 0) {
+        expect(res.mode).toBe('slam');
+        expect(res.inlierCount).toBeGreaterThanOrEqual(20);
+        sawTagFreeSlamFrames++;
+        if (errMm > maxTagFreeErrMm) maxTagFreeErrMm = errMm;
+      }
+    }
+
+    // Must have tracked multiple frames with ZERO tags visible and stayed sub-cm (< 10 mm)!
+    expect(sawTagFreeSlamFrames).toBeGreaterThanOrEqual(3);
+    expect(maxTagFreeErrMm).toBeLessThan(10.0);
   });
 });

@@ -78,31 +78,46 @@ export function hammingDistance36(a: bigint, b: bigint): number {
 export function generateTag36h11Svg(id: number, blackSizeMm: number, includeCaption = false, caption = ''): string {
   const bits = getTag36h11Bits(id);
   const totalMm = (blackSizeMm * TAG36H11_TOTAL_CELLS) / TAG36H11_BLACK_CELLS;
-  const extraH = includeCaption ? 6 : 0;
-  const viewH = TAG36H11_TOTAL_CELLS + (includeCaption ? 1.5 : 0);
+  const topHeaderCells = includeCaption ? 1.15 : 0;
+  const bottomCaptionCells = includeCaption ? 1.45 : 0;
+  const viewH = TAG36H11_TOTAL_CELLS + topHeaderCells + bottomCaptionCells;
+  const mmPerCell = totalMm / TAG36H11_TOTAL_CELLS;
+  const totalHeightMm = viewH * mmPerCell;
+  const yOff = topHeaderCells;
 
   const rects: string[] = [
-    `<rect x="0" y="0" width="${TAG36H11_TOTAL_CELLS}" height="${viewH}" fill="#ffffff"/>`,
-    `<rect x="1" y="1" width="${TAG36H11_BLACK_CELLS}" height="${TAG36H11_BLACK_CELLS}" fill="#000000"/>`,
+    `<rect x="0" y="0" width="${TAG36H11_TOTAL_CELLS}" height="${viewH.toFixed(2)}" fill="#ffffff"/>`,
   ];
+
+  if (includeCaption) {
+    // Clear orientation arrow strictly outside the white quiet zone so tag decoding is untouched.
+    rects.push(`<polygon points="5,0.12 4.45,0.82 5.55,0.82" fill="#d97706"/>`);
+    rects.push(
+      `<text x="5" y="0.92" dx="1.55" text-anchor="start" font-family="monospace" font-weight="700" font-size="0.62" fill="#111111">TOP  #${id}</text>`,
+    );
+  }
+
+  rects.push(
+    `<rect x="1" y="${(yOff + 1).toFixed(2)}" width="${TAG36H11_BLACK_CELLS}" height="${TAG36H11_BLACK_CELLS}" fill="#000000"/>`,
+  );
 
   for (let r = 0; r < 6; r++) {
     for (let c = 0; c < 6; c++) {
       if (bits[r * 6 + c] === 1) {
-        rects.push(`<rect x="${c + 2}" y="${r + 2}" width="1" height="1" fill="#ffffff"/>`);
+        rects.push(`<rect x="${c + 2}" y="${(yOff + r + 2).toFixed(2)}" width="1" height="1" fill="#ffffff"/>`);
       }
     }
   }
 
   if (includeCaption) {
-    const label = caption || `tag36h11 #${id} (${blackSizeMm.toFixed(0)}mm)`;
+    const label = caption || `tag36h11 #${id} (${blackSizeMm.toFixed(0)} mm)`;
     rects.push(
-      `<text x="5" y="10.95" text-anchor="middle" font-family="monospace" font-size="0.62" fill="#111111">${escapeXml(label)}</text>`,
+      `<text x="5" y="${(yOff + 10.9).toFixed(2)}" text-anchor="middle" font-family="monospace" font-size="0.56" fill="#111111">${escapeXml(label)}</text>`,
     );
   }
 
   return (
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${totalMm.toFixed(2)}mm" height="${(totalMm + extraH).toFixed(2)}mm" viewBox="0 0 ${TAG36H11_TOTAL_CELLS} ${viewH}">` +
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${totalMm.toFixed(2)}mm" height="${totalHeightMm.toFixed(2)}mm" viewBox="0 0 ${TAG36H11_TOTAL_CELLS} ${viewH.toFixed(2)}">` +
     rects.join('') +
     `</svg>`
   );

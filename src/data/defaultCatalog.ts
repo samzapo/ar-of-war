@@ -69,7 +69,7 @@ export function buildSampleSkirmish(
 ): { terrain: TerrainPiece[]; units: PlacedUnit[] } {
   const cx = preset.playOffsetXM + preset.playWidthM * 0.5;
   const cy = preset.playOffsetYM + preset.playDepthM * 0.5;
-  const isDesk = preset.id === 'desk-test-letter';
+  const isDesk = preset.id === 'desk-test-letter' || preset.id === 'desk-test-1tag-slam';
 
   const ruinBase = {
     id: `${siteId}-ruin-1`,

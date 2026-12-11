@@ -27,6 +27,96 @@ export function getTagBoardCorners(tag: BoardTagSpec): [number, number, number][
   ]);
 }
 
+export interface TagDimensionSegment {
+  x1M: number;
+  y1M: number;
+  x2M: number;
+  y2M: number;
+  distanceMm: number;
+  label: string;
+}
+
+/**
+ * Computes clear center-to-center millimeter measurements between adjacent tags (or from the
+ * bottom-left mat origin for single-tag SLAM presets) for both the 3D table view and print sheets.
+ */
+export function computeTagDimensionSegments(preset: BoardPreset): TagDimensionSegment[] {
+  const tags = preset.tags;
+  const segments: TagDimensionSegment[] = [];
+  if (tags.length === 0) return segments;
+
+  if (tags.length === 1) {
+    const t = tags[0];
+    // Show exact X and Y offset in mm from the bottom-left (0, 0) mat origin.
+    segments.push({
+      x1M: 0,
+      y1M: t.yM,
+      x2M: t.xM,
+      y2M: t.yM,
+      distanceMm: t.xM * 1000,
+      label: `X: ${(t.xM * 1000).toFixed(1)} mm`,
+    });
+    segments.push({
+      x1M: t.xM,
+      y1M: 0,
+      x2M: t.xM,
+      y2M: t.yM,
+      distanceMm: t.yM * 1000,
+      label: `Y: ${(t.yM * 1000).toFixed(1)} mm`,
+    });
+    return segments;
+  }
+
+  // Group collinear rows (same Y within 5 mm) and columns (same X within 5 mm) for clean chain dimensions.
+  const seen = new Set<string>();
+  const addSeg = (a: BoardTagSpec, b: BoardTagSpec) => {
+    const key = a.id < b.id ? `${a.id}-${b.id}` : `${b.id}-${a.id}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const distMm = Math.hypot(b.xM - a.xM, b.yM - a.yM) * 1000;
+    segments.push({
+      x1M: a.xM,
+      y1M: a.yM,
+      x2M: b.xM,
+      y2M: b.yM,
+      distanceMm: distMm,
+      label: `${Math.round(distMm)} mm`,
+    });
+  };
+
+  // Horizontal neighbors (same Y row).
+  const byY = new Map<number, BoardTagSpec[]>();
+  for (const tag of tags) {
+    const bucket = Math.round(tag.yM / 0.005);
+    const list = byY.get(bucket) ?? [];
+    list.push(tag);
+    byY.set(bucket, list);
+  }
+  for (const row of byY.values()) {
+    row.sort((a, b) => a.xM - b.xM);
+    for (let i = 0; i + 1 < row.length; i++) {
+      addSeg(row[i], row[i + 1]);
+    }
+  }
+
+  // Vertical neighbors (same X column).
+  const byX = new Map<number, BoardTagSpec[]>();
+  for (const tag of tags) {
+    const bucket = Math.round(tag.xM / 0.005);
+    const list = byX.get(bucket) ?? [];
+    list.push(tag);
+    byX.set(bucket, list);
+  }
+  for (const col of byX.values()) {
+    col.sort((a, b) => a.yM - b.yM);
+    for (let i = 0; i + 1 < col.length; i++) {
+      addSeg(col[i], col[i + 1]);
+    }
+  }
+
+  return segments;
+}
+
 function tagIn(id: number, xIn: number, yIn: number, blackSizeMm: number, label: string): BoardTagSpec {
   return {
     id,
@@ -40,39 +130,44 @@ function tagIn(id: number, xIn: number, yIn: number, blackSizeMm: number, label:
 }
 
 /**
- * 44x60" Warhammer 40k Strike Force board centered on the LuxDesk 70x46" cutting mat grid.
- * Playable area occupies X in [5", 65"], Y in [1", 45"].
- * 16 perimeter tag36h11 markers (48 mm black square / 60 mm tile) sit neatly in the side margins
- * and along the top/bottom edges so they never collide with deployment zones while keeping tags
- * visible from almost any tabletop camera angle.
+ * Single anchor tag (64 mm black square) placed in the bottom-left margin of the LuxDesk 70x46" cutting mat.
+ * Once Tag #0 locks the board coordinate frame and metric scale, visual feature SLAM tracks across
+ * the entire 44x60" battlefield and static terrain with no additional tags needed.
+ */
+const STRIKE_FORCE_1TAG_SLAM: BoardTagSpec[] = [
+  tagIn(0, 2.5, 4.0, 64, 'Anchor #0 (63.5 mm, 101.6 mm)'),
+];
+
+/**
+ * Single anchor tag (40 mm black square) for the 1-page US Letter / A4 Desk Test Mat.
+ * Visual feature SLAM tracks the rest of the sheet and tabletop miniatures.
+ */
+const DESK_TEST_1TAG_SLAM: BoardTagSpec[] = [
+  { id: 20, xM: 0.032, yM: 0.032, zM: 0, blackSizeM: 0.04, yawRad: 0, label: 'Desk Anchor #20' },
+];
+
+/**
+ * Multi-tag perimeter option for 44x60" Strike Force on the LuxDesk 70x46" cutting mat (16 tags).
  */
 const STRIKE_FORCE_TAGS: BoardTagSpec[] = [
-  // Left margin (X = 2.5 in, outside 5..65" play zone)
   tagIn(0, 2.5, 4.0, 48, 'Left-SW (2.5", 4")'),
   tagIn(1, 2.5, 16.0, 48, 'Left-MidS (2.5", 16")'),
   tagIn(2, 2.5, 30.0, 48, 'Left-MidN (2.5", 30")'),
   tagIn(3, 2.5, 42.0, 48, 'Left-NW (2.5", 42")'),
-  // Right margin (X = 67.5 in, outside 5..65" play zone)
   tagIn(4, 67.5, 4.0, 48, 'Right-SE (67.5", 4")'),
   tagIn(5, 67.5, 16.0, 48, 'Right-MidS (67.5", 16")'),
   tagIn(6, 67.5, 30.0, 48, 'Right-MidN (67.5", 30")'),
   tagIn(7, 67.5, 42.0, 48, 'Right-NE (67.5", 42")'),
-  // Bottom edge (Y = 0.0 in, tape along mat bottom border)
   tagIn(8, 15.0, 0.0, 48, 'South-1 (15", 0")'),
   tagIn(9, 28.0, 0.0, 48, 'South-2 (28", 0")'),
   tagIn(10, 42.0, 0.0, 48, 'South-3 (42", 0")'),
   tagIn(11, 55.0, 0.0, 48, 'South-4 (55", 0")'),
-  // Top edge (Y = 46.0 in, tape along mat top border)
   tagIn(12, 15.0, 46.0, 48, 'North-1 (15", 46")'),
   tagIn(13, 28.0, 46.0, 48, 'North-2 (28", 46")'),
   tagIn(14, 42.0, 46.0, 48, 'North-3 (42", 46")'),
   tagIn(15, 55.0, 46.0, 48, 'North-4 (55", 46")'),
 ];
 
-/**
- * Full 70x46" LuxDesk cutting mat usable grid (classic 40k / Onslaught tabletop).
- * 16 tags placed right on the outer border ticks.
- */
 const CLASSIC_46X70_TAGS: BoardTagSpec[] = [
   tagIn(0, 1.5, 4.0, 48, 'West-1 (1.5", 4")'),
   tagIn(1, 1.5, 16.0, 48, 'West-2 (1.5", 16")'),
@@ -92,11 +187,6 @@ const CLASSIC_46X70_TAGS: BoardTagSpec[] = [
   tagIn(15, 56.0, 44.5, 48, 'North-4 (56", 44.5")'),
 ];
 
-/**
- * Single-page US Letter / A4 Landscape Desk Test Mat (254 x 177.8 mm = 10" x 7").
- * Print one page at 100% scale to immediately test AprilTag AR tracking, P2P sync,
- * and miniature pose localization on a desk before setting up the full 6-foot mat.
- */
 const DESK_TEST_TAGS: BoardTagSpec[] = [
   { id: 20, xM: 0.025, yM: 0.025, zM: 0, blackSizeM: 0.032, yawRad: 0, label: 'Desk-SW' },
   { id: 21, xM: 0.127, yM: 0.025, zM: 0, blackSizeM: 0.032, yawRad: 0, label: 'Desk-S' },
@@ -107,10 +197,39 @@ const DESK_TEST_TAGS: BoardTagSpec[] = [
 ];
 
 export const BOARD_PRESETS: Record<BoardPresetId, BoardPreset> = {
+  'strike-force-1tag-slam': {
+    id: 'strike-force-1tag-slam',
+    name: '44x60" Strike Force — 1 Tag + Visual SLAM (Recommended)',
+    description:
+      'Tape ONE 64 mm Tag #0 at (63.5 mm, 101.6 mm) in the bottom-left margin of your 70x46" cutting mat. Look at Tag #0 once to lock scale/origin; image-feature SLAM tracks the rest of the 6-foot board.',
+    matWidthM: 70 * INCH_TO_M,
+    matDepthM: 46 * INCH_TO_M,
+    playWidthM: 60 * INCH_TO_M,
+    playDepthM: 44 * INCH_TO_M,
+    playOffsetXM: 5 * INCH_TO_M,
+    playOffsetYM: 1 * INCH_TO_M,
+    gridStepM: INCH_TO_M,
+    tags: STRIKE_FORCE_1TAG_SLAM,
+  },
+  'desk-test-1tag-slam': {
+    id: 'desk-test-1tag-slam',
+    name: 'Desk Test Mat (10x7") — 1 Tag + Visual SLAM (1 Page)',
+    description:
+      'Single US Letter / A4 sheet with ONE 40 mm anchor Tag #20 in the bottom-left corner plus subtle SLAM-friendly grid corner markers so you can test single-tag SLAM immediately on your desk.',
+    matWidthM: 10 * INCH_TO_M,
+    matDepthM: 7 * INCH_TO_M,
+    playWidthM: 10 * INCH_TO_M,
+    playDepthM: 7 * INCH_TO_M,
+    playOffsetXM: 0,
+    playOffsetYM: 0,
+    gridStepM: INCH_TO_M,
+    tags: DESK_TEST_1TAG_SLAM,
+  },
   'strike-force-44x60': {
     id: 'strike-force-44x60',
-    name: 'Warhammer 40k Strike Force (44x60" on 70x46" Mat)',
-    description: 'Standard 10th-edition 44x60" board centered on the LuxDesk 48x72" cutting mat (70x46" grid) with 16 perimeter tag36h11 markers.',
+    name: '44x60" Strike Force — 16 Perimeter Tags + SLAM',
+    description:
+      'Standard 44x60" board centered on the 70x46" cutting mat with 16 perimeter tag36h11 markers + SLAM bridging for zero-drift long sessions.',
     matWidthM: 70 * INCH_TO_M,
     matDepthM: 46 * INCH_TO_M,
     playWidthM: 60 * INCH_TO_M,
@@ -122,8 +241,8 @@ export const BOARD_PRESETS: Record<BoardPresetId, BoardPreset> = {
   },
   'classic-46x70': {
     id: 'classic-46x70',
-    name: 'Full LuxDesk Cutting Mat (46x70" / Classic 4x6 ft)',
-    description: 'Full 70x46" printed grid of the LuxDesk cutting mat with 16 edge tag36h11 markers.',
+    name: 'Full 46x70" Cutting Mat — 16 Edge Tags + SLAM',
+    description: 'Full 70x46" printed grid of the LuxDesk cutting mat with 16 edge tag36h11 markers + SLAM.',
     matWidthM: 70 * INCH_TO_M,
     matDepthM: 46 * INCH_TO_M,
     playWidthM: 70 * INCH_TO_M,
@@ -135,8 +254,9 @@ export const BOARD_PRESETS: Record<BoardPresetId, BoardPreset> = {
   },
   'desk-test-letter': {
     id: 'desk-test-letter',
-    name: 'Desk Test Mat (10x7" — Single US Letter / A4 Sheet)',
-    description: 'Print one landscape sheet at 100% scale to immediately test multi-tag AR tracking, P2P sync, and mini localization on your desk.',
+    name: 'Desk Test Mat (10x7") — 6 Multi-Tag + SLAM (1 Page)',
+    description:
+      'Single US Letter / A4 sheet with 6 perimeter tags (center-to-center mm spacing shown) to compare multi-tag PnP vs single-tag SLAM.',
     matWidthM: 10 * INCH_TO_M,
     matDepthM: 7 * INCH_TO_M,
     playWidthM: 10 * INCH_TO_M,
@@ -149,5 +269,5 @@ export const BOARD_PRESETS: Record<BoardPresetId, BoardPreset> = {
 };
 
 export function getBoardPreset(id: BoardPresetId): BoardPreset {
-  return BOARD_PRESETS[id] ?? BOARD_PRESETS['strike-force-44x60'];
+  return BOARD_PRESETS[id] ?? BOARD_PRESETS['strike-force-1tag-slam'];
 }

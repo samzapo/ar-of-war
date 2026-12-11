@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { getTag36h11Bits, TAG36H11_BLACK_CELLS, TAG36H11_TOTAL_CELLS } from '../board/apriltag36h11';
+import { TAG36H11_BLACK_CELLS, TAG36H11_TOTAL_CELLS } from '../board/apriltag36h11';
+import { computeTagDimensionSegments } from '../board/boardConfig';
 import {
   BoardPreset,
   getBaseSpec,
@@ -22,7 +23,8 @@ export function createCuttingMatGroup(preset: BoardPreset): THREE.Group {
   group.name = 'cutting-mat';
 
   const canvas = document.createElement('canvas');
-  const pxPerInch = preset.id === 'desk-test-letter' ? 120 : 32;
+  const isDesk = preset.id === 'desk-test-letter' || preset.id === 'desk-test-1tag-slam';
+  const pxPerInch = isDesk ? 130 : 36;
   const wIn = preset.matWidthM / INCH_TO_M;
   const hIn = preset.matDepthM / INCH_TO_M;
   canvas.width = Math.min(4096, Math.round(wIn * pxPerInch));
@@ -81,29 +83,123 @@ export function createCuttingMatGroup(preset: BoardPreset): THREE.Group {
     ctx.lineWidth = Math.max(2, sx * 0.004);
     ctx.strokeRect(rx, ry, rw, rh);
 
-    // Draw AprilTags onto the mat texture at their calibrated centers.
+    // Draw crisp center-to-center millimeter measurement lines between tags (or from origin for 1-tag SLAM).
+    const dimSegments = computeTagDimensionSegments(preset);
+    for (const seg of dimSegments) {
+      const x1 = seg.x1M * sx;
+      const y1 = canvas.height - seg.y1M * sy;
+      const x2 = seg.x2M * sx;
+      const y2 = canvas.height - seg.y2M * sy;
+      const mx = (x1 + x2) * 0.5;
+      const my = (y1 + y2) * 0.5;
+      const angle = Math.atan2(y2 - y1, x2 - x1);
+
+      ctx.save();
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.92)';
+      ctx.lineWidth = Math.max(2, sx * 0.0025);
+      ctx.setLineDash([Math.max(6, sx * 0.008), Math.max(4, sx * 0.005)]);
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // End-tick markers perpendicular to the dimension line.
+      const tick = Math.max(6, sx * 0.009);
+      const nx = -Math.sin(angle) * tick;
+      const ny = Math.cos(angle) * tick;
+      ctx.beginPath();
+      ctx.moveTo(x1 - nx, y1 - ny);
+      ctx.lineTo(x1 + nx, y1 + ny);
+      ctx.moveTo(x2 - nx, y2 - ny);
+      ctx.lineTo(x2 + nx, y2 + ny);
+      ctx.stroke();
+
+      // Readable pill label right on the dimension segment.
+      const fontSize = Math.max(15, Math.round(sx * (isDesk ? 0.0075 : 0.017)));
+      ctx.font = `700 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      const textW = ctx.measureText(seg.label).width;
+      const padX = fontSize * 0.45;
+      const pillH = fontSize * 1.45;
+
+      ctx.translate(mx, my);
+      // Keep text upright when segment runs vertically.
+      let textAngle = angle;
+      if (textAngle > Math.PI / 2) textAngle -= Math.PI;
+      if (textAngle < -Math.PI / 2) textAngle += Math.PI;
+      ctx.rotate(textAngle);
+
+      ctx.fillStyle = 'rgba(11, 15, 23, 0.92)';
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.85)';
+      ctx.lineWidth = Math.max(1.5, fontSize * 0.08);
+      ctx.beginPath();
+      ctx.roundRect(-(textW / 2 + padX), -pillH / 2, textW + padX * 2, pillH, pillH * 0.35);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#7dd3fc';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(seg.label, 0, 1);
+      ctx.restore();
+    }
+
+    // Draw oriented Tag Placement Badges (bold #ID + TOP arrow + mm size) instead of raw barcode pixels
+    // so players can easily align and tape physical markers in the exact orientation.
     for (const tag of preset.tags) {
       const cellM = tag.blackSizeM / TAG36H11_BLACK_CELLS;
       const totalM = cellM * TAG36H11_TOTAL_CELLS;
-      const x0 = (tag.xM - totalM / 2) * sx;
-      const y0 = canvas.height - (tag.yM + totalM / 2) * sy;
-      const cw = cellM * sx;
-      const ch = cellM * sy;
+      const cxPx = tag.xM * sx;
+      const cyPx = canvas.height - tag.yM * sy;
+      const blackW = tag.blackSizeM * sx;
+      const totalW = totalM * sx;
 
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(x0, y0, totalM * sx, totalM * sy);
-      ctx.fillStyle = '#000000';
-      ctx.fillRect(x0 + cw, y0 + ch, tag.blackSizeM * sx, tag.blackSizeM * sy);
+      ctx.save();
+      ctx.translate(cxPx, cyPx);
+      // Board yawRad is CCW around +Z; canvas Y is inverted, so rotate by -yawRad.
+      ctx.rotate(-tag.yawRad);
 
-      const bits = getTag36h11Bits(tag.id);
+      // Dashed white quiet-zone footprint.
+      ctx.strokeStyle = 'rgba(226, 232, 240, 0.55)';
+      ctx.lineWidth = Math.max(1.5, blackW * 0.03);
+      ctx.setLineDash([Math.max(4, blackW * 0.08), Math.max(3, blackW * 0.06)]);
+      ctx.strokeRect(-totalW / 2, -totalW / 2, totalW, totalW);
+      ctx.setLineDash([]);
+
+      // Solid placement badge for the exact black-square footprint.
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.96)';
+      ctx.strokeStyle = '#f5b441';
+      ctx.lineWidth = Math.max(2.5, blackW * 0.055);
+      ctx.fillRect(-blackW / 2, -blackW / 2, blackW, blackW);
+      ctx.strokeRect(-blackW / 2, -blackW / 2, blackW, blackW);
+
+      // Prominent golden TOP orientation arrow pointing along tag +Y (canvas -Y).
+      const arrowH = blackW * 0.22;
+      const arrowW = blackW * 0.34;
+      const arrowTop = -blackW * 0.44;
+      ctx.fillStyle = '#f5b441';
+      ctx.beginPath();
+      ctx.moveTo(0, arrowTop);
+      ctx.lineTo(-arrowW / 2, arrowTop + arrowH);
+      ctx.lineTo(arrowW / 2, arrowTop + arrowH);
+      ctx.closePath();
+      ctx.fill();
+
+      // Oriented Tag ID number right in the center.
+      const idFont = Math.max(14, Math.round(blackW * 0.38));
+      ctx.font = `800 ${idFont}px ui-monospace, SFMono-Regular, Menlo, monospace`;
       ctx.fillStyle = '#ffffff';
-      for (let r = 0; r < 6; r++) {
-        for (let c = 0; c < 6; c++) {
-          if (bits[r * 6 + c] === 1) {
-            ctx.fillRect(x0 + (c + 2) * cw, y0 + (r + 2) * ch, cw + 0.3, ch + 0.3);
-          }
-        }
-      }
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`#${tag.id}`, 0, blackW * 0.06);
+
+      // Physical black-square size in mm at bottom edge of badge.
+      const subFont = Math.max(10, Math.round(blackW * 0.17));
+      ctx.font = `700 ${subFont}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      ctx.fillStyle = '#fcd34d';
+      ctx.fillText(`${Math.round(tag.blackSizeM * 1000)}mm`, 0, blackW * 0.36);
+
+      ctx.restore();
     }
   }
 

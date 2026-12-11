@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { getTag36h11Bits, renderTag36h11ToRgba, TAG36H11_BLACK_CELLS, TAG36H11_TOTAL_CELLS } from '../src/board/apriltag36h11';
-import { computeTagDimensionSegments, getBoardPreset, getTagBoardCorners } from '../src/board/boardConfig';
+import { getBoardPreset, getTagBoardCorners, computeTagDimensionSegments } from '../src/board/boardConfig';
 import { buildPrintableHtml, buildScanCoasterHtml } from '../src/board/printableSheet';
+import {
+  deleteTerrainPiece,
+  deleteUnitAsset,
+  renameTerrainPiece,
+  renameUnitAsset,
+} from '../src/data/modelLibrary';
 import { mergeSiteStates } from '../src/net/p2pRoom';
 import { BinaryMaskFrame, localizeMinisFromMasks } from '../src/pose/miniLocalizer';
 import { parseGlbToBoardObject } from '../src/render/models';
@@ -660,5 +666,95 @@ describe('360-degree fiducial orbit 3D scanner', () => {
       expect(shortSide).toBeLessThanOrEqual(195);
       expect(longSide).toBeLessThanOrEqual(255);
     }
+  });
+});
+
+describe('Model library rename, delete, and GLB orphan cleanup', () => {
+  it('renames and deletes unit and terrain models while tracking orphaned GLB hashes', () => {
+    const state: SiteState = {
+      siteId: 'site-1',
+      siteName: 'Table 1',
+      colorHex: '#3b82f6',
+      boardPresetId: 'strike-force-1tag-slam',
+      assets: [
+        {
+          id: 'a1',
+          name: 'Scanned Mini 1',
+          faction: 'Camera Scan',
+          baseId: 'round-32',
+          heightM: 0.04,
+          colorHex: '#3b82f6',
+          silhouette: 'custom-glb',
+          glbHash: 'hash-mini-1',
+        },
+        {
+          id: 'a2',
+          name: 'Shared Scan Copy',
+          faction: 'Camera Scan',
+          baseId: 'round-32',
+          heightM: 0.04,
+          colorHex: '#3b82f6',
+          silhouette: 'custom-glb',
+          glbHash: 'hash-shared',
+        },
+      ],
+      units: [
+        {
+          id: 'u1',
+          siteId: 'site-1',
+          assetId: 'a1',
+          label: 'Scanned Mini 1',
+          xM: 0.1,
+          yM: 0.1,
+          zM: 0,
+          yawRad: 0,
+          baseId: 'round-32',
+          heightM: 0.04,
+          colorHex: '#3b82f6',
+          silhouette: 'custom-glb',
+          glbHash: 'hash-mini-1',
+          confidence: 1,
+        },
+      ],
+      terrain: [
+        {
+          id: 't1',
+          siteId: 'site-1',
+          name: 'Scanned Ruin 1',
+          xM: 0.2,
+          yM: 0.2,
+          zM: 0,
+          yawRad: 0,
+          widthM: 0.12,
+          depthM: 0.1,
+          heightM: 0.11,
+          glbHash: 'hash-shared',
+          kind: 'custom-glb',
+          supportPlanes: [],
+        },
+      ],
+      updatedAt: 1,
+    };
+
+    expect(renameUnitAsset(state, 'a1', 'Captain Titus')).toBe(true);
+    expect(state.assets[0].name).toBe('Captain Titus');
+    expect(state.units[0].label).toBe('Captain Titus');
+
+    // Deleting a1 removes placed instance u1 and returns orphaned hash-mini-1.
+    const del1 = deleteUnitAsset(state, 'a1');
+    expect(del1.removed).toBe(true);
+    expect(del1.orphanedGlbHash).toBe('hash-mini-1');
+    expect(state.units.length).toBe(0);
+
+    // Deleting terrain t1 does NOT orphan hash-shared while asset a2 still uses it!
+    expect(renameTerrainPiece(state, 't1', 'Gothic Corner')).toBe(true);
+    expect(state.terrain[0].name).toBe('Gothic Corner');
+    const delT = deleteTerrainPiece(state, 't1');
+    expect(delT.removed).toBe(true);
+    expect(delT.orphanedGlbHash).toBeUndefined();
+
+    // Once a2 is also deleted, hash-shared becomes orphaned and safe to reclaim.
+    const del2 = deleteUnitAsset(state, 'a2');
+    expect(del2.orphanedGlbHash).toBe('hash-shared');
   });
 });

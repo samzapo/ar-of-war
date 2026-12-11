@@ -199,6 +199,21 @@ export class ArTabletopRenderer {
     this.rebuildSceneObjects();
   }
 
+  getRegisteredGlb(hash: string): THREE.Group | null {
+    return this.glbCache.get(hash) ?? null;
+  }
+
+  unregisterGlbBlob(hash: string): void {
+    const grp = this.glbCache.get(hash);
+    if (!grp) return;
+    grp.traverse((obj) => {
+      const m = obj as THREE.Mesh;
+      if (m.isMesh) m.geometry?.dispose();
+    });
+    this.glbCache.delete(hash);
+    this.rebuildSceneObjects();
+  }
+
   updateSites(sites: SiteState[]): void {
     this.latestSites = sites;
     this.rebuildSceneObjects();

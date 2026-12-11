@@ -75,13 +75,35 @@
         </div>
       </div>
 
+      <!-- Interactive 3D Model Viewer / Editor Modal -->
+      <div id="model-viewer-modal" class="modal-backdrop hidden">
+        <div class="modal-card">
+          <div class="modal-header">
+            <strong id="viewer-title">Model Preview</strong>
+            <button id="btn-viewer-close" class="icon-btn" aria-label="Close preview">&times;</button>
+          </div>
+          <div id="viewer-canvas-wrap"></div>
+          <div id="viewer-meta" class="hint"></div>
+          <div id="viewer-progress" class="viewer-progress hidden"></div>
+          <div class="row">
+            <input id="input-viewer-name" type="text" placeholder="Model name" />
+            <button id="btn-viewer-rename" class="btn btn-primary" style="flex:0 0 auto;">Rename</button>
+          </div>
+          <div class="row">
+            <button id="btn-viewer-index" class="btn btn-secondary">Index DINOv2</button>
+            <button id="btn-viewer-download" class="btn btn-secondary hidden">Download .GLB</button>
+            <button id="btn-viewer-delete" class="btn btn-danger">Delete Model</button>
+          </div>
+        </div>
+      </div>
+
       <!-- Collapsible tactical control drawer -->
       <aside id="drawer" class="drawer-open">
         <div class="drawer-header">
           <div class="tabs">
             <button class="tab tab-active" data-tab="room">P2P Room</button>
             <button class="tab" data-tab="board">Board & AR</button>
-            <button class="tab" data-tab="army">Army & Terrain</button>
+            <button class="tab" data-tab="army">Models</button>
             <button class="tab" data-tab="compute">Scan & GPU</button>
           </div>
           <button id="btn-close-drawer" class="icon-btn" aria-label="Close drawer">&times;</button>
@@ -201,33 +223,27 @@
             </div>
           </section>
 
-          <!-- TAB 3: ARMY & TERRAIN -->
+          <!-- TAB 3: MODELS (UNITS & TERRAIN LIBRARY) -->
           <section id="tab-army" class="tab-panel">
             <div class="card">
-              <h3>Quick Tabletop Setup</h3>
+              <h3>Scan or Import New Model</h3>
               <div class="row">
-                <button id="btn-load-sample" class="btn btn-primary">Load Sample 40k Skirmish</button>
-                <button id="btn-clear-local" class="btn btn-danger">Clear My Site</button>
-              </div>
-              <p class="hint">In <strong>Place Unit</strong> or <strong>Place Terrain</strong> mode, tap anywhere on the mat or 2nd-story ruin floor.</p>
-            </div>
-
-            <div class="card">
-              <h3>Active Unit Asset</h3>
-              <label class="field">
-                <span>Unit to Place / Scan Library</span>
-                <select id="select-active-asset"></select>
-              </label>
-              <div class="row">
-                <button id="btn-scan-mini" class="btn btn-primary">Scan Mini (Camera)</button>
+                <button id="btn-scan-mini" class="btn btn-primary">Scan Mini</button>
                 <label class="btn btn-secondary file-btn">
-                  Import .GLB
+                  Import Mini .GLB
                   <input id="input-import-mini-glb" type="file" accept=".glb,.gltf" hidden />
                 </label>
               </div>
               <div class="row">
-                <button id="btn-index-templates" class="btn btn-secondary">Index DINOv2 Views</button>
+                <button id="btn-scan-terrain" class="btn btn-primary">Scan Terrain</button>
+                <label class="btn btn-secondary file-btn">
+                  Import Terrain .GLB
+                  <input id="input-import-terrain-glb" type="file" accept=".glb,.gltf" hidden />
+                </label>
+              </div>
+              <div class="row">
                 <button id="btn-print-mini-coaster" class="btn btn-secondary">Print Mini Coaster</button>
+                <button id="btn-print-terrain-coaster" class="btn btn-secondary">Print Terrain Coaster</button>
               </div>
               <label class="field">
                 <span>Base Size for Scanned / Imported Mini</span>
@@ -236,7 +252,21 @@
             </div>
 
             <div class="card">
-              <h3>Local Static Terrain (Never Moves)</h3>
+              <h3>Unit Model Library (<span id="asset-count">0</span>)</h3>
+              <p id="index-inline-status" class="hint">Tap View to inspect in 3D, Rename, Index DINOv2 views, or Delete old scans.</p>
+              <label class="field">
+                <span>Active Unit for "Place Unit"</span>
+                <select id="select-active-asset"></select>
+              </label>
+              <div class="row">
+                <button id="btn-index-templates" class="btn btn-secondary">Index Active Unit (DINOv2)</button>
+                <button id="btn-view-active-asset" class="btn btn-secondary">3D View</button>
+              </div>
+              <ul id="asset-library-list" class="model-list"></ul>
+            </div>
+
+            <div class="card">
+              <h3>Terrain Library (<span id="terrain-count">0</span>)</h3>
               <div class="row">
                 <select id="select-terrain-kind">
                   <option value="ruin-2story">2-Story Gothic Ruin (6x5x5.5")</option>
@@ -246,18 +276,15 @@
                 </select>
                 <button id="btn-tool-terrain" class="btn btn-secondary">Tap to Place</button>
               </div>
-              <div class="row" style="margin-top:8px;">
-                <button id="btn-scan-terrain" class="btn btn-primary">Scan Terrain (Camera)</button>
-                <label class="btn btn-secondary file-btn">
-                  Import .GLB
-                  <input id="input-import-terrain-glb" type="file" accept=".glb,.gltf" hidden />
-                </label>
-              </div>
-              <button id="btn-print-terrain-coaster" class="btn btn-secondary">Print 360° Terrain Coaster (Optional)</button>
+              <ul id="terrain-library-list" class="model-list"></ul>
             </div>
 
             <div class="card">
-              <h3>My Local Units (<span id="unit-count">0</span>)</h3>
+              <h3>Placed Units on Board (<span id="unit-count">0</span>)</h3>
+              <div class="row">
+                <button id="btn-load-sample" class="btn btn-secondary">Load Sample 40k</button>
+                <button id="btn-clear-local" class="btn btn-danger">Clear Board</button>
+              </div>
               <ul id="unit-list" class="item-list"></ul>
             </div>
           </section>

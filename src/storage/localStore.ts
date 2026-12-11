@@ -72,6 +72,18 @@ export async function loadGlbBlob(hash: string): Promise<ArrayBuffer | null> {
   return value;
 }
 
+export async function deleteGlbBlob(hash: string): Promise<void> {
+  if (typeof indexedDB === 'undefined') return;
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_BLOBS, 'readwrite');
+    tx.objectStore(STORE_BLOBS).delete(hash);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  db.close();
+}
+
 export async function listGlbHashes(): Promise<string[]> {
   if (typeof indexedDB === 'undefined') return [];
   const db = await openDb();

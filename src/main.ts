@@ -2,10 +2,17 @@ import './styles.css';
 import { BOARD_PRESETS, getBoardPreset, getTagBoardCorners } from './board/boardConfig';
 import { openPrintableCalibrationSheet, openPrintableScanCoaster } from './board/printableSheet';
 import { buildSampleSkirmish, createDefaultArmyCatalog } from './data/defaultCatalog';
+import {
+  deleteTerrainPiece,
+  deleteUnitAsset,
+  renameTerrainPiece,
+  renameUnitAsset,
+} from './data/modelLibrary';
 import { mergeSiteStates, P2pBattleRoom, parseTurnConfigJson, PeerPresence, PeerRole } from './net/p2pRoom';
 import { DinoV2Matcher } from './pose/dinov2Matcher';
 import { executeLocalizationJob } from './pose/miniLocalizer';
 import { ArTabletopRenderer, LocalRenderStyle, ViewMode } from './render/arScene';
+import { ModelPreviewViewer } from './render/modelViewer';
 import { computeProceduralSupportPlanes, parseGlbToBoardObject } from './render/models';
 import {
   getScanCoasterTags,
@@ -15,6 +22,7 @@ import {
   ScanVolume,
 } from './scan/orbitScanner';
 import {
+  deleteGlbBlob,
   listGlbHashes,
   loadGlbBlob,
   loadLocalSiteState,
@@ -87,6 +95,15 @@ function randomFactionColor(): string {
   return palette[Math.floor(Math.random() * palette.length)];
 }
 
+function escapeHtml(s: string): string {
+  return s
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
 /**
  * Computes exact viewport intrinsics corresponding to a `<video>` displayed with CSS `object-fit: cover`.
  */
@@ -131,7 +148,11 @@ class ArOfWarApp {
 
   private localState: SiteState;
   private renderer: ArTabletopRenderer;
+  private readonly modelViewer = new ModelPreviewViewer(el<HTMLDivElement>('viewer-canvas-wrap'));
   private p2p: P2pBattleRoom;
+
+  private viewerTarget: { kind: 'unit'; id: string } | { kind: 'terrain'; id: string } | null = null;
+  private indexingAsset = false;
 
   private viewMode: ViewMode = 'orbit';
   private peerRole: PeerRole = 'player';
@@ -379,7 +400,8 @@ class ArOfWarApp {
       this.localState.units = [];
       this.localState.terrain = [];
       void this.commitLocalState();
-      this.toast('Cleared local site terrain and units.');
+      this.syncUiFromState();
+      this.toast('Cleared board units and terrain.');
     });
 
     el<HTMLInputElement>('input-import-mini-glb').addEventListener('change', (ev) => {
@@ -406,7 +428,28 @@ class ArOfWarApp {
     });
     el<HTMLButtonElement>('btn-scan-cancel').addEventListener('click', () => this.closeOrbitScanner());
 
-    el<HTMLButtonElement>('btn-index-templates').addEventListener('click', () => void this.indexActiveAssetTemplates());
+    el<HTMLButtonElement>('btn-index-templates').addEventListener('click', () => {
+      const id = el<HTMLSelectElement>('select-active-asset').value;
+      if (id) void this.indexAssetTemplates(id);
+    });
+    el<HTMLButtonElement>('btn-view-active-asset').addEventListener('click', () => {
+      const id = el<HTMLSelectElement>('select-active-asset').value;
+      if (id) this.openModelViewer({ kind: 'unit', id });
+    });
+
+    // Interactive 3D Model Viewer modal controls.
+    el<HTMLButtonElement>('btn-viewer-close').addEventListener('click', () => this.closeModelViewer());
+    el<HTMLDivElement>('model-viewer-modal').addEventListener('click', (ev) => {
+      if (ev.target === el<HTMLDivElement>('model-viewer-modal')) this.closeModelViewer();
+    });
+    el<HTMLButtonElement>('btn-viewer-rename').addEventListener('click', () => void this.handleViewerRename());
+    el<HTMLButtonElement>('btn-viewer-index').addEventListener('click', () => {
+      if (this.viewerTarget?.kind === 'unit') {
+        void this.indexAssetTemplates(this.viewerTarget.id);
+      }
+    });
+    el<HTMLButtonElement>('btn-viewer-download').addEventListener('click', () => void this.handleViewerDownload());
+    el<HTMLButtonElement>('btn-viewer-delete').addEventListener('click', () => void this.handleViewerDelete());
 
     // Bottom quick tools.
     el<HTMLButtonElement>('btn-tool-measure').addEventListener('click', () => this.toggleTool('measure'));
@@ -440,6 +483,9 @@ class ArOfWarApp {
     this.renderer.resize(w, h);
     this.tagCanvas.width = w;
     this.tagCanvas.height = h;
+    if (this.viewerTarget) {
+      this.modelViewer.resize();
+    }
   }
 
   private async setViewMode(mode: ViewMode): Promise<boolean> {
@@ -830,14 +876,43 @@ class ArOfWarApp {
     }
   }
 
-  private async indexActiveAssetTemplates(): Promise<void> {
-    const assetId = el<HTMLSelectElement>('select-active-asset').value;
+  private async indexAssetTemplates(assetId: string): Promise<void> {
+    if (this.indexingAsset) {
+      this.toast('DINOv2 indexing already in progress...');
+      return;
+    }
     const asset = this.localState.assets.find((a) => a.id === assetId);
-    if (!asset) return;
+    if (!asset) {
+      this.toast('No unit asset selected to index.');
+      return;
+    }
 
-    this.toast(`Indexing 24 canonical views for ${asset.name} with DINOv2-ViT-S...`);
+    this.indexingAsset = true;
+    const activeBtn = el<HTMLButtonElement>('btn-index-templates');
+    const viewerBtn = el<HTMLButtonElement>('btn-viewer-index');
+    const inlineStatus = el<HTMLParagraphElement>('index-inline-status');
+    const viewerProg = el<HTMLDivElement>('viewer-progress');
+
+    const reportProgress = (msg: string) => {
+      this.toast(msg);
+      inlineStatus.textContent = msg;
+      if (this.viewerTarget?.kind === 'unit' && this.viewerTarget.id === assetId) {
+        viewerProg.textContent = msg;
+        viewerProg.classList.remove('hidden');
+      }
+    };
+
+    activeBtn.disabled = true;
+    viewerBtn.disabled = true;
+    activeBtn.textContent = 'Indexing...';
+    reportProgress(`Starting DINOv2-ViT-S indexing for "${asset.name}"...`);
+
     try {
-      await this.dinoMatcher.ensureLoaded((m) => this.log(m));
+      await this.dinoMatcher.ensureLoaded((m) => {
+        reportProgress(m);
+        this.log(m);
+      });
+
       const previewUnit: PlacedUnit = {
         id: 'preview',
         siteId: this.siteId,
@@ -854,23 +929,180 @@ class ArOfWarApp {
         glbHash: asset.glbHash,
         confidence: 1,
       };
-      const views = this.renderer.renderAssetTemplateViews(previewUnit, [28, 58], 12, 160);
+
+      reportProgress(`Rendering 16 canonical angles for "${asset.name}"...`);
+      await new Promise((r) => setTimeout(r, 20));
+      const views = this.renderer.renderAssetTemplateViews(previewUnit, [28, 56], 8, 160);
       const templates = [];
-      for (const v of views) {
-        const embedding = await this.dinoMatcher.embedCanvas(v.canvas);
+      for (let i = 0; i < views.length; i++) {
+        reportProgress(`Embedding DINOv2 view ${i + 1}/${views.length} for "${asset.name}"...`);
+        await new Promise((r) => setTimeout(r, 0));
+        const embedding = await this.dinoMatcher.embedCanvas(views[i].canvas);
         templates.push({
-          elevationDeg: v.elevationDeg,
-          yawRad: v.yawRad,
+          elevationDeg: views[i].elevationDeg,
+          yawRad: views[i].yawRad,
           embedding,
         });
       }
+
       asset.templates = templates;
       await this.commitLocalState();
-      this.log(`Indexed ${templates.length} DINOv2 template views for ${asset.name}.`);
-      this.toast(`Indexed ${templates.length} DINOv2 templates for ${asset.name}!`);
+      this.syncUiFromState();
+      if (this.viewerTarget?.kind === 'unit' && this.viewerTarget.id === assetId) {
+        this.openModelViewer(this.viewerTarget);
+      }
+
+      const doneMsg = `Indexed ${templates.length} DINOv2 views for "${asset.name}" (${this.dinoMatcher.activeBackend.toUpperCase()})!`;
+      reportProgress(doneMsg);
+      this.log(doneMsg);
     } catch (err) {
-      this.toast(`Template indexing failed: ${err instanceof Error ? err.message : String(err)}`);
+      const errMsg = `DINOv2 indexing failed: ${err instanceof Error ? err.message : String(err)}`;
+      reportProgress(errMsg);
+      this.log(errMsg);
+    } finally {
+      this.indexingAsset = false;
+      activeBtn.disabled = false;
+      viewerBtn.disabled = false;
+      activeBtn.textContent = 'Index Active Unit (DINOv2)';
     }
+  }
+
+  private openModelViewer(target: { kind: 'unit'; id: string } | { kind: 'terrain'; id: string }): void {
+    const modal = el<HTMLDivElement>('model-viewer-modal');
+    const titleEl = el<HTMLElement>('viewer-title');
+    const metaEl = el<HTMLDivElement>('viewer-meta');
+    const nameInput = el<HTMLInputElement>('input-viewer-name');
+    const indexBtn = el<HTMLButtonElement>('btn-viewer-index');
+    const dlBtn = el<HTMLButtonElement>('btn-viewer-download');
+    const progEl = el<HTMLDivElement>('viewer-progress');
+    progEl.classList.add('hidden');
+
+    if (target.kind === 'unit') {
+      const asset = this.localState.assets.find((a) => a.id === target.id);
+      if (!asset) return;
+      this.viewerTarget = target;
+      modal.classList.remove('hidden');
+      const glb = asset.glbHash ? this.renderer.getRegisteredGlb(asset.glbHash) : null;
+      const dims = this.modelViewer.showUnitAsset(asset, glb);
+      const base = getBaseSpec(asset.baseId);
+      titleEl.textContent = `Unit Model · ${asset.name}`;
+      nameInput.value = asset.name;
+      metaEl.textContent =
+        `${base.label} · ${(dims[0] * 1000).toFixed(0)}×${(dims[1] * 1000).toFixed(0)}×${(dims[2] * 1000).toFixed(0)} mm · ` +
+        (asset.templates?.length ? `${asset.templates.length} DINOv2 views indexed` : 'Not DINOv2 indexed yet');
+      indexBtn.classList.remove('hidden');
+      dlBtn.classList.toggle('hidden', !asset.glbHash);
+    } else {
+      const piece = this.localState.terrain.find((t) => t.id === target.id);
+      if (!piece) return;
+      this.viewerTarget = target;
+      modal.classList.remove('hidden');
+      const glb = piece.glbHash ? this.renderer.getRegisteredGlb(piece.glbHash) : null;
+      const dims = this.modelViewer.showTerrainPiece(piece, this.localState.colorHex, glb);
+      titleEl.textContent = `Terrain Model · ${piece.name}`;
+      nameInput.value = piece.name;
+      metaEl.textContent =
+        `${(dims[0] * 1000).toFixed(0)}×${(dims[1] * 1000).toFixed(0)}×${(dims[2] * 1000).toFixed(0)} mm · ` +
+        `${piece.supportPlanes.length} elevated support floor${piece.supportPlanes.length === 1 ? '' : 's'}`;
+      indexBtn.classList.add('hidden');
+      dlBtn.classList.toggle('hidden', !piece.glbHash);
+    }
+  }
+
+  private closeModelViewer(): void {
+    this.modelViewer.stop();
+    this.viewerTarget = null;
+    el<HTMLDivElement>('model-viewer-modal').classList.add('hidden');
+  }
+
+  private async handleViewerRename(): Promise<void> {
+    if (!this.viewerTarget) return;
+    const newName = el<HTMLInputElement>('input-viewer-name').value.trim();
+    if (!newName) return;
+
+    if (this.viewerTarget.kind === 'unit') {
+      renameUnitAsset(this.localState, this.viewerTarget.id, newName);
+    } else {
+      renameTerrainPiece(this.localState, this.viewerTarget.id, newName);
+    }
+    await this.commitLocalState();
+    this.syncUiFromState();
+    el<HTMLElement>('viewer-title').textContent = `${this.viewerTarget.kind === 'unit' ? 'Unit' : 'Terrain'} Model · ${newName}`;
+    this.toast(`Renamed to "${newName}".`);
+  }
+
+  private async handleViewerDownload(): Promise<void> {
+    if (!this.viewerTarget) return;
+    const hash =
+      this.viewerTarget.kind === 'unit'
+        ? this.localState.assets.find((a) => a.id === this.viewerTarget!.id)?.glbHash
+        : this.localState.terrain.find((t) => t.id === this.viewerTarget!.id)?.glbHash;
+    const name =
+      this.viewerTarget.kind === 'unit'
+        ? this.localState.assets.find((a) => a.id === this.viewerTarget!.id)?.name
+        : this.localState.terrain.find((t) => t.id === this.viewerTarget!.id)?.name;
+    if (!hash) return;
+    const buf = await loadGlbBlob(hash);
+    if (!buf) {
+      this.toast('3D .GLB data not found in local storage.');
+      return;
+    }
+    const blob = new Blob([buf], { type: 'model/gltf-binary' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${(name ?? 'model').toLowerCase().replace(/[^a-z0-9-_]+/g, '-')}.glb`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
+
+  private async handleViewerDelete(): Promise<void> {
+    if (!this.viewerTarget) return;
+    const target = this.viewerTarget;
+    this.closeModelViewer();
+    if (target.kind === 'unit') {
+      await this.deleteUnitModel(target.id);
+    } else {
+      await this.deleteTerrainModel(target.id);
+    }
+  }
+
+  private async renameModelPrompt(kind: 'unit' | 'terrain', id: string, currentName: string): Promise<void> {
+    const next = window.prompt(`Rename ${kind} model:`, currentName);
+    if (!next || !next.trim() || next.trim() === currentName) return;
+    if (kind === 'unit') renameUnitAsset(this.localState, id, next.trim());
+    else renameTerrainPiece(this.localState, id, next.trim());
+    await this.commitLocalState();
+    this.syncUiFromState();
+    this.toast(`Renamed to "${next.trim()}".`);
+  }
+
+  private async deleteUnitModel(assetId: string): Promise<void> {
+    const target = this.localState.assets.find((a) => a.id === assetId);
+    const { removed, orphanedGlbHash } = deleteUnitAsset(this.localState, assetId);
+    if (!removed) return;
+    if (orphanedGlbHash) {
+      await deleteGlbBlob(orphanedGlbHash);
+      this.knownGlbHashes.delete(orphanedGlbHash);
+      this.renderer.unregisterGlbBlob(orphanedGlbHash);
+    }
+    await this.commitLocalState();
+    this.syncUiFromState();
+    this.toast(`Deleted unit model "${target?.name ?? assetId}".`);
+  }
+
+  private async deleteTerrainModel(terrainId: string): Promise<void> {
+    const target = this.localState.terrain.find((t) => t.id === terrainId);
+    const { removed, orphanedGlbHash } = deleteTerrainPiece(this.localState, terrainId);
+    if (!removed) return;
+    if (orphanedGlbHash) {
+      await deleteGlbBlob(orphanedGlbHash);
+      this.knownGlbHashes.delete(orphanedGlbHash);
+      this.renderer.unregisterGlbBlob(orphanedGlbHash);
+    }
+    await this.commitLocalState();
+    this.syncUiFromState();
+    this.toast(`Deleted terrain "${target?.name ?? terrainId}".`);
   }
 
   private async importMiniGlb(file: File): Promise<void> {
@@ -945,6 +1177,7 @@ class ArOfWarApp {
 
     this.localState.terrain.push(piece);
     await this.commitLocalState();
+    this.syncUiFromState();
     this.log(`Imported terrain GLB "${piece.name}" (${shiftedPlanes.length} elevated support floors detected).`);
     this.toast(`Imported terrain "${piece.name}" (${shiftedPlanes.length} elevated floors).`);
   }
@@ -1246,6 +1479,7 @@ class ArOfWarApp {
         };
         this.localState.terrain.push(piece);
         await this.commitLocalState();
+        this.syncUiFromState();
         this.log(
           `Scanned terrain "${rawName}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, ${result.meshData.triangleCount} tris, ${shiftedPlanes.length} elevated floors).`,
         );
@@ -1320,6 +1554,10 @@ class ArOfWarApp {
     if (this.activeTool === 'place-unit') {
       const assetId = el<HTMLSelectElement>('select-active-asset').value;
       const asset = this.localState.assets.find((a) => a.id === assetId) ?? this.localState.assets[0];
+      if (!asset) {
+        this.toast('No unit models in library — Scan or Import a model first.');
+        return;
+      }
       const unit: PlacedUnit = {
         id: `${this.siteId}-u-${Date.now()}`,
         siteId: this.siteId,
@@ -1385,6 +1623,7 @@ class ArOfWarApp {
       };
       this.localState.terrain.push(piece);
       void this.commitLocalState();
+      this.syncUiFromState();
       this.toggleTool('none');
       this.toast(`Placed static ${piece.name} (${piece.supportPlanes.length} elevated support surfaces).`);
     }
@@ -1396,6 +1635,7 @@ class ArOfWarApp {
     this.localState.terrain = sample.terrain;
     this.localState.units = sample.units;
     void this.commitLocalState();
+    this.syncUiFromState();
     if (notify) this.toast('Loaded sample Warhammer 40k ruins & squad.');
   }
 
@@ -1497,6 +1737,7 @@ class ArOfWarApp {
     el<HTMLParagraphElement>('board-preset-desc').textContent = getBoardPreset(this.localState.boardPresetId).description;
 
     const assetSel = el<HTMLSelectElement>('select-active-asset');
+    const prevSelected = assetSel.value;
     assetSel.innerHTML = '';
     for (const a of this.localState.assets) {
       const opt = document.createElement('option');
@@ -1505,7 +1746,110 @@ class ArOfWarApp {
       opt.textContent = `${a.name}${tmplBadge}`;
       assetSel.appendChild(opt);
     }
+    if (prevSelected && this.localState.assets.some((a) => a.id === prevSelected)) {
+      assetSel.value = prevSelected;
+    }
+
+    this.renderModelLibrary();
     this.renderUnitList();
+  }
+
+  private renderModelLibrary(): void {
+    // 1. Unit Model Library (View, Rename, Index DINOv2, Delete).
+    const assetList = el<HTMLUListElement>('asset-library-list');
+    el<HTMLElement>('asset-count').textContent = String(this.localState.assets.length);
+    assetList.innerHTML = '';
+
+    if (this.localState.assets.length === 0) {
+      assetList.innerHTML = '<li class="model-item"><span class="model-item-meta">No unit models yet — Scan or Import a .GLB above.</span></li>';
+    } else {
+      for (const a of this.localState.assets) {
+        const li = document.createElement('li');
+        li.className = 'model-item';
+        const base = getBaseSpec(a.baseId);
+        const idxBadge = a.templates?.length ? `${a.templates.length} DINOv2 views` : 'Not indexed';
+        const tagText = a.glbHash ? '3D Scan' : 'Built-in';
+
+        const head = document.createElement('div');
+        head.className = 'model-item-head';
+        head.innerHTML = `<span><span class="swatch" style="background:${a.colorHex}"></span><strong>${escapeHtml(a.name)}</strong></span><span class="model-item-meta">${tagText}</span>`;
+
+        const meta = document.createElement('div');
+        meta.className = 'model-item-meta';
+        meta.textContent = `${base.label.split(' ')[0]} base · ${Math.round(a.heightM * 1000)} mm tall · ${idxBadge}`;
+
+        const actions = document.createElement('div');
+        actions.className = 'model-item-actions';
+
+        const viewBtn = document.createElement('button');
+        viewBtn.className = 'btn btn-secondary';
+        viewBtn.textContent = 'View';
+        viewBtn.addEventListener('click', () => this.openModelViewer({ kind: 'unit', id: a.id }));
+
+        const renBtn = document.createElement('button');
+        renBtn.className = 'btn btn-secondary';
+        renBtn.textContent = 'Rename';
+        renBtn.addEventListener('click', () => void this.renameModelPrompt('unit', a.id, a.name));
+
+        const idxBtn = document.createElement('button');
+        idxBtn.className = 'btn btn-secondary';
+        idxBtn.textContent = a.templates?.length ? 'Re-Index' : 'Index';
+        idxBtn.addEventListener('click', () => void this.indexAssetTemplates(a.id));
+
+        const delBtn = document.createElement('button');
+        delBtn.className = 'btn btn-danger';
+        delBtn.textContent = 'Delete';
+        delBtn.addEventListener('click', () => void this.deleteUnitModel(a.id));
+
+        actions.append(viewBtn, renBtn, idxBtn, delBtn);
+        li.append(head, meta, actions);
+        assetList.appendChild(li);
+      }
+    }
+
+    // 2. Terrain Library (View, Rename, Delete).
+    const terrainList = el<HTMLUListElement>('terrain-library-list');
+    el<HTMLElement>('terrain-count').textContent = String(this.localState.terrain.length);
+    terrainList.innerHTML = '';
+
+    if (this.localState.terrain.length === 0) {
+      terrainList.innerHTML = '<li class="model-item"><span class="model-item-meta">No local terrain placed yet.</span></li>';
+    } else {
+      for (const t of this.localState.terrain) {
+        const li = document.createElement('li');
+        li.className = 'model-item';
+
+        const head = document.createElement('div');
+        head.className = 'model-item-head';
+        head.innerHTML = `<strong>${escapeHtml(t.name)}</strong><span class="model-item-meta">${t.glbHash ? '3D Scan' : t.kind}</span>`;
+
+        const meta = document.createElement('div');
+        meta.className = 'model-item-meta';
+        meta.textContent = `${Math.round(t.widthM * 1000)}×${Math.round(t.depthM * 1000)}×${Math.round(t.heightM * 1000)} mm · ${t.supportPlanes.length} elevated floor${t.supportPlanes.length === 1 ? '' : 's'}`;
+
+        const actions = document.createElement('div');
+        actions.className = 'model-item-actions';
+
+        const viewBtn = document.createElement('button');
+        viewBtn.className = 'btn btn-secondary';
+        viewBtn.textContent = 'View';
+        viewBtn.addEventListener('click', () => this.openModelViewer({ kind: 'terrain', id: t.id }));
+
+        const renBtn = document.createElement('button');
+        renBtn.className = 'btn btn-secondary';
+        renBtn.textContent = 'Rename';
+        renBtn.addEventListener('click', () => void this.renameModelPrompt('terrain', t.id, t.name));
+
+        const delBtn = document.createElement('button');
+        delBtn.className = 'btn btn-danger';
+        delBtn.textContent = 'Delete';
+        delBtn.addEventListener('click', () => void this.deleteTerrainModel(t.id));
+
+        actions.append(viewBtn, renBtn, delBtn);
+        li.append(head, meta, actions);
+        terrainList.appendChild(li);
+      }
+    }
   }
 
   private renderUnitList(): void {

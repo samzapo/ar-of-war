@@ -38,32 +38,39 @@ export class DinoV2Matcher {
       const transformers = await import('@huggingface/transformers');
       const hasWebGpu = typeof navigator !== 'undefined' && 'gpu' in navigator;
 
-      const tryLoad = async (device: 'webgpu' | 'wasm') => {
-        onProgress?.(`Loading ${DINOV2_MODEL_ID} on ${device.toUpperCase()}...`);
+      const tryLoad = async (device: 'webgpu' | 'wasm', dtype: string) => {
+        onProgress?.(`Downloading ${DINOV2_MODEL_ID} (${dtype}, ${device.toUpperCase()})...`);
         const pipe = await (transformers.pipeline as unknown as (
           task: string,
           model: string,
           opts: Record<string, unknown>,
         ) => Promise<FeatureExtractorFn>)('image-feature-extraction', DINOV2_MODEL_ID, {
           device,
-          dtype: device === 'webgpu' ? 'fp16' : 'q8',
+          dtype,
+          progress_callback: (ev: { status?: string; progress?: number; file?: string }) => {
+            if (ev.status === 'progress' && typeof ev.progress === 'number') {
+              onProgress?.(`Downloading DINOv2 (${Math.round(ev.progress)}%)...`);
+            }
+          },
         });
         this.extractor = pipe;
         this.backend = device;
       };
 
       if (hasWebGpu) {
-        try {
-          await tryLoad('webgpu');
-          onProgress?.('DINOv2-ViT-S ready on WebGPU.');
-          return;
-        } catch (err) {
-          onProgress?.(`WebGPU fallback to WASM (${err instanceof Error ? err.message : String(err)})`);
+        for (const dtype of ['q4f16', 'fp16']) {
+          try {
+            await tryLoad('webgpu', dtype);
+            onProgress?.(`DINOv2-ViT-S ready on WebGPU (${dtype}).`);
+            return;
+          } catch (err) {
+            onProgress?.(`WebGPU ${dtype} fallback (${err instanceof Error ? err.message : String(err)})`);
+          }
         }
       }
 
-      await tryLoad('wasm');
-      onProgress?.('DINOv2-ViT-S ready on WASM.');
+      await tryLoad('wasm', 'q8');
+      onProgress?.('DINOv2-ViT-S ready on WASM (q8).');
     })();
 
     try {

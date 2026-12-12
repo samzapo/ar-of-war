@@ -1,5 +1,6 @@
 import './styles.css';
 import { BOARD_PRESETS, getBoardPreset, getTagBoardCorners } from './board/boardConfig';
+import { buildBoardTrueScalePdf } from './board/bannerPdf';
 import { openPrintableCalibrationSheet, openPrintableScanCoaster } from './board/printableSheet';
 import { buildSampleSkirmish, createDefaultArmyCatalog } from './data/defaultCatalog';
 import {
@@ -541,6 +542,18 @@ class ArOfWarApp {
 
     el<HTMLButtonElement>('btn-print-sheet').addEventListener('click', () => {
       openPrintableCalibrationSheet(getBoardPreset(this.localState.boardPresetId));
+    });
+    el<HTMLButtonElement>('btn-download-banner-pdf').addEventListener('click', () => {
+      const preset = getBoardPreset(this.localState.boardPresetId);
+      const pdfBytes = buildBoardTrueScalePdf(preset);
+      const blob = new Blob([pdfBytes.slice().buffer], { type: 'application/pdf' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `ar-of-war-${preset.id}-true-scale.pdf`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      this.toast(`Downloaded 100% scale PDF (${(preset.matWidthM / INCH_TO_M).toFixed(0)}" × ${(preset.matDepthM / INCH_TO_M).toFixed(0)}").`);
     });
 
     // AR camera & occlusion settings.

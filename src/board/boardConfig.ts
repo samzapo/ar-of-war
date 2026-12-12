@@ -187,6 +187,25 @@ const CLASSIC_46X70_TAGS: BoardTagSpec[] = [
   tagIn(15, 56.0, 44.5, 48, 'North-4 (56", 44.5")'),
 ];
 
+const BANNER_44X60_TAGS: BoardTagSpec[] = [
+  tagIn(0, 2.25, 2.25, 54, 'SW Corner (2.25", 2.25")'),
+  tagIn(1, 2.25, 15.0, 54, 'West-S (2.25", 15")'),
+  tagIn(2, 2.25, 29.0, 54, 'West-N (2.25", 29")'),
+  tagIn(3, 2.25, 41.75, 54, 'NW Corner (2.25", 41.75")'),
+  tagIn(4, 57.75, 2.25, 54, 'SE Corner (57.75", 2.25")'),
+  tagIn(5, 57.75, 15.0, 54, 'East-S (57.75", 15")'),
+  tagIn(6, 57.75, 29.0, 54, 'East-N (57.75", 29")'),
+  tagIn(7, 57.75, 41.75, 54, 'NE Corner (57.75", 41.75")'),
+  tagIn(8, 14.0, 2.25, 54, 'South-1 (14", 2.25")'),
+  tagIn(9, 24.5, 2.25, 54, 'South-2 (24.5", 2.25")'),
+  tagIn(10, 35.5, 2.25, 54, 'South-3 (35.5", 2.25")'),
+  tagIn(11, 46.0, 2.25, 54, 'South-4 (46", 2.25")'),
+  tagIn(12, 14.0, 41.75, 54, 'North-1 (14", 41.75")'),
+  tagIn(13, 24.5, 41.75, 54, 'North-2 (24.5", 41.75")'),
+  tagIn(14, 35.5, 41.75, 54, 'North-3 (35.5", 41.75")'),
+  tagIn(15, 46.0, 41.75, 54, 'North-4 (46", 41.75")'),
+];
+
 const DESK_TEST_TAGS: BoardTagSpec[] = [
   { id: 20, xM: 0.025, yM: 0.025, zM: 0, blackSizeM: 0.032, yawRad: 0, label: 'Desk-SW' },
   { id: 21, xM: 0.127, yM: 0.025, zM: 0, blackSizeM: 0.032, yawRad: 0, label: 'Desk-S' },
@@ -224,6 +243,20 @@ export const BOARD_PRESETS: Record<BoardPresetId, BoardPreset> = {
     playOffsetYM: 0,
     gridStepM: INCH_TO_M,
     tags: DESK_TEST_1TAG_SLAM,
+  },
+  'banner-44x60': {
+    id: 'banner-44x60',
+    name: '44x60" Strike Force Banner — 16 Perimeter Tags + SLAM',
+    description:
+      'Exact 60x44" Strike Force battlefield designed for a single 44x60" matte vinyl or fabric banner print with 16 built-in 54 mm perimeter tags (#0–#15).',
+    matWidthM: 60 * INCH_TO_M,
+    matDepthM: 44 * INCH_TO_M,
+    playWidthM: 60 * INCH_TO_M,
+    playDepthM: 44 * INCH_TO_M,
+    playOffsetXM: 0,
+    playOffsetYM: 0,
+    gridStepM: INCH_TO_M,
+    tags: BANNER_44X60_TAGS,
   },
   'strike-force-44x60': {
     id: 'strike-force-44x60',

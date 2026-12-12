@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { getTag36h11Bits, renderTag36h11ToRgba, TAG36H11_BLACK_CELLS, TAG36H11_TOTAL_CELLS } from '../src/board/apriltag36h11';
 import { getBoardPreset, getTagBoardCorners, computeTagDimensionSegments } from '../src/board/boardConfig';
+import { buildBoardTrueScalePdf } from '../src/board/bannerPdf';
 import { buildPrintableHtml, buildScanCoasterHtml } from '../src/board/printableSheet';
 import {
   deleteTerrainPiece,
@@ -2329,5 +2330,18 @@ describe('Background scan queue, pure-math support planes, and wake-lock lifecyc
     expect(res.units[0].yM).toBeCloseTo(0.3, 4);
     expect(res.units[1].xM).toBeCloseTo(0.78, 4);
     expect(res.units[1].yM).toBeCloseTo(0.56, 4);
+  });
+
+  it('builds a valid 100% scale 60x44 inch vector PDF for banner-44x60 with all 16 tags', () => {
+    const preset = getBoardPreset('banner-44x60');
+    expect(preset.tags.length).toBe(16);
+    const pdfBytes = buildBoardTrueScalePdf(preset);
+    const text = new TextDecoder().decode(pdfBytes);
+    expect(text.startsWith('%PDF-1.4\n')).toBe(true);
+    expect(text).toContain('/MediaBox [0 0 4320.000 3168.000]');
+    expect(text).toContain('%%EOF');
+    for (let id = 0; id < 16; id++) {
+      expect(text).toContain(`TAG #${id} \\(54mm\\)`);
+    }
   });
 });

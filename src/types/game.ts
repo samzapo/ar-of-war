@@ -4,6 +4,7 @@ export const MM_TO_M = 0.001;
 export type BoardPresetId =
   | 'strike-force-1tag-slam'
   | 'desk-test-1tag-slam'
+  | 'banner-44x60'
   | 'strike-force-44x60'
   | 'classic-46x70'
   | 'desk-test-letter';

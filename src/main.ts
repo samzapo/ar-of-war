@@ -1072,6 +1072,10 @@ class ArOfWarApp {
       this.toast('Switch to Live AR to sweep physical minis, or use Place Unit in Table View.');
       return;
     }
+    if (this.localState.units.length === 0) {
+      this.toast('No models placed on the board yet — scan or place a model first (Locate / Sync does not add/remove models).', 4800);
+      return;
+    }
 
     this.sweeping = true;
     try {
@@ -1089,6 +1093,7 @@ class ArOfWarApp {
         supportPlanes.push(...piece.supportPlanes);
       }
 
+      const existingSnapshot = this.localState.units.map((u) => ({ ...u }));
       const req: LocalizationRequest = {
         jobId: `job-${Date.now()}`,
         siteId: this.siteId,
@@ -1097,6 +1102,7 @@ class ArOfWarApp {
         baselineFrames: this.baselineFrames.slice(-12),
         sweepFrames,
         candidateAssets: this.localState.assets,
+        existingUnits: existingSnapshot,
         useDinov2: el<HTMLInputElement>('chk-use-dinov2').checked,
       };
 
@@ -1110,7 +1116,7 @@ class ArOfWarApp {
         this.log(`Sending localization job ${req.jobId} -> Desktop Compute Peer ${peer.siteName}`);
         result = await this.p2p.runRemoteCompute(req, peer.peerId);
       } else {
-        this.toast(`Localizing minis across ${sweepFrames.length} views...`);
+        this.toast(`Locating ${existingSnapshot.length} placed model${existingSnapshot.length === 1 ? '' : 's'} across ${sweepFrames.length} views...`);
         result = await executeLocalizationJob(
           req,
           this.dinoMatcher,
@@ -1119,42 +1125,64 @@ class ArOfWarApp {
         );
       }
 
+      // Strictly preserve board inventory: never allow localization to add, remove, or swap model types.
+      const updatesById = new Map(result.units.map((u) => [u.id, u]));
+      let relocatedCount = 0;
+      this.localState.units = this.localState.units.map((existing) => {
+        const updated = updatesById.get(existing.id);
+        if (!updated) return existing;
+        const moved =
+          Math.hypot(updated.xM - existing.xM, updated.yM - existing.yM, updated.zM - existing.zM) > 1e-4 ||
+          Math.abs(updated.yawRad - existing.yawRad) > 1e-3 ||
+          updated.confidence !== existing.confidence;
+        if (moved) relocatedCount++;
+        return {
+          ...existing,
+          xM: updated.xM,
+          yM: updated.yM,
+          zM: updated.zM,
+          yawRad: updated.yawRad,
+          confidence: updated.confidence,
+        };
+      });
+
+      const reportedMatched = result.diagnostics.matchedUnits ?? relocatedCount;
       this.debugRecorder.recordEvent(
         'sync_sweep',
-        `Sync Sweep found ${result.units.length} units in ${result.elapsedMs}ms`,
+        `Locate/Sync updated ${reportedMatched}/${this.localState.units.length} placed units in ${result.elapsedMs}ms`,
         {
           computeBackend: result.computeBackend,
           elapsedMs: result.elapsedMs,
           framesUsed: result.diagnostics.framesUsed,
           foregroundPixelsAvg: result.diagnostics.foregroundPixelsAvg,
           clustersFound: result.diagnostics.clustersFound,
+          matchedUnits: reportedMatched,
           dinov2Used: result.diagnostics.dinov2Used,
           searchBoundsM: result.diagnostics.searchBoundsM,
           baselineMatchedFrames: result.diagnostics.baselineMatchedFrames,
-          assetCount: this.localState.assets.length,
+          unitCount: this.localState.units.length,
         },
       );
 
-      if (result.units.length === 0) {
+      if (reportedMatched === 0) {
         this.log(
-          `Sync found 0 minis (avg ${result.diagnostics.foregroundPixelsAvg} fg px across ${result.diagnostics.framesUsed} views, baselineMatched=${result.diagnostics.baselineMatchedFrames ?? 0}) — kept existing board units.`,
+          `Locate/Sync found 0 matching clusters (clusters=${result.diagnostics.clustersFound}, avg ${result.diagnostics.foregroundPixelsAvg} fg px) — kept all ${this.localState.units.length} board units unchanged.`,
         );
         const hint =
           result.diagnostics.foregroundPixelsAvg < 80
             ? 'Low foreground pixels — tap 1. Baseline over empty table first or move closer.'
             : 'Pan slightly around the minis (~15-30 deg) while keeping them in view.';
-        this.toast(`0 minis localized (avg ${result.diagnostics.foregroundPixelsAvg} fg px). ${hint}`, 5200);
+        this.toast(`0 placed models relocated (avg ${result.diagnostics.foregroundPixelsAvg} fg px). ${hint}`, 5200);
         return;
       }
 
-      this.localState.units = result.units;
       this.clearSelectedPiece();
       await this.commitLocalState();
       this.syncUiFromState();
       this.log(
-        `Localized ${result.units.length} mini${result.units.length === 1 ? '' : 's'} via ${result.computeBackend} in ${result.elapsedMs}ms (DINOv2: ${result.diagnostics.dinov2Used}).`,
+        `Relocated ${reportedMatched}/${this.localState.units.length} placed unit(s) via ${result.computeBackend} in ${result.elapsedMs}ms (DINOv2: ${result.diagnostics.dinov2Used}).`,
       );
-      this.toast(`Localized ${result.units.length} mini${result.units.length === 1 ? '' : 's'} in ${result.elapsedMs}ms!`);
+      this.toast(`Updated position for ${reportedMatched} placed model${reportedMatched === 1 ? '' : 's'} in ${result.elapsedMs}ms!`);
     } catch (err) {
       this.log(`[Sync Error] ${err instanceof Error ? err.message : String(err)}`);
       this.toast(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);

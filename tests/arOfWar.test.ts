@@ -25,6 +25,7 @@ import {
   computeForegroundMaskFromRgba,
   computeSweepVisibleFloorBounds,
   localizeMinisFromMasks,
+  relocatePlacedUnits,
 } from '../src/pose/miniLocalizer';
 import { createUnitObject, parseGlbToBoardObject } from '../src/render/models';
 import {
@@ -50,6 +51,7 @@ import {
   PlacedUnit,
   SiteState,
   SupportPlane,
+  UnitAssetMeta,
 } from '../src/types/game';
 import { detectAprilTags36h11, DetectedAprilTag } from '../src/vision/apriltagDetector';
 import {
@@ -1934,5 +1936,124 @@ describe('Background scan queue, pure-math support planes, and wake-lock lifecyc
     expect(found.length).toBe(1);
     const errMm = Math.hypot(found[0].xM - miniGt.xM, found[0].yM - miniGt.yM) * 1000;
     expect(errMm).toBeLessThan(12.0);
+  });
+
+  it('relocates only existing placed units without ever adding, removing, or replacing models with defaults', () => {
+    const customAsset: UnitAssetMeta = {
+      id: 'scan-hash-custom',
+      name: 'My Scanned Dreadnought',
+      faction: 'Camera Scan',
+      baseId: 'round-60',
+      baseRotationDeg: 0,
+      heightM: 0.068,
+      footprintWidthM: 0.06,
+      footprintDepthM: 0.06,
+      colorHex: '#f97316',
+      silhouette: 'custom-glb',
+      glbHash: 'hash-custom-glb',
+    };
+    const scannedUnit: PlacedUnit = {
+      id: 'site-scanned-1',
+      siteId: 's1',
+      assetId: customAsset.id,
+      label: customAsset.name,
+      xM: 0.889,
+      yM: 0.584,
+      zM: 0,
+      yawRad: 0.2,
+      baseId: 'round-60',
+      heightM: 0.068,
+      footprintWidthM: 0.06,
+      footprintDepthM: 0.06,
+      colorHex: '#f97316',
+      silhouette: 'custom-glb',
+      glbHash: 'hash-custom-glb',
+      confidence: 1,
+    };
+
+    const assetMap = new Map<string, UnitAssetMeta>([
+      [customAsset.id, customAsset],
+      [
+        'intercessor-32',
+        {
+          id: 'intercessor-32',
+          name: 'Intercessor Marine (32mm)',
+          faction: 'Astartes',
+          baseId: 'round-32',
+          heightM: 0.038,
+          colorHex: '#3b82f6',
+          silhouette: 'marine',
+        },
+      ],
+    ]);
+
+    // 4 clusters found in sweep (e.g. physical Dreadnought near Tag #0 + 3 spurious clusters):
+    const detections = [
+      {
+        xM: 0.092,
+        yM: 0.148,
+        zM: 0,
+        estimatedDiameterM: 0.058,
+        estimatedHeightM: 0.066,
+        occupancyScore: 0.96,
+        supportPlaneId: 'floor-0',
+      },
+      {
+        xM: 0.35,
+        yM: 0.22,
+        zM: 0,
+        estimatedDiameterM: 0.032,
+        estimatedHeightM: 0.038,
+        occupancyScore: 0.71,
+        supportPlaneId: 'floor-0',
+      },
+      {
+        xM: 0.45,
+        yM: 0.18,
+        zM: 0,
+        estimatedDiameterM: 0.034,
+        estimatedHeightM: 0.04,
+        occupancyScore: 0.68,
+        supportPlaneId: 'floor-0',
+      },
+      {
+        xM: 0.62,
+        yM: 0.3,
+        zM: 0,
+        estimatedDiameterM: 0.04,
+        estimatedHeightM: 0.036,
+        occupancyScore: 0.65,
+        supportPlaneId: 'floor-0',
+      },
+    ];
+
+    // 1. Empty board stays empty (never spawns default models).
+    expect(relocatePlacedUnits([], detections, assetMap)).toEqual({ units: [], matchedCount: 0 });
+
+    // 2. Single scanned unit moves to matching physical cluster; extra clusters never spawn new units,
+    // and unit retains its scanned identity/assetId/glbHash.
+    const resSingle = relocatePlacedUnits([scannedUnit], detections, assetMap);
+    expect(resSingle.matchedCount).toBe(1);
+    expect(resSingle.units.length).toBe(1);
+    expect(resSingle.units[0].id).toBe('site-scanned-1');
+    expect(resSingle.units[0].assetId).toBe('scan-hash-custom');
+    expect(resSingle.units[0].glbHash).toBe('hash-custom-glb');
+    expect(resSingle.units[0].label).toBe('My Scanned Dreadnought');
+    expect(resSingle.units[0].xM).toBeCloseTo(0.092, 4);
+    expect(resSingle.units[0].yM).toBeCloseTo(0.148, 4);
+
+    // 3. With 2 placed units and 1 detected cluster, unmatched unit stays untouched at its existing position.
+    const secondUnit: PlacedUnit = {
+      ...scannedUnit,
+      id: 'site-other-2',
+      xM: 1.1,
+      yM: 0.7,
+    };
+    const resTwo = relocatePlacedUnits([scannedUnit, secondUnit], [detections[0]], assetMap);
+    expect(resTwo.matchedCount).toBe(1);
+    expect(resTwo.units.length).toBe(2);
+    expect(resTwo.units[0].xM).toBeCloseTo(0.092, 4);
+    expect(resTwo.units[1].xM).toBeCloseTo(1.1, 4);
+    expect(resTwo.units[1].yM).toBeCloseTo(0.7, 4);
   });
 });

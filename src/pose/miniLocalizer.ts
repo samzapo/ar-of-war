@@ -950,6 +950,80 @@ export async function executeLocalizationJob(
     boundsM: searchBoundsM,
   });
 
+  if (req.existingUnits !== undefined) {
+    if (req.existingUnits.length === 0 || detected.length === 0) {
+      return {
+        jobId: req.jobId,
+        siteId: req.siteId,
+        units: req.existingUnits.map((u) => ({ ...u })),
+        computeBackend,
+        elapsedMs: Math.round(performance.now() - t0),
+        diagnostics: {
+          framesUsed: decodedSweeps.length,
+          foregroundPixelsAvg: decodedSweeps.length > 0 ? Math.round(fgSum / decodedSweeps.length) : 0,
+          clustersFound: detected.length,
+          matchedUnits: 0,
+          dinov2Used: false,
+          searchBoundsM,
+          baselineMatchedFrames,
+        },
+      };
+    }
+
+    let dinov2Used = false;
+    const assetById = new Map(req.candidateAssets.map((a) => [a.id, a]));
+    const hasUnitTemplates = req.existingUnits.some((u) => (assetById.get(u.assetId)?.templates?.length ?? 0) > 0);
+    if (req.useDinov2 && hasUnitTemplates) {
+      try {
+        await matcher.ensureLoaded(onProgress);
+        dinov2Used = true;
+      } catch {
+        dinov2Used = false;
+      }
+    }
+
+    const detObs: Array<{ cameraAzimuthRad: number; cameraElevationDeg: number; embedding: number[] }[] | null> = [];
+    if (dinov2Used) {
+      for (let j = 0; j < detected.length; j++) {
+        const crops = extractBestMiniCrops(decodedSweeps, detected[j], 2);
+        const obs: { cameraAzimuthRad: number; cameraElevationDeg: number; embedding: number[] }[] = [];
+        for (const crop of crops) {
+          const embedding = await matcher.embedCanvas(crop.canvas);
+          obs.push({
+            cameraAzimuthRad: crop.cameraAzimuthRad,
+            cameraElevationDeg: crop.cameraElevationDeg,
+            embedding,
+          });
+        }
+        detObs.push(obs);
+      }
+    }
+
+    const { units, matchedCount } = relocatePlacedUnits(
+      req.existingUnits,
+      detected,
+      assetById,
+      dinov2Used ? { matcher, detObs } : undefined,
+    );
+
+    return {
+      jobId: req.jobId,
+      siteId: req.siteId,
+      units,
+      computeBackend,
+      elapsedMs: Math.round(performance.now() - t0),
+      diagnostics: {
+        framesUsed: decodedSweeps.length,
+        foregroundPixelsAvg: decodedSweeps.length > 0 ? Math.round(fgSum / decodedSweeps.length) : 0,
+        clustersFound: detected.length,
+        matchedUnits: matchedCount,
+        dinov2Used,
+        searchBoundsM,
+        baselineMatchedFrames,
+      },
+    };
+  }
+
   let dinov2Used = false;
   if (req.useDinov2 && detected.length > 0 && req.candidateAssets.some((a) => (a.templates?.length ?? 0) > 0)) {
     try {
@@ -1022,11 +1096,94 @@ export async function executeLocalizationJob(
       framesUsed: decodedSweeps.length,
       foregroundPixelsAvg: decodedSweeps.length > 0 ? Math.round(fgSum / decodedSweeps.length) : 0,
       clustersFound: detected.length,
+      matchedUnits: units.length,
       dinov2Used,
       searchBoundsM,
       baselineMatchedFrames,
     },
   };
+}
+
+/**
+ * Matches detected 3D physical clusters 1-to-1 onto already-placed board units and returns
+ * relocated copies without ever adding new units, removing existing units, or changing assets.
+ */
+export function relocatePlacedUnits(
+  existingUnits: PlacedUnit[],
+  detections: DetectedMiniCandidate[],
+  assetById: ReadonlyMap<string, UnitAssetMeta>,
+  visual?: {
+    matcher: DinoV2Matcher;
+    detObs: ({ cameraAzimuthRad: number; cameraElevationDeg: number; embedding: number[] }[] | null)[];
+  },
+): { units: PlacedUnit[]; matchedCount: number } {
+  const out = existingUnits.map((u) => ({ ...u }));
+  if (out.length === 0 || detections.length === 0) {
+    return { units: out, matchedCount: 0 };
+  }
+
+  const pairs: Array<{ unitIdx: number; detIdx: number; score: number; yawRad?: number; confidence: number }> = [];
+  for (let ui = 0; ui < out.length; ui++) {
+    const unit = out[ui];
+    const footprint = getEffectiveFootprintM(unit);
+    const asset = assetById.get(unit.assetId);
+
+    for (let di = 0; di < detections.length; di++) {
+      const det = detections[di];
+      const sizeErr =
+        Math.abs(footprint.nominalDiamM - det.estimatedDiameterM) * 2.0 +
+        Math.abs(unit.heightM - det.estimatedHeightM);
+      let score = det.occupancyScore * 1.2 - sizeErr;
+
+      // Prefer relocating user's scanned/uploaded custom GLB models cleanly ahead of generic defaults.
+      if (unit.silhouette === 'custom-glb' || unit.glbHash) {
+        score += 0.14;
+      }
+
+      const dist = Math.hypot(unit.xM - det.xM, unit.yM - det.yM);
+      if (dist < 0.25) {
+        score += (0.25 - dist) * 0.4;
+      }
+
+      let yawRad: number | undefined;
+      let confidence = det.occupancyScore;
+      const obs = visual?.detObs[di];
+      if (visual && obs && asset?.templates?.length) {
+        const match = visual.matcher.matchMultiViewCrops(obs, [asset], det.estimatedDiameterM, det.estimatedHeightM);
+        if (match) {
+          yawRad = match.yawRad;
+          score += (match.confidence - 0.5) * 1.1;
+          confidence = Math.min(0.99, 0.5 * det.occupancyScore + 0.5 * match.confidence);
+        }
+      }
+
+      pairs.push({ unitIdx: ui, detIdx: di, score, yawRad, confidence });
+    }
+  }
+
+  pairs.sort((a, b) => b.score - a.score);
+  const usedUnits = new Set<number>();
+  const usedDets = new Set<number>();
+  let matchedCount = 0;
+
+  for (const pair of pairs) {
+    if (usedUnits.has(pair.unitIdx) || usedDets.has(pair.detIdx)) continue;
+    usedUnits.add(pair.unitIdx);
+    usedDets.add(pair.detIdx);
+
+    const det = detections[pair.detIdx];
+    const target = out[pair.unitIdx];
+    target.xM = det.xM;
+    target.yM = det.yM;
+    target.zM = det.zM;
+    if (pair.yawRad !== undefined) {
+      target.yawRad = pair.yawRad;
+    }
+    target.confidence = pair.confidence;
+    matchedCount++;
+  }
+
+  return { units: out, matchedCount };
 }
 
 function matchAssetByGeometry(

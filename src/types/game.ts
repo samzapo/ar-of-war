@@ -405,6 +405,8 @@ export interface LocalizationRequest {
   sweepFrames: SweepKeyframe[];
   /** Candidate army assets owned by this site. */
   candidateAssets: UnitAssetMeta[];
+  /** Existing placed units on the board whose poses should be updated in-place (no add/remove). */
+  existingUnits?: PlacedUnit[];
   /** Whether to run DINOv2-ViT-S WebGPU feature matching on detected crops. */
   useDinov2: boolean;
 }
@@ -419,6 +421,7 @@ export interface LocalizationResult {
     framesUsed: number;
     foregroundPixelsAvg: number;
     clustersFound: number;
+    matchedUnits?: number;
     dinov2Used: boolean;
     searchBoundsM?: [number, number, number, number];
     baselineMatchedFrames?: number;

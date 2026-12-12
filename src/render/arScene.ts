@@ -9,6 +9,7 @@ import {
   SiteState,
 } from '../types/game';
 import { ScanVolume } from '../scan/orbitScanner';
+import type { HoldSweepPrompt, SyncFocusTarget } from '../pose/syncSweep';
 import {
   createArPlayAreaGuide,
   createCuttingMatGroup,
@@ -41,7 +42,11 @@ export class ArTabletopRenderer {
   private readonly terrainGroup = new THREE.Group();
   private readonly unitsGroup = new THREE.Group();
   private readonly scanGuideGroup = new THREE.Group();
+  private readonly syncFocusGroup = new THREE.Group();
   private readonly selectionGroup = new THREE.Group();
+  private syncFocusSpinRing: THREE.Object3D | null = null;
+  private syncFocusTone: HoldSweepPrompt['tone'] | null = null;
+  private syncFocusKey = '';
 
   private readonly glbCache = new Map<string, THREE.Group>();
   private readonly glbColorCache = new Map<string, ColorSignature>();
@@ -102,6 +107,7 @@ export class ArTabletopRenderer {
       this.terrainGroup,
       this.unitsGroup,
       this.scanGuideGroup,
+      this.syncFocusGroup,
       this.selectionGroup,
     );
 
@@ -452,6 +458,70 @@ export class ArTabletopRenderer {
     this.scanGuideGroup.add(grp);
   }
 
+  /** Highlights the pivot center & circular orbit zone to pan around while holding Sync. */
+  setSyncFocusGuide(
+    focus: SyncFocusTarget | null,
+    tone: HoldSweepPrompt['tone'] = 'need-pan',
+  ): void {
+    if (!focus) {
+      if (this.syncFocusGroup.children.length > 0) {
+        clearGroup(this.syncFocusGroup);
+      }
+      this.syncFocusSpinRing = null;
+      this.syncFocusTone = null;
+      this.syncFocusKey = '';
+      return;
+    }
+    const key = `${focus.centerXM.toFixed(3)},${focus.centerYM.toFixed(3)},${focus.centerZM.toFixed(3)},${focus.radiusM.toFixed(3)},${tone}`;
+    if (key === this.syncFocusKey && this.syncFocusTone === tone) return;
+    this.syncFocusKey = key;
+    this.syncFocusTone = tone;
+    clearGroup(this.syncFocusGroup);
+
+    const ringHex = tone === 'ready' ? 0x4ade80 : tone === 'good-arc' ? 0x38bdf8 : 0xf5b441;
+    const grp = new THREE.Group();
+    grp.position.set(focus.centerXM, focus.centerYM, focus.centerZM);
+
+    // Center focus bullseye disc + crosshairs on support surface.
+    const centerDot = new THREE.Mesh(
+      new THREE.CircleGeometry(0.011, 24),
+      new THREE.MeshBasicMaterial({ color: ringHex, side: THREE.DoubleSide, transparent: true, opacity: 0.92 }),
+    );
+    centerDot.position.z = 0.0022;
+    grp.add(centerDot);
+
+    const innerRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.017, 0.022, 32),
+      new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide, transparent: true, opacity: 0.95 }),
+    );
+    innerRing.position.z = 0.0024;
+    grp.add(innerRing);
+
+    // Vertical beacon pin at exact focus center so occluded floor targets stay visible above terrain.
+    const beaconGeo = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(0, 0, 0.002),
+      new THREE.Vector3(0, 0, 0.095),
+    ]);
+    grp.add(new THREE.Line(beaconGeo, new THREE.LineBasicMaterial({ color: ringHex, transparent: true, opacity: 0.85 })));
+
+    // Rotating dashed orbit ring enclosing the target unit(s).
+    const orbitPts: THREE.Vector3[] = [];
+    const r = focus.radiusM;
+    for (let i = 0; i <= 64; i++) {
+      const a = (Math.PI * 2 * i) / 64;
+      orbitPts.push(new THREE.Vector3(Math.cos(a) * r, Math.sin(a) * r, 0.002));
+    }
+    const spinLine = new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints(orbitPts),
+      new THREE.LineDashedMaterial({ color: ringHex, dashSize: 0.025, gapSize: 0.015, transparent: true, opacity: 0.92 }),
+    );
+    spinLine.computeLineDistances();
+    grp.add(spinLine);
+    this.syncFocusSpinRing = spinLine;
+
+    this.syncFocusGroup.add(grp);
+  }
+
   /**
    * Renders offscreen canonical RGBA snapshots of a unit (for DINOv2-ViT-S multi-view template indexing).
    */
@@ -524,6 +594,9 @@ export class ArTabletopRenderer {
   private startLoop(): void {
     const tick = () => {
       this.rafId = requestAnimationFrame(tick);
+      if (this.syncFocusSpinRing) {
+        this.syncFocusSpinRing.rotation.z += 0.02;
+      }
       if (this.viewMode === 'orbit') {
         this.controls.update();
         this.renderer.render(this.scene, this.orbitCamera);

@@ -38,6 +38,12 @@ import {
   relocatePlacedUnits,
 } from '../src/pose/miniLocalizer';
 import { poolDINOv2Embedding } from '../src/pose/dinov2Matcher';
+import {
+  computeSyncFocusTarget,
+  computeSweepParallaxStats,
+  formatHoldSweepPrompt,
+  shouldAcceptHoldSweepFrame,
+} from '../src/pose/syncSweep';
 import { createUnitObject, extractObjectColorSignature, parseGlbToBoardObject } from '../src/render/models';
 import {
   autoCalibrateViewsFromTags,
@@ -2644,5 +2650,60 @@ describe('Background scan queue, pure-math support planes, and wake-lock lifecyc
     expect(scaled.intrinsics.fx).toBeCloseTo(detK.fx * 1.6, 4);
     expect(scaled.intrinsics.cx).toBeCloseTo(detK.cx * 1.6, 4);
     expect(scaled.intrinsics.cy).toBeCloseTo(detK.cy * 1.6, 4);
+  });
+
+  it('computes selected focus centroid, parallax arc, blur rejection, and progressive hold-sweep prompts', () => {
+    const mkUnit = (id: string, label: string, xM: number, yM: number, zM = 0): PlacedUnit => ({
+      id,
+      siteId: 's1',
+      assetId: 'a1',
+      label,
+      xM,
+      yM,
+      zM,
+      yawRad: 0,
+      baseId: 'round-32',
+      heightM: 0.04,
+      colorHex: '#3b82f6',
+      silhouette: 'marine',
+      confidence: 1,
+    });
+    const u1 = mkUnit('u1', 'Armiger 1', 0.2, 0.1, 0);
+    const u2 = mkUnit('u2', 'Armiger 2', 0.28, 0.16, 0.05);
+    const far = mkUnit('u3', 'Backfield', -0.4, -0.3, 0);
+
+    // 1. Selected subset focuses tightly around (u1, u2), ignoring distant `far`.
+    const selFocus = computeSyncFocusTarget([u1, u2, far], ['u1', 'u2']);
+    expect(selFocus).not.toBeNull();
+    expect(selFocus!.centerXM).toBeCloseTo(0.24, 5);
+    expect(selFocus!.centerYM).toBeCloseTo(0.13, 5);
+    expect(selFocus!.centerZM).toBeCloseTo(0, 5);
+    expect(selFocus!.label).toBe('2 selected units');
+
+    // 2. Single-unit focus uses exact unit label.
+    const singleFocus = computeSyncFocusTarget([u1, far], ['u1']);
+    expect(singleFocus!.label).toBe('Armiger 1');
+
+    // 3. Motion-blur rejection & minimum spatial/temporal spacing during hold capture.
+    const centers: [number, number, number][] = [[0.24, -0.25, 0.35]];
+    expect(shouldAcceptHoldSweepFrame(centers, [0.30, -0.25, 0.35], 1000, 1200, 19.0)).toBe(false); // blurry
+    expect(shouldAcceptHoldSweepFrame(centers, [0.25, -0.25, 0.35], 1000, 1200, 3.0)).toBe(false); // < 4cm & < 320ms
+    expect(shouldAcceptHoldSweepFrame(centers, [0.30, -0.25, 0.35], 1000, 1200, 3.0)).toBe(true); // >= 4cm crisp move
+
+    // 4. Arc stats + prompt progression from need-pan -> good-arc -> ready.
+    const lowFrames = [{ pose: lookAtBoardPose([0.24, -0.25, 0.35], [0.24, 0.13, 0]) }];
+    const pLow = formatHoldSweepPrompt(computeSweepParallaxStats(lowFrames, selFocus), selFocus, true);
+    expect(pLow.tone).toBe('need-pan');
+    expect(pLow.headline).toContain('Pan around glowing ring');
+
+    const wideFrames = [-0.22, -0.11, 0, 0.11, 0.22].map((dx) => ({
+      pose: lookAtBoardPose([0.24 + dx, -0.25 + Math.abs(dx) * 0.2, 0.35], [0.24, 0.13, 0]),
+    }));
+    const wideStats = computeSweepParallaxStats(wideFrames, selFocus);
+    expect(wideStats.spreadM).toBeGreaterThan(0.4);
+    expect(wideStats.azimuthSpanDeg).toBeGreaterThan(50);
+    const pReady = formatHoldSweepPrompt(wideStats, selFocus, true);
+    expect(pReady.tone).toBe('ready');
+    expect(pReady.headline).toContain('release Sync');
   });
 });

@@ -76,12 +76,21 @@
           <button id="btn-tool-done" class="btn btn-secondary">Done</button>
         </div>
 
-        <!-- Bottom-right circular Locate / Sync button with pinwheel loading state -->
+        <!-- Hold-to-Sync Pan Instruction & Parallax Progress HUD -->
+        <div id="sync-guide-hud" class="sync-guide-hud hidden" role="status" aria-live="polite">
+          <div class="sync-guide-row">
+            <span id="sync-guide-dot" class="sync-guide-dot"></span>
+            <strong id="sync-guide-title">Pan around glowing ring</strong>
+          </div>
+          <div id="sync-guide-sub" class="sync-guide-sub">Keep target centered &amp; slide camera sideways while holding</div>
+        </div>
+
+        <!-- Bottom-right circular Locate / Sync button (Hold to pan, release to locate) -->
         <button
           id="btn-sync-sweep"
           class="sync-fab"
-          aria-label="Locate and sync models"
-          title="Locate & sync selected models (or all if none selected)"
+          aria-label="Hold to sweep camera and sync models"
+          title="Hold while panning camera around target units, release to locate (or tap for quick capture)"
         >
           <svg class="sync-fab-icon" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />

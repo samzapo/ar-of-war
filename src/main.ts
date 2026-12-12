@@ -22,6 +22,13 @@ import { AppPowerLifecycle } from './device/powerManager';
 import { mergeSiteStates, P2pBattleRoom, parseTurnConfigJson, PeerPresence, PeerRole } from './net/p2pRoom';
 import { DinoV2Matcher } from './pose/dinov2Matcher';
 import { executeLocalizationJob } from './pose/miniLocalizer';
+import {
+  computeSyncFocusTarget,
+  computeSweepParallaxStats,
+  formatHoldSweepPrompt,
+  shouldAcceptHoldSweepFrame,
+  SyncFocusTarget,
+} from './pose/syncSweep';
 import { ArTabletopRenderer, LocalRenderStyle, ViewMode } from './render/arScene';
 import { ModelPreviewViewer } from './render/modelViewer';
 import { computeProceduralSupportPlanes, parseGlbToBoardObject } from './render/models';
@@ -96,6 +103,18 @@ interface OrbitScanSession {
   phase: OrbitScanPhase;
   captureStartedAtMs: number;
   prevFrameLuma: Uint8Array | null;
+}
+
+interface HoldSyncSession {
+  pointerId: number;
+  startedAtMs: number;
+  lastCapturedMs: number;
+  focus: SyncFocusTarget | null;
+  frames: SweepKeyframe[];
+  centers: [number, number, number][];
+  prevFrameLuma: Uint8Array | null;
+  recording: boolean;
+  quickTapExtending: boolean;
 }
 
 function el<T extends HTMLElement>(id: string): T {
@@ -214,6 +233,7 @@ class ArOfWarApp {
   private processingFrame = false;
   private sweeping = false;
   private scanSession: OrbitScanSession | null = null;
+  private holdSyncSession: HoldSyncSession | null = null;
 
   // Offscreen canvas for AprilTag detection + sweep keyframe capture.
   private readonly detCanvas = document.createElement('canvas');
@@ -751,9 +771,29 @@ class ArOfWarApp {
       }
     });
 
-    // Baseline capture & multi-view Sync Sweep.
+    // Baseline capture & Hold-to-Pan Sync Sweep.
     el<HTMLButtonElement>('btn-capture-baseline').addEventListener('click', () => void this.captureBaselineFrames());
-    el<HTMLButtonElement>('btn-sync-sweep').addEventListener('click', () => void this.runSyncSweep());
+    const syncFab = el<HTMLButtonElement>('btn-sync-sweep');
+    syncFab.addEventListener('pointerdown', (ev) => {
+      if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+      ev.preventDefault();
+      this.beginHoldSyncSweep(ev.pointerId);
+    });
+    const finishPointerHold = (ev: PointerEvent) => {
+      if (this.holdSyncSession && ev.pointerId === this.holdSyncSession.pointerId) {
+        this.releaseHoldSyncSweep(ev.pointerId);
+      }
+    };
+    syncFab.addEventListener('pointerup', finishPointerHold);
+    syncFab.addEventListener('pointercancel', finishPointerHold);
+    window.addEventListener('pointerup', finishPointerHold);
+    // Keep keyboard activation (Enter/Space) functional via detail === 0 without double-firing on tap.
+    syncFab.addEventListener('click', (ev) => {
+      if (ev.detail === 0 && !this.holdSyncSession && !this.sweeping) {
+        void this.runSyncSweep();
+      }
+    });
+    syncFab.addEventListener('contextmenu', (ev) => ev.preventDefault());
     el<HTMLButtonElement>('btn-clear-baseline').addEventListener('click', () => {
       this.baselineFrames.length = 0;
       el<HTMLElement>('baseline-count').textContent = '0';
@@ -897,6 +937,12 @@ class ArOfWarApp {
     this.videoEl.srcObject = null;
     this.latestRawPose = null;
     this.latestInstantPose = null;
+    if (this.holdSyncSession) {
+      this.holdSyncSession = null;
+      el<HTMLButtonElement>('btn-sync-sweep').classList.remove('is-recording');
+      el<HTMLElement>('sync-guide-hud').classList.add('hidden');
+      this.renderer.setSyncFocusGuide(null);
+    }
     this.syncCameraOpticsUi();
   }
 
@@ -1026,6 +1072,10 @@ class ArOfWarApp {
 
       if (this.showTagOverlay) {
         this.drawTagOverlay(tags, slam.trackedFeatures, mapped.scale, mapped.offsetX, mapped.offsetY);
+      }
+
+      if (this.holdSyncSession?.recording) {
+        this.updateHoldSyncSweepFrame(instantPose, detK, imgData.data, nowMs);
       }
 
       // CRITICAL: Pass exact instantaneous unsmoothed pose (preferring tagPose, never lagged smoothed!) to the scanner!
@@ -1165,8 +1215,8 @@ class ArOfWarApp {
     this.toast(`Baseline saved (${this.baselineFrames.length} views). Deploy minis and tap Sync!`);
   }
 
-  private async runSyncSweep(): Promise<void> {
-    if (this.sweeping) return;
+  private beginHoldSyncSweep(pointerId: number): void {
+    if (this.sweeping || this.holdSyncSession) return;
     if (this.viewMode !== 'ar') {
       this.toast('Switch to Live AR to locate & sync physical minis.');
       return;
@@ -1177,16 +1227,191 @@ class ArOfWarApp {
     }
 
     const syncBtn = el<HTMLButtonElement>('btn-sync-sweep');
+    try {
+      syncBtn.setPointerCapture?.(pointerId);
+    } catch {
+      // Ignore synthetic or non-capturable pointer events.
+    }
+
+    const selectedUnitIds = this.selectedPieces.filter((p) => p.kind === 'unit').map((p) => p.id);
+    const focus = computeSyncFocusTarget(this.localState.units, selectedUnitIds);
+    void triggerSingleShotAutofocus(this.cameraStream?.getVideoTracks()[0]);
+
+    this.holdSyncSession = {
+      pointerId,
+      startedAtMs: performance.now(),
+      lastCapturedMs: 0,
+      focus,
+      frames: [],
+      centers: [],
+      prevFrameLuma: null,
+      recording: true,
+      quickTapExtending: false,
+    };
+
+    syncBtn.classList.add('is-recording');
+    this.renderer.setSyncFocusGuide(focus, 'need-pan');
+    this.syncHoldSweepHud(false);
+  }
+
+  private releaseHoldSyncSweep(pointerId: number): void {
+    const sess = this.holdSyncSession;
+    if (!sess || sess.pointerId !== pointerId || sess.quickTapExtending) return;
+
+    const syncBtn = el<HTMLButtonElement>('btn-sync-sweep');
+    try {
+      if (syncBtn.hasPointerCapture?.(pointerId)) {
+        syncBtn.releasePointerCapture(pointerId);
+      }
+    } catch {
+      // Ignore release errors.
+    }
+
+    const heldMs = performance.now() - sess.startedAtMs;
+    if (heldMs < 350 && sess.frames.length < 3) {
+      sess.quickTapExtending = true;
+      this.syncHoldSweepHud(this.latestInstantPose !== null || this.latestRawPose !== null);
+      return;
+    }
+
+    void this.finishHoldSyncSweep();
+  }
+
+  private updateHoldSyncSweepFrame(
+    instantPose: BoardCameraPose | null,
+    detK: CameraIntrinsics,
+    rgba: Uint8ClampedArray,
+    nowMs: number,
+  ): void {
+    const sess = this.holdSyncSession;
+    if (!sess || !sess.recording) return;
+
+    const sampleStride = 16;
+    const sampleLen = Math.floor((detK.width * detK.height) / sampleStride);
+    const curLuma = new Uint8Array(sampleLen);
+    for (let i = 0; i < sampleLen; i++) {
+      const p = i * sampleStride * 4;
+      curLuma[i] = (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2]) >> 8;
+    }
+    let motionDelta = 0;
+    if (sess.prevFrameLuma && sess.prevFrameLuma.length === sampleLen) {
+      let diff = 0;
+      for (let i = 0; i < sampleLen; i++) diff += Math.abs(curLuma[i] - sess.prevFrameLuma[i]);
+      motionDelta = diff / sampleLen;
+    }
+    sess.prevFrameLuma = curLuma;
+
+    const activePose = instantPose ?? this.latestRawPose;
+    if (activePose) {
+      const camCenter = getCameraCenterInBoard(activePose);
+      if (
+        shouldAcceptHoldSweepFrame(
+          sess.centers,
+          camCenter,
+          sess.lastCapturedMs,
+          nowMs,
+          motionDelta,
+          14,
+        )
+      ) {
+        sess.frames.push(this.captureCurrentSweepKeyframe(sess.frames.length, activePose, detK));
+        sess.centers.push(camCenter);
+        sess.lastCapturedMs = nowMs;
+      }
+    }
+
+    this.syncHoldSweepHud(activePose !== null);
+
+    const elapsedMs = nowMs - sess.startedAtMs;
+    if (
+      (sess.quickTapExtending && (sess.frames.length >= 5 || elapsedMs >= 1450)) ||
+      sess.frames.length >= 14 ||
+      elapsedMs >= 6500
+    ) {
+      void this.finishHoldSyncSweep();
+    }
+  }
+
+  private syncHoldSweepHud(hasPoseLock: boolean): void {
+    const sess = this.holdSyncSession;
+    const hud = el<HTMLElement>('sync-guide-hud');
+    if (!sess || !sess.recording) {
+      hud.classList.add('hidden');
+      this.renderer.setSyncFocusGuide(null);
+      return;
+    }
+    hud.classList.remove('hidden');
+    const stats = computeSweepParallaxStats(sess.frames, sess.focus);
+    const prompt = sess.quickTapExtending
+      ? {
+          tone: stats.spreadM >= 0.09 ? ('good-arc' as const) : ('need-pan' as const),
+          headline: `Quick capture (${stats.count}/5 views)...`,
+          detail: 'Hold Sync next time & pan sideways around the glowing ring for sharper 3D carving.',
+        }
+      : formatHoldSweepPrompt(stats, sess.focus, hasPoseLock);
+
+    hud.dataset.tone = prompt.tone;
+    el<HTMLElement>('sync-guide-title').textContent = prompt.headline;
+    el<HTMLElement>('sync-guide-sub').textContent = prompt.detail;
+    this.renderer.setSyncFocusGuide(sess.focus, prompt.tone);
+  }
+
+  private async finishHoldSyncSweep(): Promise<void> {
+    const sess = this.holdSyncSession;
+    if (!sess) return;
+    sess.recording = false;
+    this.holdSyncSession = null;
+
+    el<HTMLButtonElement>('btn-sync-sweep').classList.remove('is-recording');
+    el<HTMLElement>('sync-guide-hud').classList.add('hidden');
+    this.renderer.setSyncFocusGuide(null);
+
+    if (this.sweeping) return;
+    await this.processLocalizationSweep(sess.frames);
+  }
+
+  private async runSyncSweep(): Promise<void> {
+    if (this.sweeping || this.holdSyncSession) return;
+    if (this.viewMode !== 'ar') {
+      this.toast('Switch to Live AR to locate & sync physical minis.');
+      return;
+    }
+    if (this.localState.units.length === 0) {
+      this.toast('No models placed on the board yet — open Models and tap Place first.', 4200);
+      return;
+    }
+
+    const selectedUnitIds = this.selectedPieces.filter((p) => p.kind === 'unit').map((p) => p.id);
+    const focus = computeSyncFocusTarget(this.localState.units, selectedUnitIds);
+    this.renderer.setSyncFocusGuide(focus, 'need-pan');
+    const syncBtn = el<HTMLButtonElement>('btn-sync-sweep');
+    syncBtn.classList.add('is-syncing');
+    syncBtn.disabled = true;
+    this.sweeping = true;
+    let frames: SweepKeyframe[] = [];
+    try {
+      frames = await this.recordCalibratedSweep(7, 1900);
+    } finally {
+      this.renderer.setSyncFocusGuide(null);
+      this.sweeping = false;
+      syncBtn.classList.remove('is-syncing');
+      syncBtn.disabled = false;
+    }
+    await this.processLocalizationSweep(frames);
+  }
+
+  private async processLocalizationSweep(sweepFrames: SweepKeyframe[]): Promise<void> {
+    if (this.sweeping) return;
+    const syncBtn = el<HTMLButtonElement>('btn-sync-sweep');
     syncBtn.classList.add('is-syncing');
     syncBtn.disabled = true;
     this.sweeping = true;
     try {
-      const sweepFrames = await this.recordCalibratedSweep(7, 1900);
       if (sweepFrames.length < 2) {
         this.debugRecorder.recordEvent('sync_sweep_failed', `Insufficient locked sweep frames (${sweepFrames.length})`, {
           capturedFrames: sweepFrames.length,
         });
-        this.toast('Need at least 2 tag/SLAM-locked frames — keep Tag #0 in view.');
+        this.toast('Need at least 2 tag/SLAM-locked frames — point briefly at an AprilTag.');
         return;
       }
 
@@ -1286,7 +1511,7 @@ class ArOfWarApp {
         const hint =
           result.diagnostics.foregroundPixelsAvg < 80
             ? 'Low foreground pixels — capture Baseline in Terrain menu or move closer.'
-            : 'Pan slightly around the minis while keeping them in view.';
+            : 'Hold Sync & pan further around the glowing ring while keeping units in view.';
         this.toast(`0 models matched (avg ${result.diagnostics.foregroundPixelsAvg} fg px). ${hint}`, 4600);
         return;
       }
@@ -1306,6 +1531,45 @@ class ArOfWarApp {
     }
   }
 
+  private captureCurrentSweepKeyframe(
+    frameIndex: number,
+    pose: BoardCameraPose,
+    detK: CameraIntrinsics,
+  ): SweepKeyframe {
+    const scaled = computeScaledSweepTarget(
+      this.videoEl.videoWidth,
+      this.videoEl.videoHeight,
+      this.detCanvas.width,
+      this.detCanvas.height,
+      detK,
+      1280,
+    );
+    let frameDataUrl: string;
+    if (this.sweepCtx && scaled.width > this.detCanvas.width && this.videoEl.readyState >= 2) {
+      if (this.sweepCanvas.width !== scaled.width || this.sweepCanvas.height !== scaled.height) {
+        this.sweepCanvas.width = scaled.width;
+        this.sweepCanvas.height = scaled.height;
+      }
+      this.sweepCtx.drawImage(this.videoEl, 0, 0, scaled.width, scaled.height);
+      frameDataUrl = this.sweepCanvas.toDataURL('image/jpeg', 0.86);
+    } else {
+      frameDataUrl = this.detCanvas.toDataURL('image/jpeg', 0.86);
+    }
+    return {
+      frameIndex,
+      width: scaled.width,
+      height: scaled.height,
+      intrinsics: scaled.intrinsics,
+      pose: {
+        ...pose,
+        R: pose.R.slice(),
+        t: [...pose.t] as [number, number, number],
+        visibleTagIds: pose.visibleTagIds.slice(),
+      },
+      jpegDataUrl: frameDataUrl,
+    };
+  }
+
   private async recordCalibratedSweep(
     targetCount: number,
     durationMs: number,
@@ -1321,38 +1585,7 @@ class ArOfWarApp {
       const pose = this.latestInstantPose ?? this.latestRawPose;
       if (pose && this.latestDetIntrinsics && this.detCanvas.width > 0 && now - lastCapturedMs >= minSpacingMs) {
         lastCapturedMs = now;
-        const scaled = computeScaledSweepTarget(
-          this.videoEl.videoWidth,
-          this.videoEl.videoHeight,
-          this.detCanvas.width,
-          this.detCanvas.height,
-          this.latestDetIntrinsics,
-          1280,
-        );
-        let frameDataUrl: string;
-        if (this.sweepCtx && scaled.width > this.detCanvas.width && this.videoEl.readyState >= 2) {
-          if (this.sweepCanvas.width !== scaled.width || this.sweepCanvas.height !== scaled.height) {
-            this.sweepCanvas.width = scaled.width;
-            this.sweepCanvas.height = scaled.height;
-          }
-          this.sweepCtx.drawImage(this.videoEl, 0, 0, scaled.width, scaled.height);
-          frameDataUrl = this.sweepCanvas.toDataURL('image/jpeg', 0.86);
-        } else {
-          frameDataUrl = this.detCanvas.toDataURL('image/jpeg', 0.86);
-        }
-        frames.push({
-          frameIndex: frames.length,
-          width: scaled.width,
-          height: scaled.height,
-          intrinsics: scaled.intrinsics,
-          pose: {
-            ...pose,
-            R: pose.R.slice(),
-            t: [...pose.t] as [number, number, number],
-            visibleTagIds: pose.visibleTagIds.slice(),
-          },
-          jpegDataUrl: frameDataUrl,
-        });
+        frames.push(this.captureCurrentSweepKeyframe(frames.length, pose, this.latestDetIntrinsics));
         if (label) {
           this.toast(`${label} (${frames.length}/${targetCount})...`);
         }

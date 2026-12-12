@@ -27,7 +27,7 @@ import {
   localizeMinisFromMasks,
   relocatePlacedUnits,
 } from '../src/pose/miniLocalizer';
-import { createUnitObject, parseGlbToBoardObject } from '../src/render/models';
+import { createUnitObject, extractObjectColorSignature, parseGlbToBoardObject } from '../src/render/models';
 import {
   autoCalibrateViewsFromTags,
   exportScanToGlb,
@@ -2085,5 +2085,164 @@ describe('Background scan queue, pure-math support planes, and wake-lock lifecyc
     const parsed = await parseGlbToBoardObject(peerUint8View);
     expect(parsed.sizeM[2]).toBeGreaterThan(0.03);
     expect(parsed.object.children.length).toBeGreaterThan(0);
+    const sig = extractObjectColorSignature(parsed.object);
+    expect(sig).toBeDefined();
+    expect(sig!.saturatedFrac).toBeGreaterThan(0.5);
+  });
+
+  it('localizes a stationary-webcam 105mm miniature to 1 ground cluster without oblique streaking or shadow false positives', () => {
+    const preset = getBoardPreset('strike-force-1tag-slam');
+    const W = 420;
+    const H = 240;
+    const K = estimateCameraIntrinsics(W, H, 60);
+    const look = lookAtBoardPose([0.50, -0.57, 0.67], [0.52, 0.25, 0.04]);
+    const miniGt = { xM: 0.51, yM: 0.11, zM: 0, radiusM: 0.035, heightM: 0.105 };
+
+    // Build baseline image (neutral patterned rug + dark table shadow cast in rear zone).
+    const baseline = new Uint8ClampedArray(W * H * 4);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const idx = (y * W + x) * 4;
+        const swirl = ((x + y) % 12 < 6 ? 18 : -12);
+        baseline[idx] = 148 + swirl;
+        baseline[idx + 1] = 148 + swirl;
+        baseline[idx + 2] = 142 + swirl;
+        baseline[idx + 3] = 255;
+      }
+    }
+
+    // Current frame: identical rug, plus a 35% darker neutral shadow patch on back rug, plus orange 105mm mini.
+    const curr = new Uint8ClampedArray(baseline);
+    for (let y = 40; y < 90; y++) {
+      for (let x = 220; x < 310; x++) {
+        const idx = (y * W + x) * 4;
+        curr[idx] = Math.round(curr[idx] * 0.64);
+        curr[idx + 1] = Math.round(curr[idx + 1] * 0.64);
+        curr[idx + 2] = Math.round(curr[idx + 2] * 0.64);
+      }
+    }
+    for (let z = 0; z <= miniGt.heightM; z += 0.0025) {
+      for (let rad = 0; rad <= miniGt.radiusM; rad += 0.003) {
+        const steps = rad === 0 ? 1 : 12;
+        for (let a = 0; a < steps; a++) {
+          const th = (2 * Math.PI * a) / steps;
+          const p = projectBoardPoint(look, K, [
+            miniGt.xM + Math.cos(th) * rad,
+            miniGt.yM + Math.sin(th) * rad,
+            z,
+          ]);
+          const px = Math.round(p.u);
+          const py = Math.round(p.v);
+          for (let dy = -1; dy <= 1; dy++) {
+            for (let dx = -1; dx <= 1; dx++) {
+              const nx = px + dx;
+              const ny = py + dy;
+              if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+                const idx = (ny * W + nx) * 4;
+                curr[idx] = z > 0.015 ? 225 : 46;
+                curr[idx + 1] = z > 0.015 ? 92 : 42;
+                curr[idx + 2] = z > 0.015 ? 38 : 48;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const mask = computeForegroundMaskFromRgba(curr, W, H, baseline);
+    clearTagQuadsFromMask(mask, W, H, look, K, preset.tags);
+
+    // 4 stationary frames from identical webcam pose (camSpreadM = 0).
+    const frames: BinaryMaskFrame[] = Array.from({ length: 4 }, () => ({
+      width: W,
+      height: H,
+      mask,
+      intrinsics: K,
+      pose: look,
+      rgba: curr,
+    }));
+    const boundsM = computeSweepVisibleFloorBounds(frames, preset);
+    const found = localizeMinisFromMasks(frames, [], { boundsM });
+    expect(found.length).toBe(1);
+    const errMm = Math.hypot(found[0].xM - miniGt.xM, found[0].yM - miniGt.yM) * 1000;
+    expect(errMm).toBeLessThan(20);
+    expect(found[0].colorSignature?.saturatedFrac ?? 0).toBeGreaterThan(0.2);
+  });
+
+  it('prefers matching painted colorSignature over closer-sized achromatic decoy when DINOv2 is unavailable', () => {
+    const orangeAsset: UnitAssetMeta = {
+      id: 'scan-armiger',
+      name: 'Orange Armiger',
+      faction: 'Custom Scan',
+      baseId: 'none',
+      heightM: 0.105,
+      footprintWidthM: 0.09,
+      footprintDepthM: 0.09,
+      colorHex: '#ef4444',
+      silhouette: 'custom-glb',
+      glbHash: 'hash-armiger',
+      colorSignature: {
+        meanRgb: [0.43, 0.35, 0.38],
+        accentRgb: [0.73, 0.53, 0.52],
+        saturatedFrac: 0.22,
+      },
+    };
+    const placed: PlacedUnit = {
+      id: 'u-armiger',
+      siteId: 's1',
+      assetId: orangeAsset.id,
+      label: orangeAsset.name,
+      xM: 0.9,
+      yM: 0.5,
+      zM: 0,
+      yawRad: 0,
+      baseId: 'none',
+      heightM: 0.105,
+      footprintWidthM: 0.09,
+      footprintDepthM: 0.09,
+      colorHex: '#ef4444',
+      silhouette: 'custom-glb',
+      glbHash: 'hash-armiger',
+      colorSignature: orangeAsset.colorSignature,
+      confidence: 1,
+    };
+
+    const assetMap = new Map([[orangeAsset.id, orangeAsset]]);
+    const detections = [
+      // Black/achromatic decoy (notebook/table shadow) with identical height/diameter:
+      {
+        xM: 0.17,
+        yM: 0.15,
+        zM: 0,
+        estimatedDiameterM: 0.09,
+        estimatedHeightM: 0.105,
+        occupancyScore: 1,
+        supportPlaneId: 'floor-0',
+        colorSignature: {
+          meanRgb: [0.18, 0.18, 0.19] as [number, number, number],
+          saturatedFrac: 0.005,
+        },
+      },
+      // True painted orange miniature:
+      {
+        xM: 0.50,
+        yM: 0.11,
+        zM: 0,
+        estimatedDiameterM: 0.11,
+        estimatedHeightM: 0.13,
+        occupancyScore: 0.98,
+        supportPlaneId: 'floor-0',
+        colorSignature: {
+          meanRgb: [0.45, 0.36, 0.35] as [number, number, number],
+          accentRgb: [0.65, 0.42, 0.38] as [number, number, number],
+          saturatedFrac: 0.32,
+        },
+      },
+    ];
+
+    const res = relocatePlacedUnits([placed], detections, assetMap, undefined, [0, 1.778, 0, 1.1684]);
+    expect(res.matchedCount).toBe(1);
+    expect(res.units[0].xM).toBeCloseTo(0.5, 4);
+    expect(res.units[0].yM).toBeCloseTo(0.11, 4);
   });
 });

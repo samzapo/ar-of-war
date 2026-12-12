@@ -1094,7 +1094,17 @@ class ArOfWarApp {
         supportPlanes.push(...piece.supportPlanes);
       }
 
-      const existingSnapshot = this.localState.units.map((u) => ({ ...u }));
+      // Populate lightweight sRGB color signatures for loaded custom GLBs before matching.
+      const candidateAssets = this.localState.assets.map((a) => {
+        if (a.colorSignature || !a.glbHash) return a;
+        const sig = this.renderer.getGlbColorSignature(a.glbHash);
+        return sig ? { ...a, colorSignature: sig } : a;
+      });
+      const existingSnapshot = this.localState.units.map((u) => {
+        if (u.colorSignature || !u.glbHash) return { ...u };
+        const sig = this.renderer.getGlbColorSignature(u.glbHash);
+        return sig ? { ...u, colorSignature: sig } : { ...u };
+      });
       const req: LocalizationRequest = {
         jobId: `job-${Date.now()}`,
         siteId: this.siteId,
@@ -1102,7 +1112,7 @@ class ArOfWarApp {
         supportPlanes,
         baselineFrames: this.baselineFrames.slice(-12),
         sweepFrames,
-        candidateAssets: this.localState.assets,
+        candidateAssets,
         existingUnits: existingSnapshot,
         useDinov2: el<HTMLInputElement>('chk-use-dinov2').checked,
       };
@@ -1161,6 +1171,8 @@ class ArOfWarApp {
           dinov2Used: result.diagnostics.dinov2Used,
           searchBoundsM: result.diagnostics.searchBoundsM,
           baselineMatchedFrames: result.diagnostics.baselineMatchedFrames,
+          camSpreadM: result.diagnostics.camSpreadM,
+          clusters: result.diagnostics.clusters,
           unitCount: this.localState.units.length,
         },
       );
@@ -1385,7 +1397,8 @@ class ArOfWarApp {
       await this.commitLocalState();
       this.syncUiFromState();
       if (this.viewerTarget?.kind === 'unit' && this.viewerTarget.id === assetId) {
-        this.openModelViewer(this.viewerTarget);
+        // Update only metadata/progress without calling openModelViewer(), so live form edits aren't overwritten!
+        this.previewViewerBaseEdits();
       }
 
       const doneMsg = `Indexed ${templates.length} DINOv2 views for "${asset.name}" (${this.dinoMatcher.activeBackend.toUpperCase()})!`;
@@ -1486,32 +1499,39 @@ class ArOfWarApp {
     const newName = el<HTMLInputElement>('input-viewer-name').value.trim();
 
     if (this.viewerTarget.kind === 'unit') {
-      const prev = this.localState.assets.find((a) => a.id === this.viewerTarget!.id);
-      const prevBaseId = prev?.baseId;
-      const prevBaseRot = prev?.baseRotationDeg ?? 0;
+      const targetId = this.viewerTarget.id;
+      const prev = this.localState.assets.find((a) => a.id === targetId);
+      if (!prev) return;
+      const prevBaseId = prev.baseId;
+      const prevBaseRot = prev.baseRotationDeg ?? 0;
       const { baseId, baseRotationDeg } = this.readViewerBaseConfig();
-      updateUnitAsset(this.localState, this.viewerTarget.id, {
+      updateUnitAsset(this.localState, targetId, {
         name: newName || undefined,
         baseId,
         baseRotationDeg,
       });
-      const updated = this.localState.assets.find((a) => a.id === this.viewerTarget!.id);
+      const updated = this.localState.assets.find((a) => a.id === targetId);
+      if (updated && !updated.colorSignature && updated.glbHash) {
+        updated.colorSignature = this.renderer.getGlbColorSignature(updated.glbHash);
+      }
       await this.commitLocalState();
       this.syncUiFromState();
+      this.closeModelViewer();
       if (updated) {
-        el<HTMLElement>('viewer-title').textContent = `Edit Unit · ${updated.name}`;
-        this.previewViewerBaseEdits();
         this.toast(`Saved "${updated.name}" (${formatBaseSummary(updated.baseId, updated.baseRotationDeg)}).`);
         if (updated.baseId !== prevBaseId || (updated.baseRotationDeg ?? 0) !== prevBaseRot) {
           this.scheduleAutoIndex([updated.id], true);
         }
       }
     } else {
-      if (!newName) return;
+      if (!newName) {
+        this.toast('Enter a terrain name first.');
+        return;
+      }
       renameTerrainPiece(this.localState, this.viewerTarget.id, newName);
       await this.commitLocalState();
       this.syncUiFromState();
-      el<HTMLElement>('viewer-title').textContent = `Edit Terrain · ${newName}`;
+      this.closeModelViewer();
       this.toast(`Saved "${newName}".`);
     }
   }
@@ -1611,6 +1631,7 @@ class ArOfWarApp {
       colorHex: this.localState.colorHex,
       silhouette: 'custom-glb',
       glbHash: hash,
+      colorSignature: this.renderer.getGlbColorSignature(hash),
     };
 
     this.localState.assets.push(newAsset);
@@ -2118,6 +2139,7 @@ class ArOfWarApp {
         colorHex: this.localState.colorHex,
         silhouette: 'custom-glb',
         glbHash: hash,
+        colorSignature: this.renderer.getGlbColorSignature(hash),
       };
       this.localState.assets.push(newAsset);
       this.localState.units.push({
@@ -2626,12 +2648,17 @@ class ArOfWarApp {
       this.scheduleAutoIndex(unindexedUsingHash);
     }
     if (this.viewerTarget) {
-      const activeHash =
-        this.viewerTarget.kind === 'unit'
-          ? this.localState.assets.find((a) => a.id === this.viewerTarget?.id)?.glbHash
-          : this.localState.terrain.find((t) => t.id === this.viewerTarget?.id)?.glbHash;
-      if (activeHash === hash) {
-        this.openModelViewer(this.viewerTarget);
+      if (this.viewerTarget.kind === 'unit') {
+        const activeAsset = this.localState.assets.find((a) => a.id === this.viewerTarget?.id);
+        if (activeAsset?.glbHash === hash) {
+          this.previewViewerBaseEdits();
+        }
+      } else {
+        const piece = this.localState.terrain.find((t) => t.id === this.viewerTarget?.id);
+        if (piece?.glbHash === hash) {
+          const glb = this.renderer.getRegisteredGlb(hash);
+          this.modelViewer.showTerrainPiece(piece, this.localState.colorHex, glb);
+        }
       }
     }
     this.log(`Received 3D scan ${hash} (${(buf.byteLength / 1024).toFixed(0)} KB) from ${peerId.slice(0, 8)}.`);

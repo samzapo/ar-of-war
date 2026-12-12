@@ -77,11 +77,14 @@ export function normalizeBaseRotationDeg(deg: number): number {
 export function buildBaseIdFromConfig(cfg: Pick<CustomBaseConfig, 'shape' | 'radiusMm' | 'ellipseLengthMm' | 'ellipseWidthMm'>): string {
   if (cfg.shape === 'none') return 'none';
   if (cfg.shape === 'round') {
-    const r = Math.max(1, Math.min(250, Number.isFinite(cfg.radiusMm) ? cfg.radiusMm : 16));
+    const rawR = Number.isFinite(cfg.radiusMm) && cfg.radiusMm > 0 ? cfg.radiusMm : 16;
+    const r = Math.max(1, Math.min(250, rawR));
     return `circle-r${fmtMm(r)}`;
   }
-  const len = Math.max(2, Math.min(500, Number.isFinite(cfg.ellipseLengthMm) ? cfg.ellipseLengthMm : 75));
-  const wid = Math.max(2, Math.min(500, Number.isFinite(cfg.ellipseWidthMm) ? cfg.ellipseWidthMm : 42));
+  const rawL = Number.isFinite(cfg.ellipseLengthMm) && cfg.ellipseLengthMm > 0 ? cfg.ellipseLengthMm : 75;
+  const rawW = Number.isFinite(cfg.ellipseWidthMm) && cfg.ellipseWidthMm > 0 ? cfg.ellipseWidthMm : 42;
+  const len = Math.max(2, Math.min(500, rawL));
+  const wid = Math.max(2, Math.min(500, rawW));
   return `ellipse-${fmtMm(len)}x${fmtMm(wid)}`;
 }
 
@@ -290,6 +293,15 @@ export interface TemplateViewEmbedding {
   embedding: number[];
 }
 
+export interface ColorSignature {
+  /** Mean sRGB color [r, g, b] normalized in 0..1 across mesh surfaces/foreground pixels. */
+  meanRgb: [number, number, number];
+  /** Mean saturated accent sRGB [r, g, b] in 0..1 for painted armor/carapace highlights. */
+  accentRgb?: [number, number, number];
+  /** Fraction of samples with noticeable chromatic saturation. */
+  saturatedFrac: number;
+}
+
 export interface UnitAssetMeta {
   id: string;
   name: string;
@@ -305,6 +317,8 @@ export interface UnitAssetMeta {
   /** Procedural silhouette style if no custom .glb scan is provided. */
   silhouette: 'marine' | 'terminator' | 'dreadnought' | 'tank' | 'monster' | 'custom-glb';
   glbHash?: string;
+  /** Lightweight color palette extracted from GLB/model for fast visual disambiguation. */
+  colorSignature?: ColorSignature;
   /** Optional precomputed DINOv2-ViT-S multi-view embeddings for local/desktop pose matching. */
   templates?: TemplateViewEmbedding[];
 }
@@ -329,6 +343,7 @@ export interface PlacedUnit {
   colorHex: string;
   silhouette: UnitAssetMeta['silhouette'];
   glbHash?: string;
+  colorSignature?: ColorSignature;
   /** Localization confidence in [0, 1]. */
   confidence: number;
 }
@@ -425,5 +440,7 @@ export interface LocalizationResult {
     dinov2Used: boolean;
     searchBoundsM?: [number, number, number, number];
     baselineMatchedFrames?: number;
+    camSpreadM?: number;
+    clusters?: Array<{ xM: number; yM: number; zM: number; diameterM: number; heightM: number; occ: number }>;
   };
 }

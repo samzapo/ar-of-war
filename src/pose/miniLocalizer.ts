@@ -4,6 +4,7 @@ import {
   BoardPreset,
   BoardTagSpec,
   CameraIntrinsics,
+  ColorSignature,
   getEffectiveFootprintM,
   LocalizationRequest,
   LocalizationResult,
@@ -33,6 +34,7 @@ export interface DetectedMiniCandidate {
   estimatedHeightM: number;
   occupancyScore: number;
   supportPlaneId: string;
+  colorSignature?: ColorSignature;
 }
 
 export interface MultiViewCarvingOptions {
@@ -89,9 +91,21 @@ export function localizeMinisFromMasks(
 
   // Clone masks so higher-plane confirmed detections can mask out their silhouettes before checking floor.
   const workingMasks = frames.map((f) => new Uint8Array(f.mask));
+  const camSpreadM = computeCameraSpreadM(frames);
+
+  // Low-parallax sweeps (e.g., stationary TV webcam or steady handheld pose) lack baseline parallax to carve
+  // vertical rays; unprojecting 2D foreground connected components to their ground-contact pixel avoids
+  // slicing one tall mini into dozens of oblique trailing streak clusters.
+  if (camSpreadM < 0.09) {
+    const lowParallax = localizeLowParallaxComponents(frames, workingMasks, planes, options.boundsM);
+    if (lowParallax.length > 0) {
+      return resolveBaseOverlaps(lowParallax);
+    }
+  }
+
   const candidates: DetectedMiniCandidate[] = [];
 
-  const columnOffsetsM = [0.006, 0.015, 0.024];
+  const columnOffsetsM = [0.004, 0.013, 0.024];
 
   for (const plane of planes) {
     const minX = options.boundsM ? Math.max(plane.minXM, options.boundsM[0]) : plane.minXM;
@@ -151,6 +165,16 @@ export function localizeMinisFromMasks(
       const estHeightM = estimateColumnHeight(frames, workingMasks, blob.xM, blob.yM, plane.zM, minViews);
       if (estHeightM < 0.016) continue; // reject flat < 16 mm noise
 
+      const colorSignature = extractCandidateColorFromFrames(
+        frames,
+        workingMasks,
+        blob.xM,
+        blob.yM,
+        plane.zM,
+        blob.diameterM,
+        estHeightM,
+      );
+
       candidates.push({
         xM: blob.xM,
         yM: blob.yM,
@@ -159,6 +183,7 @@ export function localizeMinisFromMasks(
         estimatedHeightM: estHeightM,
         occupancyScore: blob.score,
         supportPlaneId: plane.id,
+        colorSignature,
       });
 
       // Suppress foreground pixels belonging to this confirmed elevated model so it doesn't ghost onto floor 0.
@@ -170,6 +195,322 @@ export function localizeMinisFromMasks(
 
   // Enforce non-overlapping Citadel base separation on identical support levels.
   return resolveBaseOverlaps(candidates);
+}
+
+function computeCameraSpreadM(frames: BinaryMaskFrame[]): number {
+  if (frames.length <= 1) return 0;
+  const centers = frames.map((f) => getCameraCenterInBoard(f.pose));
+  let maxDist = 0;
+  for (let i = 0; i < centers.length; i++) {
+    for (let j = i + 1; j < centers.length; j++) {
+      const d = Math.hypot(
+        centers[i][0] - centers[j][0],
+        centers[i][1] - centers[j][1],
+        centers[i][2] - centers[j][2],
+      );
+      if (d > maxDist) maxDist = d;
+    }
+  }
+  return maxDist;
+}
+
+function localizeLowParallaxComponents(
+  frames: BinaryMaskFrame[],
+  workingMasks: Uint8Array[],
+  planes: SupportPlane[],
+  boundsM?: [number, number, number, number],
+): DetectedMiniCandidate[] {
+  const refIdx = frames.length >> 1;
+  const ref = frames[refIdx];
+  const W = ref.width;
+  const H = ref.height;
+  const n = W * H;
+
+  // Build temporal consensus mask aligned to the reference view so single-frame flicker vanishes.
+  const consensus = new Uint8Array(n);
+  const minVoteCount = frames.length >= 3 ? Math.ceil(frames.length * 0.55) : 1;
+  const homographies = frames.map((f, idx) =>
+    idx === refIdx ? null : computeGroundHomography3x3(ref.pose, ref.intrinsics, f.pose, f.intrinsics),
+  );
+
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    for (let x = 0; x < W; x++) {
+      if (workingMasks[refIdx][row + x] === 0) continue;
+      let votes = 1;
+      for (let fIdx = 0; fIdx < frames.length; fIdx++) {
+        if (fIdx === refIdx) continue;
+        const Hm = homographies[fIdx];
+        let ux = x;
+        let vy = y;
+        if (Hm) {
+          const w = Hm[6] * x + Hm[7] * y + Hm[8];
+          if (Math.abs(w) < 1e-6) continue;
+          ux = Math.round((Hm[0] * x + Hm[1] * y + Hm[2]) / w);
+          vy = Math.round((Hm[3] * x + Hm[4] * y + Hm[5]) / w);
+        }
+        const fm = workingMasks[fIdx];
+        let hit = false;
+        for (let dy = -1; dy <= 1 && !hit; dy++) {
+          const ny = vy + dy;
+          if (ny < 0 || ny >= frames[fIdx].height) continue;
+          const fRow = ny * frames[fIdx].width;
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = ux + dx;
+            if (nx >= 0 && nx < frames[fIdx].width && fm[fRow + nx] > 0) {
+              hit = true;
+              break;
+            }
+          }
+        }
+        if (hit) votes++;
+      }
+      if (votes >= minVoteCount) {
+        consensus[row + x] = 1;
+      }
+    }
+  }
+
+  // Extract 2D connected components (with 2-px bridge radius so thin limbs/bases stay unified).
+  const visited = new Uint8Array(n);
+  const queue = new Int32Array(n);
+  const camCenter = getCameraCenterInBoard(ref.pose);
+  const candidates: DetectedMiniCandidate[] = [];
+
+  const maxNoiseArea = Math.round(n * 0.16);
+  for (let i = 0; i < n; i++) {
+    if (consensus[i] === 0 || visited[i] === 1) continue;
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = i;
+    visited[i] = 1;
+
+    const ys: number[] = [];
+    const xs: number[] = [];
+    let minU = W;
+    let maxU = 0;
+    let minV = H;
+    let maxV = 0;
+    let sumR = 0;
+    let sumG = 0;
+    let sumB = 0;
+    let satR = 0;
+    let satG = 0;
+    let satB = 0;
+    let satCnt = 0;
+
+    while (head < tail) {
+      const idx = queue[head++];
+      const py = (idx / W) | 0;
+      const px = idx - py * W;
+      xs.push(px);
+      ys.push(py);
+      if (px < minU) minU = px;
+      if (px > maxU) maxU = px;
+      if (py < minV) minV = py;
+      if (py > maxV) maxV = py;
+
+      if (ref.rgba) {
+        const rp = idx * 4;
+        const r = ref.rgba[rp] / 255;
+        const g = ref.rgba[rp + 1] / 255;
+        const b = ref.rgba[rp + 2] / 255;
+        sumR += r;
+        sumG += g;
+        sumB += b;
+        if (Math.max(r, g, b) - Math.min(r, g, b) > 0.12) {
+          satR += r;
+          satG += g;
+          satB += b;
+          satCnt++;
+        }
+      }
+
+      for (let dy = -2; dy <= 2; dy++) {
+        const ny = py + dy;
+        if (ny < 0 || ny >= H) continue;
+        const nRow = ny * W;
+        for (let dx = -2; dx <= 2; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = px + dx;
+          if (nx < 0 || nx >= W) continue;
+          const nIdx = nRow + nx;
+          if (visited[nIdx] === 0 && consensus[nIdx] > 0) {
+            visited[nIdx] = 1;
+            queue[tail++] = nIdx;
+          }
+        }
+      }
+    }
+
+    const area = xs.length;
+    if (area < 45 || area > maxNoiseArea) continue;
+
+    // Locate the ground-contact pixel at bottom 94th percentile of the 2D silhouette.
+    const sortedY = ys.slice().sort((a, b) => a - b);
+    const vBot = sortedY[Math.min(sortedY.length - 1, Math.floor(sortedY.length * 0.94))];
+    const bottomBandXs: number[] = [];
+    for (let k = 0; k < area; k++) {
+      if (ys[k] >= vBot - 5 && ys[k] <= maxV) {
+        bottomBandXs.push(xs[k]);
+      }
+    }
+    bottomBandXs.sort((a, b) => a - b);
+    const uBot = bottomBandXs.length > 0 ? bottomBandXs[bottomBandXs.length >> 1] : (minU + maxU) * 0.5;
+
+    // Pick matching horizontal support plane (highest elevated plane containing projection, else floor z=0).
+    let chosenPt: [number, number, number] | null = null;
+    let chosenPlane: SupportPlane | null = null;
+    for (const plane of planes) {
+      const minX = boundsM ? Math.max(plane.minXM, boundsM[0]) : plane.minXM;
+      const maxX = boundsM ? Math.min(plane.maxXM, boundsM[1]) : plane.maxXM;
+      const minY = boundsM ? Math.max(plane.minYM, boundsM[2]) : plane.minYM;
+      const maxY = boundsM ? Math.min(plane.maxYM, boundsM[3]) : plane.maxYM;
+      if (maxX <= minX || maxY <= minY) continue;
+      const pt = unprojectPixelToPlaneZ(ref.pose, ref.intrinsics, uBot, vBot, plane.zM);
+      if (!pt) continue;
+      if (pt[0] < minX || pt[0] > maxX || pt[1] < minY || pt[1] > maxY) continue;
+      chosenPt = pt;
+      chosenPlane = plane;
+      break;
+    }
+    if (!chosenPt || !chosenPlane) continue;
+
+    const camDist = Math.hypot(
+      chosenPt[0] - camCenter[0],
+      chosenPt[1] - camCenter[1],
+      chosenPt[2] - camCenter[2],
+    );
+    if (camDist < 0.1 || camDist > 1.75) continue;
+
+    // Binary search physical height h above support plane so [x, y, z + h] projects to top row minV.
+    let lo = 0.004;
+    let hi = 0.25;
+    for (let it = 0; it < 14; it++) {
+      const mid = (lo + hi) * 0.5;
+      const topProj = projectBoardPoint(ref.pose, ref.intrinsics, [
+        chosenPt[0],
+        chosenPt[1],
+        chosenPlane.zM + mid,
+      ]);
+      if (topProj.zCam <= 0.04 || topProj.v > minV) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    const estHeightM = (lo + hi) * 0.5;
+    if (estHeightM < 0.016 || estHeightM > 0.23) continue;
+
+    const estDiamM = Math.max(
+      0.024,
+      Math.min(0.24, ((maxU - minU + 1) * camDist) / Math.max(120, ref.intrinsics.fx)),
+    );
+    if (estDiamM > 0.22 && area > n * 0.08) continue;
+
+    // Nudge ground contact ~25% of base radius along the horizontal camera ray so base center matches ground contact.
+    const rayDx = chosenPt[0] - camCenter[0];
+    const rayDy = chosenPt[1] - camCenter[1];
+    const rayLen = Math.hypot(rayDx, rayDy);
+    const nudgeM = Math.min(0.014, estDiamM * 0.16);
+    const xM = rayLen > 1e-4 ? chosenPt[0] + (rayDx / rayLen) * nudgeM : chosenPt[0];
+    const yM = rayLen > 1e-4 ? chosenPt[1] + (rayDy / rayLen) * nudgeM : chosenPt[1];
+
+    const colorSignature: ColorSignature | undefined = ref.rgba
+      ? {
+          meanRgb: [sumR / area, sumG / area, sumB / area],
+          accentRgb: satCnt > 0 ? [satR / satCnt, satG / satCnt, satB / satCnt] : undefined,
+          saturatedFrac: satCnt / area,
+        }
+      : undefined;
+
+    candidates.push({
+      xM,
+      yM,
+      zM: chosenPlane.zM,
+      estimatedDiameterM: estDiamM,
+      estimatedHeightM: estHeightM,
+      occupancyScore: Math.min(1, 0.72 + Math.min(0.28, area / 1800)),
+      supportPlaneId: chosenPlane.id,
+      colorSignature,
+    });
+  }
+
+  return candidates;
+}
+
+function extractCandidateColorFromFrames(
+  frames: BinaryMaskFrame[],
+  masks: Uint8Array[],
+  xM: number,
+  yM: number,
+  zM: number,
+  diameterM: number,
+  heightM: number,
+): ColorSignature | undefined {
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  let cnt = 0;
+  let satR = 0;
+  let satG = 0;
+  let satB = 0;
+  let satCnt = 0;
+  const r = Math.max(0.025, diameterM * 0.55);
+
+  for (let i = 0; i < frames.length; i++) {
+    const f = frames[i];
+    if (!f.rgba) continue;
+    const pts: [number, number, number][] = [
+      [xM - r, yM - r, zM],
+      [xM + r, yM + r, zM],
+      [xM - r, yM + r, zM + heightM],
+      [xM + r, yM - r, zM + heightM],
+    ];
+    let minU = f.width;
+    let maxU = 0;
+    let minV = f.height;
+    let maxV = 0;
+    for (const pt of pts) {
+      const p = projectBoardPoint(f.pose, f.intrinsics, pt);
+      if (p.zCam <= 0.04) continue;
+      minU = Math.min(minU, p.u);
+      maxU = Math.max(maxU, p.u);
+      minV = Math.min(minV, p.v);
+      maxV = Math.max(maxV, p.v);
+    }
+    const x0 = Math.max(0, Math.floor(minU));
+    const x1 = Math.min(f.width - 1, Math.ceil(maxU));
+    const y0 = Math.max(0, Math.floor(minV));
+    const y1 = Math.min(f.height - 1, Math.ceil(maxV));
+    for (let y = y0; y <= y1; y += 2) {
+      const row = y * f.width;
+      for (let x = x0; x <= x1; x += 2) {
+        if (masks[i][row + x] === 0) continue;
+        const p = (row + x) * 4;
+        const cr = f.rgba[p] / 255;
+        const cg = f.rgba[p + 1] / 255;
+        const cb = f.rgba[p + 2] / 255;
+        sumR += cr;
+        sumG += cg;
+        sumB += cb;
+        cnt++;
+        if (Math.max(cr, cg, cb) - Math.min(cr, cg, cb) > 0.12) {
+          satR += cr;
+          satG += cg;
+          satB += cb;
+          satCnt++;
+        }
+      }
+    }
+  }
+
+  if (cnt < 8) return undefined;
+  return {
+    meanRgb: [sumR / cnt, sumG / cnt, sumB / cnt],
+    accentRgb: satCnt > 0 ? [satR / satCnt, satG / satCnt, satB / satCnt] : undefined,
+    saturatedFrac: satCnt / cnt,
+  };
 }
 
 function extractPeaksFromScoreGrid(
@@ -463,7 +804,7 @@ export function computeSweepVisibleFloorBounds(
   preset: BoardPreset,
   marginM = 0.14,
 ): [number, number, number, number] {
-  const padPerimeter = 0.25;
+  const padPerimeter = 0.05;
   const fullMinX = -padPerimeter;
   const fullMaxX = preset.matWidthM + padPerimeter;
   const fullMinY = -padPerimeter;
@@ -601,10 +942,22 @@ export function computeForegroundMaskFromRgba(
     const gain = sumBase > 200 ? Math.max(0.65, Math.min(1.5, sumCurr / sumBase)) : 1.0;
 
     for (let i = 0, p = 0; i < n; i++, p += 4) {
-      const dr = Math.abs(rgba[p] - Math.min(255, baselineRgba[p] * gain));
-      const dg = Math.abs(rgba[p + 1] - Math.min(255, baselineRgba[p + 1] * gain));
-      const db = Math.abs(rgba[p + 2] - Math.min(255, baselineRgba[p + 2] * gain));
-      if (dr + dg + db > 76) {
+      const cr = rgba[p];
+      const cg = rgba[p + 1];
+      const cb = rgba[p + 2];
+      const br = Math.min(255, baselineRgba[p] * gain);
+      const bg = Math.min(255, baselineRgba[p + 1] * gain);
+      const bb = Math.min(255, baselineRgba[p + 2] * gain);
+      const rgbDiff = Math.abs(cr - br) + Math.abs(cg - bg) + Math.abs(cb - bb);
+      if (rgbDiff <= 76) continue;
+      // Reject mild lighting/shadow shifts that preserve normalized pixel chromaticity.
+      const sumC = cr + cg + cb + 24;
+      const sumB = br + bg + bb + 24;
+      const chromaDiff =
+        Math.abs(cr / sumC - br / sumB) +
+        Math.abs(cg / sumC - bg / sumB) +
+        Math.abs(cb / sumC - bb / sumB);
+      if (chromaDiff >= 0.042 || rgbDiff > 130) {
         mask[i] = 1;
       }
     }
@@ -657,20 +1010,39 @@ export function computeForegroundMaskFromRgba(
           }
         }
       } else {
-        // Light mat, wood desk, grey felt, or tabletop surface: adaptive median-background deviation.
+        // Light mat, wood desk, grey felt, or patterned rug: combine chromaticity + adaptive brightness deviation.
         const diffs: number[] = [];
+        const chromaDevs: number[] = [];
+        const bgRg = bgR - bgG;
+        const bgGb = bgG - bgB;
+        const bgBr = bgB - bgR;
         for (let k = 0; k < rs.length; k++) {
           diffs.push(Math.abs(rs[k] - bgR) + Math.abs(gs[k] - bgG) + Math.abs(bs[k] - bgB));
+          chromaDevs.push(
+            Math.abs((rs[k] - gs[k]) - bgRg) +
+              Math.abs((gs[k] - bs[k]) - bgGb) +
+              Math.abs((bs[k] - rs[k]) - bgBr),
+          );
         }
         diffs.sort((a, b) => a - b);
+        chromaDevs.sort((a, b) => a - b);
         const madRgb = diffs[diffs.length >> 1];
-        const thresh = Math.max(54, Math.min(130, madRgb * 3.1));
+        const madChroma = chromaDevs[chromaDevs.length >> 1];
+        // On high-texture neutral rugs (madRgb > 18), prevent grey/cream pattern swirls from flooding foreground
+        // while keeping painted miniatures (chroma contrast) and deep shadows clearly separated.
+        const lumThresh =
+          madRgb > 18
+            ? Math.max(122, Math.min(185, madRgb * 4.8))
+            : Math.max(58, Math.min(130, madRgb * 3.1));
+        const chromaThresh = Math.max(46, Math.min(105, madChroma * 3.2 + 24));
         for (let i = 0, p = 0; i < n; i++, p += 4) {
-          const d =
-            Math.abs(rgba[p] - bgR) +
-            Math.abs(rgba[p + 1] - bgG) +
-            Math.abs(rgba[p + 2] - bgB);
-          if (d > thresh) {
+          const r = rgba[p];
+          const g = rgba[p + 1];
+          const b = rgba[p + 2];
+          const d = Math.abs(r - bgR) + Math.abs(g - bgG) + Math.abs(b - bgB);
+          const cDev =
+            Math.abs((r - g) - bgRg) + Math.abs((g - b) - bgGb) + Math.abs((b - r) - bgBr);
+          if (cDev > chromaThresh || d > lumThresh) {
             mask[i] = 1;
           }
         }
@@ -748,19 +1120,35 @@ function computeForegroundMaskViaGroundHomography(
 
       // Compare against 3x3 neighborhood in baseline to tolerate sub-pixel alignment jitter on grid lines.
       let minDiff = Infinity;
+      let bestBr = cr;
+      let bestBg = cg;
+      let bestBb = cb;
       for (let dy = -1; dy <= 1; dy++) {
         const bRow = (bvCenter + dy) * baseWidth;
         for (let dx = -1; dx <= 1; dx++) {
           const bp = (bRow + buCenter + dx) * 4;
-          const d =
-            Math.abs(cr - Math.min(255, baseRgba[bp] * gain)) +
-            Math.abs(cg - Math.min(255, baseRgba[bp + 1] * gain)) +
-            Math.abs(cb - Math.min(255, baseRgba[bp + 2] * gain));
-          if (d < minDiff) minDiff = d;
+          const br = Math.min(255, baseRgba[bp] * gain);
+          const bg = Math.min(255, baseRgba[bp + 1] * gain);
+          const bb = Math.min(255, baseRgba[bp + 2] * gain);
+          const d = Math.abs(cr - br) + Math.abs(cg - bg) + Math.abs(cb - bb);
+          if (d < minDiff) {
+            minDiff = d;
+            bestBr = br;
+            bestBg = bg;
+            bestBb = bb;
+          }
         }
       }
       if (minDiff > 82) {
-        mask[row + x] = 1;
+        const sumC = cr + cg + cb + 24;
+        const sumB = bestBr + bestBg + bestBb + 24;
+        const chromaDiff =
+          Math.abs(cr / sumC - bestBr / sumB) +
+          Math.abs(cg / sumC - bestBg / sumB) +
+          Math.abs(cb / sumC - bestBb / sumB);
+        if (chromaDiff >= 0.042 || minDiff > 135) {
+          mask[row + x] = 1;
+        }
       }
     }
   }
@@ -945,10 +1333,19 @@ export async function executeLocalizationJob(
   const searchBoundsM = computeSweepVisibleFloorBounds(decodedSweeps, preset);
   const searchAreaM2 = Math.max(0.01, (searchBoundsM[1] - searchBoundsM[0]) * (searchBoundsM[3] - searchBoundsM[2]));
   const adaptiveCellSizeM = Math.max(isDesk ? 0.004 : 0.005, Math.sqrt(searchAreaM2 / 40_000));
+  const camSpreadM = computeCameraSpreadM(decodedSweeps);
   const detected = localizeMinisFromMasks(decodedSweeps, req.supportPlanes, {
     cellSizeM: adaptiveCellSizeM,
     boundsM: searchBoundsM,
   });
+  const clusterSummary = detected.slice(0, 8).map((d) => ({
+    xM: Math.round(d.xM * 1000) / 1000,
+    yM: Math.round(d.yM * 1000) / 1000,
+    zM: Math.round(d.zM * 1000) / 1000,
+    diameterM: Math.round(d.estimatedDiameterM * 1000) / 1000,
+    heightM: Math.round(d.estimatedHeightM * 1000) / 1000,
+    occ: Math.round(d.occupancyScore * 100) / 100,
+  }));
 
   if (req.existingUnits !== undefined) {
     if (req.existingUnits.length === 0 || detected.length === 0) {
@@ -966,6 +1363,8 @@ export async function executeLocalizationJob(
           dinov2Used: false,
           searchBoundsM,
           baselineMatchedFrames,
+          camSpreadM: Math.round(camSpreadM * 1000) / 1000,
+          clusters: clusterSummary,
         },
       };
     }
@@ -1004,6 +1403,7 @@ export async function executeLocalizationJob(
       detected,
       assetById,
       dinov2Used ? { matcher, detObs } : undefined,
+      [0, preset.matWidthM, 0, preset.matDepthM],
     );
 
     return {
@@ -1020,6 +1420,8 @@ export async function executeLocalizationJob(
         dinov2Used,
         searchBoundsM,
         baselineMatchedFrames,
+        camSpreadM: Math.round(camSpreadM * 1000) / 1000,
+        clusters: clusterSummary,
       },
     };
   }
@@ -1116,23 +1518,32 @@ export function relocatePlacedUnits(
     matcher: DinoV2Matcher;
     detObs: ({ cameraAzimuthRad: number; cameraElevationDeg: number; embedding: number[] }[] | null)[];
   },
+  boardBoundsM?: [number, number, number, number],
 ): { units: PlacedUnit[]; matchedCount: number } {
   const out = existingUnits.map((u) => ({ ...u }));
   if (out.length === 0 || detections.length === 0) {
     return { units: out, matchedCount: 0 };
   }
 
-  const pairs: Array<{ unitIdx: number; detIdx: number; score: number; yawRad?: number; confidence: number }> = [];
+  const pairs: Array<{
+    unitIdx: number;
+    detIdx: number;
+    score: number;
+    colorScore: number;
+    yawRad?: number;
+    confidence: number;
+  }> = [];
   for (let ui = 0; ui < out.length; ui++) {
     const unit = out[ui];
     const footprint = getEffectiveFootprintM(unit);
     const asset = assetById.get(unit.assetId);
+    const modelColorSig = asset?.colorSignature ?? unit.colorSignature;
 
     for (let di = 0; di < detections.length; di++) {
       const det = detections[di];
       const sizeErr =
-        Math.abs(footprint.nominalDiamM - det.estimatedDiameterM) * 2.0 +
-        Math.abs(unit.heightM - det.estimatedHeightM);
+        Math.abs(footprint.nominalDiamM - det.estimatedDiameterM) * 1.8 +
+        Math.abs(unit.heightM - det.estimatedHeightM) * 1.2;
       let score = det.occupancyScore * 1.2 - sizeErr;
 
       // Prefer relocating user's scanned/uploaded custom GLB models cleanly ahead of generic defaults.
@@ -1140,9 +1551,24 @@ export function relocatePlacedUnits(
         score += 0.14;
       }
 
+      if (boardBoundsM) {
+        const insideBoard =
+          det.xM >= boardBoundsM[0] &&
+          det.xM <= boardBoundsM[1] &&
+          det.yM >= boardBoundsM[2] &&
+          det.yM <= boardBoundsM[3];
+        if (!insideBoard) score -= 0.45;
+      }
+
       const dist = Math.hypot(unit.xM - det.xM, unit.yM - det.yM);
       if (dist < 0.25) {
         score += (0.25 - dist) * 0.4;
+      }
+
+      let colorScore = 0;
+      if (modelColorSig && det.colorSignature) {
+        colorScore = compareColorSignatures(modelColorSig, det.colorSignature);
+        score += colorScore;
       }
 
       let yawRad: number | undefined;
@@ -1152,12 +1578,12 @@ export function relocatePlacedUnits(
         const match = visual.matcher.matchMultiViewCrops(obs, [asset], det.estimatedDiameterM, det.estimatedHeightM);
         if (match) {
           yawRad = match.yawRad;
-          score += (match.confidence - 0.5) * 1.1;
+          score += (match.confidence - 0.5) * 1.2;
           confidence = Math.min(0.99, 0.5 * det.occupancyScore + 0.5 * match.confidence);
         }
       }
 
-      pairs.push({ unitIdx: ui, detIdx: di, score, yawRad, confidence });
+      pairs.push({ unitIdx: ui, detIdx: di, score, colorScore, yawRad, confidence });
     }
   }
 
@@ -1168,6 +1594,8 @@ export function relocatePlacedUnits(
 
   for (const pair of pairs) {
     if (usedUnits.has(pair.unitIdx) || usedDets.has(pair.detIdx)) continue;
+    // Refuse severely mismatched achromatic noise (e.g., flat paper/furniture shadows) when genuine color fails.
+    if (pair.score < 0.1 && pair.colorScore < -0.25) continue;
     usedUnits.add(pair.unitIdx);
     usedDets.add(pair.detIdx);
 
@@ -1184,6 +1612,39 @@ export function relocatePlacedUnits(
   }
 
   return { units: out, matchedCount };
+}
+
+function compareColorSignatures(a: ColorSignature, b: ColorSignature): number {
+  const cos = (x: [number, number, number], y: [number, number, number]) => {
+    const nx = Math.hypot(x[0], x[1], x[2]);
+    const ny = Math.hypot(y[0], y[1], y[2]);
+    if (nx < 1e-4 || ny < 1e-4) return 0;
+    return (x[0] * y[0] + x[1] * y[1] + x[2] * y[2]) / (nx * ny);
+  };
+
+  let score = 0;
+  // Compare dominant saturated paint accents when model is chromatic (e.g., orange/blue/red miniatures).
+  if (a.saturatedFrac > 0.08) {
+    if (b.saturatedFrac < 0.025) {
+      // Painted mini vs flat black/grey paper or shadow: strong mismatch penalty.
+      score -= 0.65;
+    } else if (a.accentRgb && b.accentRgb) {
+      const accentSim = cos(a.accentRgb, b.accentRgb);
+      // Compare chromatic ratio deviations (hue invariance across room exposure).
+      const aRg = a.accentRgb[0] - a.accentRgb[1];
+      const aRb = a.accentRgb[0] - a.accentRgb[2];
+      const bRg = b.accentRgb[0] - b.accentRgb[1];
+      const bRb = b.accentRgb[0] - b.accentRgb[2];
+      const hueDiff = Math.abs(aRg - bRg) + Math.abs(aRb - bRb);
+      score += (accentSim - 0.85) * 2.5 + (0.28 - hueDiff) * 0.9;
+    }
+  }
+
+  const meanSim = cos(a.meanRgb, b.meanRgb);
+  const lumA = (a.meanRgb[0] + a.meanRgb[1] + a.meanRgb[2]) / 3;
+  const lumB = (b.meanRgb[0] + b.meanRgb[1] + b.meanRgb[2]) / 3;
+  score += (meanSim - 0.88) * 1.2 - Math.abs(lumA - lumB) * 0.35;
+  return Math.max(-0.9, Math.min(0.95, score));
 }
 
 function matchAssetByGeometry(

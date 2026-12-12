@@ -5,6 +5,7 @@ import { computeTagDimensionSegments } from '../board/boardConfig';
 import { normalizeGlbArrayBuffer } from '../storage/localStore';
 import {
   BoardPreset,
+  ColorSignature,
   getBaseSpec,
   getEffectiveFootprintM,
   INCH_TO_M,
@@ -674,6 +675,74 @@ export async function parseGlbToBoardObject(
     object: wrapper,
     sizeM: [size.x, size.y, size.z],
     supportPlanes,
+  };
+}
+
+/**
+ * Extracts a compact sRGB color palette from any parsed GLB / Three.js mesh hierarchy.
+ * Converts glTF linear vertex colors (`COLOR_0`) to sRGB so camera pixel comparisons match directly.
+ */
+export function extractObjectColorSignature(root: THREE.Object3D): ColorSignature | undefined {
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  let count = 0;
+
+  let satR = 0;
+  let satG = 0;
+  let satB = 0;
+  let satCount = 0;
+
+  const toSrgb = (lin: number) => Math.max(0, Math.min(1, Math.pow(Math.max(0, lin), 1 / 2.2)));
+
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh || !mesh.geometry) return;
+    const colorAttr = mesh.geometry.getAttribute('color');
+    if (colorAttr && colorAttr.count > 0) {
+      const step = Math.max(1, Math.floor(colorAttr.count / 1200));
+      for (let i = 0; i < colorAttr.count; i += step) {
+        const r = toSrgb(colorAttr.getX(i));
+        const g = toSrgb(colorAttr.getY(i));
+        const b = toSrgb(colorAttr.getZ(i));
+        sumR += r;
+        sumG += g;
+        sumB += b;
+        count++;
+        const sat = Math.max(r, g, b) - Math.min(r, g, b);
+        if (sat > 0.12) {
+          satR += r;
+          satG += g;
+          satB += b;
+          satCount++;
+        }
+      }
+      return;
+    }
+
+    const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+    if (mat && 'color' in mat && mat.color instanceof THREE.Color) {
+      const r = toSrgb(mat.color.r);
+      const g = toSrgb(mat.color.g);
+      const b = toSrgb(mat.color.b);
+      sumR += r;
+      sumG += g;
+      sumB += b;
+      count++;
+      if (Math.max(r, g, b) - Math.min(r, g, b) > 0.12) {
+        satR += r;
+        satG += g;
+        satB += b;
+        satCount++;
+      }
+    }
+  });
+
+  if (count === 0) return undefined;
+  return {
+    meanRgb: [sumR / count, sumG / count, sumB / count],
+    accentRgb: satCount > 0 ? [satR / satCount, satG / satCount, satB / satCount] : undefined,
+    saturatedFrac: satCount / count,
   };
 }
 

@@ -4,6 +4,7 @@ import {
   BoardCameraPose,
   BoardPreset,
   CameraIntrinsics,
+  ColorSignature,
   INCH_TO_M,
   PlacedUnit,
   SiteState,
@@ -14,6 +15,7 @@ import {
   createCuttingMatGroup,
   createTerrainObject,
   createUnitObject,
+  extractObjectColorSignature,
   OcclusionRenderMode,
   parseGlbToBoardObject,
 } from './models';
@@ -53,6 +55,7 @@ export class ArTabletopRenderer {
   private readonly selectionGroup = new THREE.Group();
 
   private readonly glbCache = new Map<string, THREE.Group>();
+  private readonly glbColorCache = new Map<string, ColorSignature>();
   private readonly raycaster = new THREE.Raycaster();
 
   private viewMode: ViewMode = 'orbit';
@@ -205,11 +208,23 @@ export class ArTabletopRenderer {
     if (this.glbCache.has(hash)) return;
     const parsed = await parseGlbToBoardObject(buffer, targetHeightM);
     this.glbCache.set(hash, parsed.object);
+    const sig = extractObjectColorSignature(parsed.object);
+    if (sig) this.glbColorCache.set(hash, sig);
     this.rebuildSceneObjects();
   }
 
   getRegisteredGlb(hash: string): THREE.Group | null {
     return this.glbCache.get(hash) ?? null;
+  }
+
+  getGlbColorSignature(hash: string): ColorSignature | undefined {
+    const cached = this.glbColorCache.get(hash);
+    if (cached) return cached;
+    const grp = this.glbCache.get(hash);
+    if (!grp) return undefined;
+    const sig = extractObjectColorSignature(grp);
+    if (sig) this.glbColorCache.set(hash, sig);
+    return sig;
   }
 
   unregisterGlbBlob(hash: string): void {
@@ -220,6 +235,7 @@ export class ArTabletopRenderer {
       if (m.isMesh) m.geometry?.dispose();
     });
     this.glbCache.delete(hash);
+    this.glbColorCache.delete(hash);
     this.rebuildSceneObjects();
   }
 

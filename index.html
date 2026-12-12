@@ -16,6 +16,22 @@
         <div id="three-root"></div>
         <canvas id="tag-overlay"></canvas>
 
+        <!-- Tiny center crosshair showing where Hold-to-Sync / scan focuses when started -->
+        <div id="ar-scan-crosshair" class="ar-scan-crosshair hidden" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke-linecap="round">
+            <line class="crosshair-outline" x1="12" y1="3" x2="12" y2="8.5" />
+            <line class="crosshair-outline" x1="12" y1="15.5" x2="12" y2="21" />
+            <line class="crosshair-outline" x1="3" y1="12" x2="8.5" y2="12" />
+            <line class="crosshair-outline" x1="15.5" y1="12" x2="21" y2="12" />
+            <line class="crosshair-stroke" x1="12" y1="3" x2="12" y2="8.5" />
+            <line class="crosshair-stroke" x1="12" y1="15.5" x2="12" y2="21" />
+            <line class="crosshair-stroke" x1="3" y1="12" x2="8.5" y2="12" />
+            <line class="crosshair-stroke" x1="15.5" y1="12" x2="21" y2="12" />
+            <circle class="crosshair-dot-outline" cx="12" cy="12" r="2.1" />
+            <circle class="crosshair-dot" cx="12" cy="12" r="1.25" />
+          </svg>
+        </div>
+
         <!-- Top floating HUD -->
         <header id="top-hud">
           <div class="hud-left">
@@ -320,7 +336,7 @@
                 <summary>Advanced Lens Override (Auto-detected during scan)</summary>
                 <label class="field" style="margin-top:6px;">
                   <span>Camera Vertical FOV: <strong id="fov-value">60</strong>&deg;</span>
-                  <input id="input-fov" type="range" min="42" max="80" step="1" value="60" />
+                  <input id="input-fov" type="range" min="35" max="95" step="1" value="60" />
                 </label>
               </details>
             </div>

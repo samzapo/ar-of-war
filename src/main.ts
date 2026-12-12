@@ -23,7 +23,7 @@ import { mergeSiteStates, P2pBattleRoom, parseTurnConfigJson, PeerPresence, Peer
 import { DinoV2Matcher } from './pose/dinov2Matcher';
 import { executeLocalizationJob } from './pose/miniLocalizer';
 import {
-  computeSyncFocusTarget,
+  computeCameraCenterFloorFocusTarget,
   computeSweepParallaxStats,
   formatHoldSweepPrompt,
   shouldAcceptHoldSweepFrame,
@@ -80,6 +80,7 @@ import {
   triggerSingleShotAutofocus,
 } from './vision/cameraTuning';
 import {
+  calibrateFovFromMultiTagFrame,
   Correspondence2D3D,
   estimateCameraIntrinsics,
   getCameraCenterInBoard,
@@ -112,6 +113,9 @@ interface HoldSyncSession {
   startedAtMs: number;
   lastCapturedMs: number;
   focus: SyncFocusTarget | null;
+  focusRadiusM: number;
+  focusLabel: string;
+  focusUnitCount: number;
   frames: SweepKeyframe[];
   centers: [number, number, number][];
   prevFrameLuma: Uint8Array | null;
@@ -251,6 +255,7 @@ class ArOfWarApp {
   private prevProcessLuma: Uint8Array | null = null;
   private lastLocFrameBroadcastMs = 0;
   private lastValidLivePose: { pose: BoardCameraPose; intrinsics: CameraIntrinsics; atMs: number } | null = null;
+  private lastAutoFovCalMs = 0;
 
   // Offscreen canvas for AprilTag detection + sweep keyframe capture.
   private readonly detCanvas = document.createElement('canvas');
@@ -435,6 +440,43 @@ class ArOfWarApp {
     el<HTMLElement>('exposure-bias-value').textContent =
       `${this.cameraExposureBiasPct > 0 ? '+' : ''}${this.cameraExposureBiasPct}%`;
     this.syncCameraOpticsUi();
+  }
+
+  private getFovStorageKey(vw: number, vh: number): string {
+    return vh > vw ? 'arw-fov-portrait' : 'arw-fov-landscape';
+  }
+
+  private restoreOrientationFov(vw: number, vh: number): void {
+    if (vw <= 0 || vh <= 0) return;
+    const isPortrait = vh > vw;
+    let fov = isPortrait ? 68 : 60;
+    try {
+      const saved = window.localStorage.getItem(this.getFovStorageKey(vw, vh));
+      if (saved !== null) {
+        const n = Number(saved);
+        if (Number.isFinite(n) && n >= 35 && n <= 95) fov = Math.round(n);
+      }
+    } catch {
+      // Ignore private browsing storage errors.
+    }
+    this.verticalFovDeg = fov;
+    el<HTMLInputElement>('input-fov').value = String(fov);
+    el<HTMLElement>('fov-value').textContent = String(fov);
+  }
+
+  private applyCalibratedFov(fovDeg: number, vw: number, vh: number): void {
+    if (!Number.isFinite(fovDeg)) return;
+    const clamped = Math.max(35, Math.min(95, Math.round(fovDeg)));
+    this.verticalFovDeg = clamped;
+    el<HTMLInputElement>('input-fov').value = String(clamped);
+    el<HTMLElement>('fov-value').textContent = String(clamped);
+    if (vw > 0 && vh > 0) {
+      try {
+        window.localStorage.setItem(this.getFovStorageKey(vw, vh), String(clamped));
+      } catch {
+        // Ignore storage write errors.
+      }
+    }
   }
 
   private setNewBaseShape(shape: CustomBaseConfig['shape']): void {
@@ -961,6 +1003,7 @@ class ArOfWarApp {
       this.locFrameImgEl.classList.remove('active');
       el<HTMLElement>('ar-source-bar').classList.add('hidden');
       el<HTMLElement>('ar-unlocalized-hint').classList.add('hidden');
+      this.syncArScanCrosshair();
       this.clearTagOverlay();
       this.renderer.setArPerspectiveOwner(null);
       this.renderer.setArCameraPose(null, null);
@@ -1021,6 +1064,7 @@ class ArOfWarApp {
       await this.videoEl.play();
       const videoTrack = stream.getVideoTracks()[0];
       await applyOptimalCameraConstraints(videoTrack, this.cameraExposureBiasPct);
+      this.restoreOrientationFov(this.videoEl.videoWidth, this.videoEl.videoHeight);
       this.syncCameraOpticsUi();
       this.cameraStartedAtMs = performance.now();
       this.trackerFilter.reset();
@@ -1138,8 +1182,6 @@ class ArOfWarApp {
 
       const tags = detectAprilTags36h11(imgData.data, targetW, targetH);
 
-      const detK = estimateCameraIntrinsics(targetW, targetH, this.verticalFovDeg);
-      this.latestDetIntrinsics = detK;
       const preset = getBoardPreset(this.localState.boardPresetId);
       const nowMs = performance.now();
 
@@ -1169,8 +1211,22 @@ class ArOfWarApp {
         }
       }
 
-      // Instantaneous unsmoothed PnP pose solved strictly from THIS exact frame's pixels!
-      const tagPose = solveBoardPoseFromTags(tags, activeTagSpecs, detK, nowMs, this.trackerFilter.getLatest());
+      // Opportunistically auto-calibrate vertical FOV when 2+ separated tags are held steady.
+      if (tags.length >= 2 && motionDelta <= 6.0 && nowMs - this.lastAutoFovCalMs >= 1400) {
+        const fovCal = calibrateFovFromMultiTagFrame(tags, activeTagSpecs, targetW, targetH);
+        if (fovCal) {
+          this.lastAutoFovCalMs = nowMs;
+          const nextFov = 0.65 * this.verticalFovDeg + 0.35 * fovCal.fovDeg;
+          this.applyCalibratedFov(nextFov, vw, vh);
+        }
+      }
+
+      const detK = estimateCameraIntrinsics(targetW, targetH, this.verticalFovDeg);
+      this.latestDetIntrinsics = detK;
+
+      // Waypoint AprilTag PnP initialized with continuous keypoint SLAM attitude so planar flips cannot jump.
+      const priorPose = this.visualSlam.getLatestPose() ?? this.trackerFilter.getLatest();
+      const tagPose = solveBoardPoseFromTags(tags, activeTagSpecs, detK, nowMs, priorPose);
 
       const tagCorrs: Correspondence2D3D[] = [];
       if (tagPose) {
@@ -1202,7 +1258,8 @@ class ArOfWarApp {
       );
       const smoothed = this.trackerFilter.update(slam.pose, nowMs);
       this.latestRawPose = smoothed;
-      const instantPose = tagPose ?? (slam.mode === 'slam' ? slam.pose : null);
+      // Prefer frame-to-frame keypoint SLAM pose (never raw noisy single-tag PnP) for smooth unlagged localization.
+      const instantPose = slam.pose ?? tagPose;
       this.latestInstantPose = instantPose;
 
       const locQuality = assessPoseLocalizationQuality(
@@ -1449,79 +1506,98 @@ class ArOfWarApp {
     el<HTMLElement>('drawer').classList.remove('drawer-open');
   }
 
+  private syncArScanCrosshair(): void {
+    const crosshair = el<HTMLElement>('ar-scan-crosshair');
+    const show =
+      this.viewMode === 'ar' &&
+      this.activeArViewSource === 'local' &&
+      this.holdSyncSession === null &&
+      !this.baselineCapturing &&
+      this.scanSession?.phase !== 'capturing';
+    crosshair.classList.toggle('hidden', !show);
+    crosshair.classList.toggle(
+      'is-still-frame',
+      show && this.locFrameImgEl.classList.contains('active'),
+    );
+  }
+
   private updateArViewportDisplay(): void {
-    const sourceBar = el<HTMLElement>('ar-source-bar');
-    const unlocHint = el<HTMLElement>('ar-unlocalized-hint');
+    try {
+      const sourceBar = el<HTMLElement>('ar-source-bar');
+      const unlocHint = el<HTMLElement>('ar-unlocalized-hint');
 
-    if (this.viewMode !== 'ar') {
-      sourceBar.classList.add('hidden');
-      unlocHint.classList.add('hidden');
-      this.locFrameImgEl.classList.remove('active');
-      this.videoEl.classList.remove('active');
-      return;
-    }
-
-    const activelyRecordingOp =
-      this.scanSession !== null || this.holdSyncSession !== null || this.baselineCapturing;
-    sourceBar.classList.toggle('hidden', activelyRecordingOp);
-    el<HTMLButtonElement>('btn-ar-locked').classList.toggle('chip-active', this.arDisplayMode === 'locked');
-    el<HTMLButtonElement>('btn-ar-live').classList.toggle('chip-active', this.arDisplayMode === 'live');
-    this.renderArViewSources();
-
-    const vp = el<HTMLDivElement>('viewport');
-    const vpW = Math.max(1, vp.clientWidth);
-    const vpH = Math.max(1, vp.clientHeight);
-
-    if (activelyRecordingOp) {
-      this.locFrameImgEl.classList.remove('active');
-      if (this.cameraStream) this.videoEl.classList.add('active');
-      unlocHint.classList.add('hidden');
-      this.renderer.setArPerspectiveOwner(null);
-      return;
-    }
-
-    if (this.activeArViewSource !== 'local') {
-      const remoteSnap = this.remoteLocalizedFrames.get(this.activeArViewSource);
-      if (remoteSnap) {
+      if (this.viewMode !== 'ar') {
+        sourceBar.classList.add('hidden');
+        unlocHint.classList.add('hidden');
+        this.locFrameImgEl.classList.remove('active');
         this.videoEl.classList.remove('active');
-        if (this.locFrameImgEl.src !== remoteSnap.jpegDataUrl) {
-          this.locFrameImgEl.src = remoteSnap.jpegDataUrl;
+        return;
+      }
+
+      const activelyRecordingOp =
+        this.scanSession !== null || this.holdSyncSession !== null || this.baselineCapturing;
+      sourceBar.classList.toggle('hidden', activelyRecordingOp);
+      el<HTMLButtonElement>('btn-ar-locked').classList.toggle('chip-active', this.arDisplayMode === 'locked');
+      el<HTMLButtonElement>('btn-ar-live').classList.toggle('chip-active', this.arDisplayMode === 'live');
+      this.renderArViewSources();
+
+      const vp = el<HTMLDivElement>('viewport');
+      const vpW = Math.max(1, vp.clientWidth);
+      const vpH = Math.max(1, vp.clientHeight);
+
+      if (activelyRecordingOp) {
+        this.locFrameImgEl.classList.remove('active');
+        if (this.cameraStream) this.videoEl.classList.add('active');
+        unlocHint.classList.add('hidden');
+        this.renderer.setArPerspectiveOwner(null);
+        return;
+      }
+
+      if (this.activeArViewSource !== 'local') {
+        const remoteSnap = this.remoteLocalizedFrames.get(this.activeArViewSource);
+        if (remoteSnap) {
+          this.videoEl.classList.remove('active');
+          if (this.locFrameImgEl.src !== remoteSnap.jpegDataUrl) {
+            this.locFrameImgEl.src = remoteSnap.jpegDataUrl;
+          }
+          this.locFrameImgEl.classList.add('active');
+          unlocHint.classList.add('hidden');
+          this.clearTagOverlay();
+          this.renderer.setArPerspectiveOwner(remoteSnap.siteId);
+          const mapped = mapVideoIntrinsicsToCoverViewport(remoteSnap.intrinsics, vpW, vpH, 'contain');
+          this.renderer.setArCameraPose(remoteSnap.pose, mapped.intrinsics);
+          this.setTagBadge(`${remoteSnap.siteName} · ${remoteSnap.qualityLabel}`, 'pill-ok');
+          return;
+        }
+        this.activeArViewSource = 'local';
+      }
+
+      this.renderer.setArPerspectiveOwner(null);
+      if (this.arDisplayMode === 'locked' && !this.awaitingFreshLocalFrame && this.localWellLocalizedFrame) {
+        const snap = this.localWellLocalizedFrame;
+        this.videoEl.classList.remove('active');
+        if (this.locFrameImgEl.src !== snap.jpegDataUrl) {
+          this.locFrameImgEl.src = snap.jpegDataUrl;
         }
         this.locFrameImgEl.classList.add('active');
         unlocHint.classList.add('hidden');
         this.clearTagOverlay();
-        this.renderer.setArPerspectiveOwner(remoteSnap.siteId);
-        const mapped = mapVideoIntrinsicsToCoverViewport(remoteSnap.intrinsics, vpW, vpH, 'contain');
-        this.renderer.setArCameraPose(remoteSnap.pose, mapped.intrinsics);
-        this.setTagBadge(`${remoteSnap.siteName} · ${remoteSnap.qualityLabel}`, 'pill-ok');
+        const mapped = mapVideoIntrinsicsToCoverViewport(snap.intrinsics, vpW, vpH, 'contain');
+        this.renderer.setArCameraPose(snap.pose, mapped.intrinsics);
+        this.setTagBadge(`Locked · ${snap.qualityLabel}`, 'pill-ok');
         return;
       }
-      this.activeArViewSource = 'local';
-    }
 
-    this.renderer.setArPerspectiveOwner(null);
-    if (this.arDisplayMode === 'locked' && !this.awaitingFreshLocalFrame && this.localWellLocalizedFrame) {
-      const snap = this.localWellLocalizedFrame;
-      this.videoEl.classList.remove('active');
-      if (this.locFrameImgEl.src !== snap.jpegDataUrl) {
-        this.locFrameImgEl.src = snap.jpegDataUrl;
+      this.locFrameImgEl.classList.remove('active');
+      if (this.cameraStream) {
+        this.videoEl.classList.add('active');
       }
-      this.locFrameImgEl.classList.add('active');
-      unlocHint.classList.add('hidden');
-      this.clearTagOverlay();
-      const mapped = mapVideoIntrinsicsToCoverViewport(snap.intrinsics, vpW, vpH, 'contain');
-      this.renderer.setArCameraPose(snap.pose, mapped.intrinsics);
-      this.setTagBadge(`Locked · ${snap.qualityLabel}`, 'pill-ok');
-      return;
-    }
-
-    this.locFrameImgEl.classList.remove('active');
-    if (this.cameraStream) {
-      this.videoEl.classList.add('active');
-    }
-    if (!this.lastValidLivePose || performance.now() - this.lastValidLivePose.atMs >= 450) {
-      this.renderer.setArCameraPose(null, null);
-      unlocHint.classList.remove('hidden');
+      if (!this.lastValidLivePose || performance.now() - this.lastValidLivePose.atMs >= 450) {
+        this.renderer.setArCameraPose(null, null);
+        unlocHint.classList.remove('hidden');
+      }
+    } finally {
+      this.syncArScanCrosshair();
     }
   }
 
@@ -1677,7 +1753,28 @@ class ArOfWarApp {
     }
 
     const selectedUnitIds = this.selectedPieces.filter((p) => p.kind === 'unit').map((p) => p.id);
-    const focus = computeSyncFocusTarget(this.localState.units, selectedUnitIds);
+    const selectedSet = new Set(selectedUnitIds);
+    const selectedUnits = selectedSet.size > 0 ? this.localState.units.filter((u) => selectedSet.has(u.id)) : [];
+    const targetUnits = selectedUnits.length > 0 ? selectedUnits : this.localState.units;
+    const focusLabel =
+      targetUnits.length === 1
+        ? targetUnits[0].label
+        : selectedUnits.length > 0
+          ? `${targetUnits.length} selected units`
+          : 'target area';
+    const maxSpanM = targetUnits.reduce(
+      (acc, u) => Math.max(acc, u.footprintWidthM ?? 0.04, u.footprintDepthM ?? 0.04),
+      0.04,
+    );
+    const focusRadiusM = Math.max(0.085, Math.min(0.24, maxSpanM * 0.5 + 0.055));
+    // Anchor the pivot circle strictly on the tabletop floor at the center of the camera view when scan starts.
+    const focus = computeCameraCenterFloorFocusTarget(
+      this.latestInstantPose ?? this.latestRawPose,
+      this.latestDetIntrinsics,
+      focusRadiusM,
+      focusLabel,
+      targetUnits.length,
+    );
     void triggerSingleShotAutofocus(this.cameraStream?.getVideoTracks()[0]);
 
     this.holdSyncSession = {
@@ -1685,6 +1782,9 @@ class ArOfWarApp {
       startedAtMs: performance.now(),
       lastCapturedMs: 0,
       focus,
+      focusRadiusM,
+      focusLabel,
+      focusUnitCount: targetUnits.length,
       frames: [],
       centers: [],
       prevFrameLuma: null,
@@ -1695,7 +1795,7 @@ class ArOfWarApp {
     syncBtn.classList.add('is-recording');
     this.updateArViewportDisplay();
     this.renderer.setSyncFocusGuide(focus, 'need-pan');
-    this.syncHoldSweepHud(false);
+    this.syncHoldSweepHud(focus !== null);
   }
 
   private releaseHoldSyncSweep(pointerId: number): void {
@@ -1747,6 +1847,16 @@ class ArOfWarApp {
 
     const activePose = instantPose ?? this.latestRawPose;
     if (activePose) {
+      // If press happened before first lock, latch floor-center world point once and keep it affixed for the scan.
+      if (!sess.focus) {
+        sess.focus = computeCameraCenterFloorFocusTarget(
+          activePose,
+          detK,
+          sess.focusRadiusM,
+          sess.focusLabel,
+          sess.focusUnitCount,
+        );
+      }
       const camCenter = getCameraCenterInBoard(activePose);
       if (
         shouldAcceptHoldSweepFrame(
@@ -1826,8 +1936,13 @@ class ArOfWarApp {
       return;
     }
 
-    const selectedUnitIds = this.selectedPieces.filter((p) => p.kind === 'unit').map((p) => p.id);
-    const focus = computeSyncFocusTarget(this.localState.units, selectedUnitIds);
+    const focus = computeCameraCenterFloorFocusTarget(
+      this.latestInstantPose ?? this.latestRawPose,
+      this.latestDetIntrinsics,
+      0.095,
+      'target area',
+      this.localState.units.length,
+    );
     this.renderer.setSyncFocusGuide(focus, 'need-pan');
     const syncBtn = el<HTMLButtonElement>('btn-sync-sweep');
     syncBtn.classList.add('is-syncing');
@@ -2577,6 +2692,7 @@ class ArOfWarApp {
     sess.phase = 'capturing';
     sess.captureStartedAtMs = performance.now();
     sess.prevFrameLuma = null;
+    this.syncArScanCrosshair();
     this.prepareScanHudForCapture(sess.kind);
     this.renderScanCompassRing();
     this.debugRecorder.recordEvent('scan_started', `User started scan capture for "${el<HTMLInputElement>('input-scan-name').value}"`, {
@@ -2595,6 +2711,7 @@ class ArOfWarApp {
     sess.phase = 'ready';
     sess.captureStartedAtMs = 0;
     sess.prevFrameLuma = null;
+    this.syncArScanCrosshair();
     this.prepareScanHudForReady(sess.kind);
     this.renderScanCompassRing();
     this.toast(`Aim at "${el<HTMLInputElement>('input-scan-name').value}" and tap Start Scan when ready!`);
@@ -2840,6 +2957,7 @@ class ArOfWarApp {
 
     // Pause capture immediately so the old model isn't re-scanned while being swapped off the coaster.
     sess.phase = 'awaiting-swap';
+    this.syncArScanCrosshair();
     el<HTMLButtonElement>('btn-scan-start').classList.add('hidden');
     el<HTMLButtonElement>('btn-scan-reconstruct').classList.add('hidden');
     el<HTMLButtonElement>('btn-scan-next').classList.remove('hidden');
@@ -2915,10 +3033,8 @@ class ArOfWarApp {
       this.syncDebugUi();
     }
 
-    // Apply auto-calibrated phone camera FOV across the app.
-    this.verticalFovDeg = Math.round(result.calibratedFovDeg);
-    el<HTMLInputElement>('input-fov').value = String(this.verticalFovDeg);
-    el<HTMLElement>('fov-value').textContent = String(this.verticalFovDeg);
+    // Apply and persist auto-calibrated phone camera FOV across the app.
+    this.applyCalibratedFov(result.calibratedFovDeg, this.videoEl.videoWidth, this.videoEl.videoHeight);
 
     const hash = await sha256Hex(result.glbBuffer);
     await saveGlbBlob(hash, result.glbBuffer);

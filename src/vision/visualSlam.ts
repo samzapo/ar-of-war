@@ -7,6 +7,7 @@ import {
   projectBoardPoint,
   projectToSO3,
   refinePoseLM,
+  rotationAngleDeg,
   unprojectPixelToPlaneZ,
 } from './pnpSolver';
 
@@ -80,6 +81,11 @@ export class VisualFeatureSlam {
   private readonly maxTracks = 140;
   private readonly maxMapPoints = 600;
   private boardBounds: [number, number, number, number] = getBattlefieldBoundsM();
+  private waypointDriftFrames = 0;
+
+  getLatestPose(): BoardCameraPose | null {
+    return this.prevPose;
+  }
 
   setBoardPreset(preset: BoardPreset): void {
     this.boardBounds = getBattlefieldBoundsM(preset);
@@ -92,6 +98,7 @@ export class VisualFeatureSlam {
     this.prevPrevPose = null;
     this.tracks = [];
     this.mapPoints.clear();
+    this.waypointDriftFrames = 0;
   }
 
   /**
@@ -107,7 +114,7 @@ export class VisualFeatureSlam {
     tagCorrs: Correspondence2D3D[],
     nowMs = Date.now(),
   ): SlamUpdateResult {
-    const pyr = buildGrayPyramid(rgba, width, height, 4);
+    const pyr = buildGrayPyramid(rgba, width, height, 5);
 
     // First lock ever: require tagPose to anchor metric scale and coordinate origin.
     if (!this.prevPyr || !this.prevPose) {
@@ -134,93 +141,86 @@ export class VisualFeatureSlam {
       };
     }
 
-    // Constant-velocity SE(3) pose prediction prevents KLT from jumping across repeating grid cells!
-    const predictedPose = tagPose ?? predictConstantVelocityPose(this.prevPose, this.prevPrevPose, nowMs);
+    // Constant-velocity SE(3) frame-to-frame motion prediction keeps optical flow immune to single-frame tag spikes.
+    const predictedPose = predictConstantVelocityPose(this.prevPose, this.prevPrevPose, nowMs);
 
     // 1. Track active 3D features from previous frame -> current frame using pyramidal KLT + FB + ZNCC check.
-    const tracked: ActiveTrack[] = [];
     const margin = 8;
-    for (const tr of this.tracks) {
-      let guessU = tr.u;
-      let guessV = tr.v;
-      const pred = projectBoardPoint(predictedPose, K, [tr.X, tr.Y, tr.Z]);
-      if (
-        pred.zCam > 0.05 &&
-        pred.u > margin &&
-        pred.u < width - margin &&
-        pred.v > margin &&
-        pred.v < height - margin
-      ) {
-        guessU = pred.u;
-        guessV = pred.v;
+    const runKltWithShift = (globalDu: number, globalDv: number, usePosePred: boolean): ActiveTrack[] => {
+      const out: ActiveTrack[] = [];
+      for (const tr of this.tracks) {
+        let guessU = tr.u + globalDu;
+        let guessV = tr.v + globalDv;
+        if (usePosePred) {
+          const pred = projectBoardPoint(predictedPose, K, [tr.X, tr.Y, tr.Z]);
+          if (
+            pred.zCam > 0.05 &&
+            pred.u > margin &&
+            pred.u < width - margin &&
+            pred.v > margin &&
+            pred.v < height - margin
+          ) {
+            guessU = pred.u;
+            guessV = pred.v;
+          }
+        }
+
+        const flow = trackPointPyramidalKlt(this.prevPyr!, pyr, tr.u, tr.v, guessU, guessV);
+        if (!flow) continue;
+        if (flow.u < margin || flow.u >= width - margin || flow.v < margin || flow.v >= height - margin) {
+          continue;
+        }
+
+        // Forward-backward consistency check eliminates sliding edges and repetitive grid mismatches.
+        const back = trackPointPyramidalKlt(pyr, this.prevPyr!, flow.u, flow.v, tr.u, tr.v);
+        if (!back || Math.hypot(back.u - tr.u, back.v - tr.v) > 1.25) {
+          continue;
+        }
+
+        // Patch appearance ZNCC verification prevents jumping onto a different grid corner.
+        const zncc = computePatchZncc(this.prevPyr!.levels[0], pyr.levels[0], tr.u, tr.v, flow.u, flow.v, 3);
+        if (zncc < 0.78) {
+          continue;
+        }
+
+        out.push({
+          ...tr,
+          u: flow.u,
+          v: flow.v,
+          age: tr.age + 1,
+          inlier: true,
+        });
       }
+      return out;
+    };
 
-      const flow = trackPointPyramidalKlt(this.prevPyr, pyr, tr.u, tr.v, guessU, guessV);
-      if (!flow) continue;
-      if (flow.u < margin || flow.u >= width - margin || flow.v < margin || flow.v >= height - margin) {
-        continue;
-      }
-
-      // Forward-backward consistency check eliminates sliding edges and repetitive grid mismatches.
-      const back = trackPointPyramidalKlt(pyr, this.prevPyr, flow.u, flow.v, tr.u, tr.v);
-      if (!back || Math.hypot(back.u - tr.u, back.v - tr.v) > 1.25) {
-        continue;
-      }
-
-      // Patch appearance ZNCC verification prevents jumping onto a different grid corner.
-      const zncc = computePatchZncc(this.prevPyr.levels[0], pyr.levels[0], tr.u, tr.v, flow.u, flow.v, 3);
-      if (zncc < 0.78) {
-        continue;
-      }
-
-      tracked.push({
-        ...tr,
-        u: flow.u,
-        v: flow.v,
-        age: tr.age + 1,
-        inlier: true,
-      });
-    }
-
-    // 2. Solve current 6-DoF pose.
-    let currentPose: BoardCameraPose | null = null;
-    let mode: SlamTrackingMode = 'lost';
-    let inlierCount = 0;
-
-    if (tagPose) {
-      // Tag visible: anchor/loop-close! Fuse high-weight tag corners + consistent SLAM points.
-      const slamCorrs: Correspondence2D3D[] = [];
-      for (const tr of tracked) {
-        const proj = projectBoardPoint(tagPose, K, [tr.X, tr.Y, tr.Z]);
-        const err = Math.hypot(proj.u - tr.u, proj.v - tr.v);
-        if (proj.zCam > 0.04 && err < 4.5) {
-          tr.inlier = true;
-          slamCorrs.push({ X: tr.X, Y: tr.Y, Z: tr.Z, u: tr.u, v: tr.v });
-        } else {
-          tr.inlier = false;
+    // On bootstrap step (no constant velocity yet) or low survival, use whole-frame coarse pyramid flow so repeating grids never alias.
+    let tracked: ActiveTrack[];
+    if (!this.prevPrevPose) {
+      const [gdu, gdv] = estimateCoarseGlobalFlow(this.prevPyr, pyr);
+      const fromGlobal = runKltWithShift(gdu, gdv, false);
+      const fromZero = Math.abs(gdu) + Math.abs(gdv) > 1 ? runKltWithShift(0, 0, true) : [];
+      tracked = fromGlobal.length >= fromZero.length ? fromGlobal : fromZero;
+    } else {
+      tracked = runKltWithShift(0, 0, true);
+      if (tracked.length < Math.min(24, Math.floor(this.tracks.length * 0.35))) {
+        const [gdu, gdv] = estimateCoarseGlobalFlow(this.prevPyr, pyr);
+        const recovered = runKltWithShift(gdu, gdv, false);
+        if (recovered.length > tracked.length) {
+          tracked = recovered;
         }
       }
+    }
 
-      if (tagCorrs.length >= 4 && slamCorrs.length >= 12) {
-        // Weight tag corners 3x so absolute board scale & origin remain rigidly locked to the tag.
-        const fused = [...tagCorrs, ...tagCorrs, ...tagCorrs, ...slamCorrs];
-        const refined = refinePoseLM(fused, K, tagPose.R, tagPose.t, 12);
-        currentPose = {
-          R: refined.R,
-          t: refined.t,
-          reprojErrorPx: refined.reprojErrorPx,
-          visibleTagIds: tagPose.visibleTagIds,
-          timestampMs: nowMs,
-        };
-        mode = 'tag+slam';
-        inlierCount = slamCorrs.length;
-      } else {
-        currentPose = { ...tagPose, timestampMs: nowMs };
-        mode = 'tag-lock';
-        inlierCount = tracked.filter((t) => t.inlier).length;
-      }
-    } else if (tracked.length >= 8) {
-      // Pure visual SLAM (0 tags visible): RANSAC + Huber SE(3) LM refinement from constant-velocity prior!
+    // Re-observe persisted board map points prior to solving pose if active KLT tracks thinned out.
+    if (tracked.length < 36 && this.mapPoints.size > 0) {
+      this.reobserveMapPoints(pyr.levels[0], K, predictedPose, tracked);
+    }
+
+    // 2A. Solve frame-to-frame keypoint SLAM first so camera pose comes from distributed scene features.
+    let slamPose: BoardCameraPose | null = null;
+    const slamInlierCorrs: Correspondence2D3D[] = [];
+    if (tracked.length >= 8) {
       const solved = solvePoseRansacLm(tracked, K, predictedPose);
       if (solved && solved.inlierIndices.length >= 8 && solved.reprojErrorPx < 4.5) {
         const camCenter = getCameraCenterInBoard({
@@ -241,19 +241,101 @@ export class VisualFeatureSlam {
         if (camCenter[2] > 0.025 && camCenter[2] < 3.5 && jumpM < 0.35) {
           const inlierSet = new Set(solved.inlierIndices);
           for (let i = 0; i < tracked.length; i++) {
-            tracked[i].inlier = inlierSet.has(i);
+            const isInlier = inlierSet.has(i);
+            tracked[i].inlier = isInlier;
+            if (isInlier) {
+              slamInlierCorrs.push({
+                X: tracked[i].X,
+                Y: tracked[i].Y,
+                Z: tracked[i].Z,
+                u: tracked[i].u,
+                v: tracked[i].v,
+              });
+            }
           }
-          currentPose = {
+          slamPose = {
             R: solved.R,
             t: solved.t,
             reprojErrorPx: solved.reprojErrorPx,
             visibleTagIds: [],
             timestampMs: nowMs,
           };
-          mode = 'slam';
-          inlierCount = solved.inlierIndices.length;
         }
       }
+    }
+
+    // 2B. Treat AprilTags strictly as bounded metric waypoints — never overwrite clean keypoint SLAM with noisy tag spikes.
+    let currentPose: BoardCameraPose | null = null;
+    let mode: SlamTrackingMode = 'lost';
+    let inlierCount = 0;
+
+    if (slamPose) {
+      if (tagPose && tagCorrs.length >= 4) {
+        const isMultiTag = tagPose.visibleTagIds.length >= 2;
+        const slamCam = getCameraCenterInBoard(slamPose);
+        const tagCam = getCameraCenterInBoard(tagPose);
+        const camJumpM = Math.hypot(tagCam[0] - slamCam[0], tagCam[1] - slamCam[1], tagCam[2] - slamCam[2]);
+        const rotJumpDeg = rotationAngleDeg(tagPose.R, slamPose.R);
+        const slamStrong = slamInlierCorrs.length >= 16 && slamPose.reprojErrorPx < 2.2;
+
+        const isTagSpike = isMultiTag
+          ? slamStrong && (camJumpM > 0.35 || rotJumpDeg > 25 || tagPose.reprojErrorPx > 3.2)
+          : slamStrong && (tagPose.reprojErrorPx > 1.35 || camJumpM > 0.075 || rotJumpDeg > 9.5);
+
+        if (isTagSpike) {
+          // Only pull gradually if clean tag waypoints consistently disagree across many frames (real drift).
+          if (!isMultiTag && tagPose.reprojErrorPx <= 1.0 && camJumpM <= 0.25 && rotJumpDeg <= 22) {
+            this.waypointDriftFrames++;
+          } else {
+            this.waypointDriftFrames = 0;
+          }
+
+          if (this.waypointDriftFrames >= 8 && slamInlierCorrs.length >= 10) {
+            const fused = [...slamInlierCorrs, ...slamInlierCorrs, ...tagCorrs];
+            const refined = refinePoseLM(fused, K, slamPose.R, slamPose.t, 10);
+            const pulled = blendPoses(slamPose, refined, 0.16, tagPose.visibleTagIds, nowMs);
+            currentPose = pulled;
+            mode = 'tag+slam';
+            inlierCount = slamInlierCorrs.length;
+            this.waypointDriftFrames = 4;
+          } else {
+            currentPose = slamPose;
+            mode = 'slam';
+            inlierCount = slamInlierCorrs.length;
+          }
+        } else if (slamInlierCorrs.length >= 12) {
+          this.waypointDriftFrames = 0;
+          // Anchor scale & drift gently from the keypoint SLAM initial state.
+          const fused = isMultiTag
+            ? [...slamInlierCorrs, ...tagCorrs, ...tagCorrs]
+            : [...slamInlierCorrs, ...slamInlierCorrs, ...tagCorrs];
+          const refined = refinePoseLM(fused, K, slamPose.R, slamPose.t, 10);
+          const blendAlpha = isMultiTag ? 0.65 : 0.24;
+          currentPose = blendPoses(slamPose, refined, blendAlpha, tagPose.visibleTagIds, nowMs);
+          mode = 'tag+slam';
+          inlierCount = slamInlierCorrs.length;
+        } else {
+          this.waypointDriftFrames = 0;
+          currentPose = tagPose;
+          mode = 'tag-lock';
+          inlierCount = slamInlierCorrs.length;
+        }
+      } else {
+        this.waypointDriftFrames = 0;
+        currentPose = slamPose;
+        mode = 'slam';
+        inlierCount = slamInlierCorrs.length;
+      }
+    } else if (tagPose) {
+      this.waypointDriftFrames = 0;
+      // Keypoint tracks exhausted -> relocalize cleanly from the AprilTag waypoint.
+      for (const tr of tracked) {
+        const proj = projectBoardPoint(tagPose, K, [tr.X, tr.Y, tr.Z]);
+        tr.inlier = proj.zCam > 0.04 && Math.hypot(proj.u - tr.u, proj.v - tr.v) < 4.0;
+      }
+      currentPose = { ...tagPose, timestampMs: nowMs };
+      mode = 'tag-lock';
+      inlierCount = tracked.filter((t) => t.inlier).length;
     }
 
     if (!currentPose) {
@@ -385,12 +467,13 @@ export class VisualFeatureSlam {
     level0: { width: number; height: number; data: Uint8Array },
     K: CameraIntrinsics,
     pose: BoardCameraPose,
+    targetList: ActiveTrack[] = this.tracks,
   ): void {
-    const activeIds = new Set(this.tracks.map((t) => t.id));
+    const activeIds = new Set(targetList.map((t) => t.id));
     const margin = 12;
 
     for (const mp of this.mapPoints.values()) {
-      if (this.tracks.length >= this.maxTracks) break;
+      if (targetList.length >= this.maxTracks) break;
       if (activeIds.has(mp.id)) continue;
 
       const proj = projectBoardPoint(pose, K, [mp.X, mp.Y, mp.Z]);
@@ -405,14 +488,14 @@ export class VisualFeatureSlam {
       }
 
       // Skip if another active track is already within 8 px.
-      if (this.tracks.some((t) => Math.hypot(t.u - proj.u, t.v - proj.v) < 8)) {
+      if (targetList.some((t) => Math.hypot(t.u - proj.u, t.v - proj.v) < 8)) {
         continue;
       }
 
       // Search a small +/- 5 px window for high ZNCC patch match (> 0.88).
       const match = matchPatchLocalWindow(level0, mp.patch, proj.u, proj.v, 5);
       if (match && match.zncc > 0.88) {
-        this.tracks.push({
+        targetList.push({
           id: mp.id,
           u: match.u,
           v: match.v,
@@ -655,7 +738,7 @@ function buildGrayPyramid(
     const prev = levels[l - 1];
     const w = prev.width >> 1;
     const h = prev.height >> 1;
-    if (w < 32 || h < 32) break;
+    if (w < 32 || h < 28) break;
     const out = new Uint8Array(w * h);
     for (let y = 0; y < h; y++) {
       const r0 = y * 2 * prev.width;
@@ -688,14 +771,14 @@ function trackPointPyramidalKlt(
   let gx = xInit * scaleTop;
   let gy = yInit * scaleTop;
 
-  const halfWin = 4; // 9x9 window for wide basin of attraction
-
   for (let lvl = maxLvl; lvl >= 0; lvl--) {
     const prev = prevPyr.levels[lvl];
     const curr = currPyr.levels[lvl];
     const sc = 1 / (1 << lvl);
     const px = xPrev * sc;
     const py = yPrev * sc;
+    const halfWin = Math.min(prev.width, prev.height) < 70 ? 2 : lvl >= 2 || prev.width < 280 ? 3 : 4;
+    const minDet = halfWin <= 2 ? 20 : halfWin === 3 ? 50 : 100;
 
     if (
       px < halfWin + 2 ||
@@ -703,6 +786,11 @@ function trackPointPyramidalKlt(
       py < halfWin + 2 ||
       py >= prev.height - halfWin - 2
     ) {
+      if (lvl > 0) {
+        gx *= 2;
+        gy *= 2;
+        continue;
+      }
       return null;
     }
 
@@ -737,9 +825,17 @@ function trackPointPyramidalKlt(
     }
 
     const det = gxx * gyy - gxy * gxy;
-    if (det < 100) return null; // flat / textureless patch
+    if (det < minDet) {
+      if (lvl > 0) {
+        gx *= 2;
+        gy *= 2;
+        continue;
+      }
+      return null; // flat / textureless patch
+    }
     const invDet = 1 / det;
 
+    let diverged = false;
     for (let iter = 0; iter < 9; iter++) {
       if (
         gx < halfWin + 1 ||
@@ -747,7 +843,8 @@ function trackPointPyramidalKlt(
         gy < halfWin + 1 ||
         gy >= curr.height - halfWin - 1
       ) {
-        return null;
+        diverged = true;
+        break;
       }
 
       let bx = 0;
@@ -768,6 +865,13 @@ function trackPointPyramidalKlt(
       gx += du;
       gy += dv;
       if (du * du + dv * dv < 1e-3) break;
+    }
+
+    if (diverged) {
+      if (lvl === 0) return null;
+      gx = xInit * (1 / (1 << (lvl - 1)));
+      gy = yInit * (1 / (1 << (lvl - 1)));
+      continue;
     }
 
     if (lvl > 0) {
@@ -1042,4 +1146,72 @@ function computePatchZncc(
   }
   if (denA < 25 || denB < 25) return 0;
   return num / Math.sqrt(denA * denB);
+}
+
+function estimateCoarseGlobalFlow(prevPyr: GrayPyramid, currPyr: GrayPyramid): [number, number] {
+  const lvlIdx = Math.min(prevPyr.levels.length, currPyr.levels.length) - 1;
+  if (lvlIdx < 1) return [0, 0];
+  const prev = prevPyr.levels[lvlIdx];
+  const curr = currPyr.levels[lvlIdx];
+  const scale = 1 << lvlIdx;
+  const maxShift = Math.max(4, Math.min(8, Math.floor(Math.min(prev.width, prev.height) * 0.28)));
+  const padX = Math.max(2, Math.floor(prev.width * 0.16));
+  const padY = Math.max(2, Math.floor(prev.height * 0.16));
+
+  let bestDx = 0;
+  let bestDy = 0;
+  let bestSad = Infinity;
+
+  for (let dy = -maxShift; dy <= maxShift; dy++) {
+    for (let dx = -maxShift; dx <= maxShift; dx++) {
+      let sad = 0;
+      let cnt = 0;
+      for (let y = padY; y < prev.height - padY; y++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= curr.height) continue;
+        const rowA = y * prev.width;
+        const rowB = ny * curr.width;
+        for (let x = padX; x < prev.width - padX; x++) {
+          const nx = x + dx;
+          if (nx < 0 || nx >= curr.width) continue;
+          sad += Math.abs(prev.data[rowA + x] - curr.data[rowB + nx]);
+          cnt++;
+        }
+      }
+      if (cnt > 16) {
+        const meanSad = sad / cnt + 0.02 * (Math.abs(dx) + Math.abs(dy));
+        if (meanSad < bestSad) {
+          bestSad = meanSad;
+          bestDx = dx;
+          bestDy = dy;
+        }
+      }
+    }
+  }
+
+  return [bestDx * scale, bestDy * scale];
+}
+
+/** Smoothly blends a frame-to-frame keypoint SLAM pose toward a refined waypoint constraint on SE(3). */
+function blendPoses(
+  base: BoardCameraPose,
+  target: { R: number[]; t: [number, number, number]; reprojErrorPx: number },
+  alpha: number,
+  visibleTagIds: number[],
+  timestampMs: number,
+): BoardCameraPose {
+  const a = Math.max(0, Math.min(1, alpha));
+  const R = projectToSO3(base.R.map((v, i) => (1 - a) * v + a * target.R[i]));
+  const t: [number, number, number] = [
+    (1 - a) * base.t[0] + a * target.t[0],
+    (1 - a) * base.t[1] + a * target.t[1],
+    (1 - a) * base.t[2] + a * target.t[2],
+  ];
+  return {
+    R,
+    t,
+    reprojErrorPx: Math.min(target.reprojErrorPx, base.reprojErrorPx),
+    visibleTagIds,
+    timestampMs,
+  };
 }

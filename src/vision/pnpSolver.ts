@@ -136,12 +136,32 @@ export function solveBoardPoseFromTags(
   // Refine with Huber-weighted Levenberg-Marquardt on se(3).
   const refined = refinePoseLM(corrs, K, startPose.R, startPose.t, 18);
 
-  // If priorPose exists and refined diverged or flipped behind camera, retry from priorPose.
+  // Also refine from priorPose when available so single planar tags cannot jump between
+  // the two mirrored Schweighofer-Pinz planar ambiguity branches.
   let best = refined;
-  if (priorPose && (refined.reprojErrorPx > 8 || refined.t[2] <= 0.02)) {
+  if (priorPose && priorPose.R.length === 9) {
     const fromPrior = refinePoseLM(corrs, K, priorPose.R, priorPose.t, 18);
-    if (fromPrior.reprojErrorPx < refined.reprojErrorPx && fromPrior.t[2] > 0.02) {
-      best = fromPrior;
+    const priorCam = getCameraCenterInBoard({
+      R: fromPrior.R,
+      t: fromPrior.t,
+      reprojErrorPx: fromPrior.reprojErrorPx,
+      visibleTagIds,
+      timestampMs,
+    });
+    if (priorCam[2] > 0.02 && Number.isFinite(fromPrior.reprojErrorPx)) {
+      const refAngleDeg = rotationAngleDeg(refined.R, priorPose.R);
+      const priorAngleDeg = rotationAngleDeg(fromPrior.R, priorPose.R);
+      const planarFlipRisk = visibleTagIds.length === 1 && refAngleDeg > 12 && priorAngleDeg < refAngleDeg * 0.6;
+      const comparableResidual =
+        fromPrior.reprojErrorPx <= Math.max(2.4, refined.reprojErrorPx + 0.45) ||
+        (planarFlipRisk && fromPrior.reprojErrorPx <= Math.max(2.8, refined.reprojErrorPx * 2.2));
+      if (
+        refined.t[2] <= 0.02 ||
+        fromPrior.reprojErrorPx < refined.reprojErrorPx ||
+        comparableResidual
+      ) {
+        best = fromPrior;
+      }
     }
   }
 
@@ -614,4 +634,78 @@ function smallestEigenvectorSymmetric(S: Float64Array, n: number): number[] | nu
     eigVec[r] = V[r * n + minIdx];
   }
   return eigVec;
+}
+
+/** Returns angular difference in degrees between two 3x3 rotation matrices. */
+export function rotationAngleDeg(R1: readonly number[], R2: readonly number[]): number {
+  if (R1.length !== 9 || R2.length !== 9) return 180;
+  // tr(R1 * R2^T) = sum_i,j R1[i,j] * R2[i,j]
+  let trace = 0;
+  for (let i = 0; i < 9; i++) trace += R1[i] * R2[i];
+  const cosTheta = Math.max(-1, Math.min(1, (trace - 1) * 0.5));
+  return (Math.acos(cosTheta) * 180) / Math.PI;
+}
+
+/**
+ * Estimates vertical camera FOV (degrees) from a single frame containing >= 2 spatially separated
+ * board AprilTags via golden-section minimization of multi-tag reprojection residual.
+ */
+export function calibrateFovFromMultiTagFrame(
+  detections: DetectedAprilTag[],
+  boardTags: BoardTagSpec[],
+  width: number,
+  height: number,
+  loFov = 36,
+  hiFov = 92,
+): { fovDeg: number; reprojErrorPx: number } | null {
+  const tagMap = new Map(boardTags.map((t) => [t.id, t]));
+  const matched = detections.filter((d) => tagMap.has(d.id));
+  if (matched.length < 2) return null;
+
+  // Require at least 6 cm center-to-center tag baseline so focal length is observable.
+  let maxSpanM = 0;
+  for (let i = 0; i < matched.length; i++) {
+    const a = tagMap.get(matched[i].id)!;
+    for (let j = i + 1; j < matched.length; j++) {
+      const b = tagMap.get(matched[j].id)!;
+      const d = Math.hypot(a.xM - b.xM, a.yM - b.yM);
+      if (d > maxSpanM) maxSpanM = d;
+    }
+  }
+  if (maxSpanM < 0.06) return null;
+
+  const evalFov = (fovDeg: number): number => {
+    const K = estimateCameraIntrinsics(width, height, fovDeg);
+    const pose = solveBoardPoseFromTags(matched, boardTags, K, 0);
+    return pose && Number.isFinite(pose.reprojErrorPx) ? pose.reprojErrorPx : 50;
+  };
+
+  let lo = loFov;
+  let hi = hiFov;
+  const invPhi = (Math.sqrt(5) - 1) / 2;
+  let c = hi - invPhi * (hi - lo);
+  let d = lo + invPhi * (hi - lo);
+  let fc = evalFov(c);
+  let fd = evalFov(d);
+
+  for (let iter = 0; iter < 11; iter++) {
+    if (fc < fd) {
+      hi = d;
+      d = c;
+      fd = fc;
+      c = hi - invPhi * (hi - lo);
+      fc = evalFov(c);
+    } else {
+      lo = c;
+      c = d;
+      fc = fd;
+      d = lo + invPhi * (hi - lo);
+      fd = evalFov(d);
+    }
+  }
+
+  const bestFov = 0.5 * (lo + hi);
+  const reprojErrorPx = evalFov(bestFov);
+  if (!Number.isFinite(reprojErrorPx) || reprojErrorPx > 1.8) return null;
+  return { fovDeg: bestFov, reprojErrorPx };
 }

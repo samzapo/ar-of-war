@@ -120,21 +120,22 @@ export function autoCalibrateViewsFromTags(
       let count = 0;
       for (const v of multiTagViews) {
         const K = estimateCameraIntrinsics(v.width, v.height, fovDeg);
-        const pose = solveBoardPoseFromTags(v.detectedTags!, specs, K, v.pose.timestampMs);
+        const pose = solveBoardPoseFromTags(v.detectedTags!, specs, K, v.pose.timestampMs, v.pose);
         if (pose && Number.isFinite(pose.reprojErrorPx)) {
-          errSum += pose.reprojErrorPx;
+          // Cap outlier contribution cleanly so 1 blurry view cannot pull focal length calibration.
+          errSum += Math.min(6.0, pose.reprojErrorPx);
           count++;
         } else {
-          errSum += 50;
+          errSum += 20;
           count++;
         }
       }
       return count > 0 ? errSum / count : Infinity;
     };
 
-    // Golden-section search over realistic smartphone camera vertical FOV [40, 78] deg.
-    let lo = 40;
-    let hi = 78;
+    // Golden-section search over portrait & landscape camera vertical FOV [36, 92] deg.
+    let lo = 36;
+    let hi = 92;
     const invPhi = (Math.sqrt(5) - 1) / 2;
     let c = hi - invPhi * (hi - lo);
     let d = lo + invPhi * (hi - lo);
@@ -189,7 +190,7 @@ export function autoCalibrateViewsFromTags(
   const refinedViews = views.map((v) => {
     const K = estimateCameraIntrinsics(v.width, v.height, best.bestFov);
     if (v.detectedTags && v.detectedTags.length >= 1) {
-      const solved = solveBoardPoseFromTags(v.detectedTags, best.specs, K, v.pose.timestampMs);
+      const solved = solveBoardPoseFromTags(v.detectedTags, best.specs, K, v.pose.timestampMs, v.pose);
       if (solved && solved.reprojErrorPx < 5.0) {
         return { ...v, intrinsics: K, pose: solved };
       }
@@ -1715,7 +1716,7 @@ function findTightObjectVolume(
   }
 
   if (count < 6) return null;
-  const padM = 0.012;
+  const padM = 0.008;
   const cx = 0.5 * (minX + maxX);
   const cy = 0.5 * (minY + maxY);
   const halfExtent = Math.max(0.5 * (maxX - minX), 0.5 * (maxY - minY));
@@ -1767,8 +1768,10 @@ export function reconstructMeshDataFromOrbitViews(
   const nx = options.gridXY ?? 56;
   const ny = options.gridXY ?? 56;
   const nz = options.gridZ ?? 64;
-  // High consensus (0.80+) produces crisp miniature limbs & weapons instead of bloated cylinders!
-  const consensusThreshold = options.consensusThreshold ?? (views.length >= 8 ? 0.82 : 0.78);
+  // Strict visual-hull consensus prevents uncarved wings and shadow halos from inflating metric bounds.
+  const defaultConsensus =
+    views.length >= 11 ? 0.89 : views.length >= 9 ? 0.85 : views.length >= 7 ? 0.81 : 0.78;
+  const consensusThreshold = options.consensusThreshold ?? defaultConsensus;
 
   const prepared =
     options.normalizedRgbas && options.normalizedRgbas.length === views.length
@@ -1790,6 +1793,7 @@ export function reconstructMeshDataFromOrbitViews(
   const px = nx + 2;
   const py = ny + 2;
   const pz = nz + 2;
+  const rawField = new Float32Array(px * py * pz);
   const field = new Float32Array(px * py * pz);
   const dx = (volume.radiusM * 2) / nx;
   const dy = (volume.radiusM * 2) / ny;
@@ -1825,21 +1829,28 @@ export function reconstructMeshDataFromOrbitViews(
         }
 
         if (seen >= Math.min(4, activeViews.length)) {
-          const frac = hits / seen;
-          if (frac >= consensusThreshold) {
-            field[idx3(ix + 1, iy + 1, iz + 1)] = frac;
-          }
+          rawField[idx3(ix + 1, iy + 1, iz + 1)] = hits / seen;
         }
       }
     }
   }
 
-  keepLargestConnectedComponent3D(field, px, py, pz, consensusThreshold);
-
+  let effectiveThreshold = consensusThreshold;
   let occupiedVoxels = 0;
-  for (let i = 0; i < field.length; i++) {
-    if (field[i] >= consensusThreshold) occupiedVoxels++;
+  for (const candThresh of [consensusThreshold, Math.min(consensusThreshold, 0.78), 0.7]) {
+    field.fill(0);
+    for (let i = 0; i < rawField.length; i++) {
+      if (rawField[i] >= candThresh) field[i] = rawField[i];
+    }
+    keepLargestConnectedComponent3D(field, px, py, pz, candThresh);
+    occupiedVoxels = 0;
+    for (let i = 0; i < field.length; i++) {
+      if (field[i] >= candThresh) occupiedVoxels++;
+    }
+    effectiveThreshold = candThresh;
+    if (occupiedVoxels >= 14) break;
   }
+
   if (occupiedVoxels < 10) {
     throw new Error(
       'Could not isolate the model inside the fiducial ring. Keep the coaster flat, avoid overlapping the tags, and ensure good lighting.',
@@ -1847,7 +1858,8 @@ export function reconstructMeshDataFromOrbitViews(
   }
 
   const smooth = smoothScalarField3D(field, px, py, pz);
-  const rawMesh = extractSurfaceNets(smooth, px, py, pz, 0.45, xStart - dx, yStart - dy, zStart - dz, dx, dy, dz);
+  // Iso-level 0.52 aligns the Surface Nets mesh cleanly on the true silhouette boundary rather than +1 voxel outside.
+  const rawMesh = extractSurfaceNets(smooth, px, py, pz, 0.52, xStart - dx, yStart - dy, zStart - dz, dx, dy, dz);
   if (rawMesh.indices.length === 0) {
     throw new Error('Surface extraction produced an empty mesh.');
   }
@@ -1871,7 +1883,7 @@ export function reconstructMeshDataFromOrbitViews(
     dx,
     dy,
     dz,
-    consensusThreshold,
+    effectiveThreshold,
   );
 
   // Auto-tight-crop into centered object-local coordinates with exact metric base at Z = 0.
@@ -2163,7 +2175,8 @@ export async function runOrbitScanReconstruction(
   const gridZ = kind === 'mini' ? 76 : 56;
   const inlierIdxs = selectInlierViewIndices(views);
   const inlierViews = inlierIdxs.map((i) => views[i]);
-  const consensusThreshold = inlierViews.length >= 10 ? 0.82 : inlierViews.length >= 8 ? 0.8 : 0.76;
+  const consensusThreshold =
+    inlierViews.length >= 11 ? 0.89 : inlierViews.length >= 9 ? 0.85 : inlierViews.length >= 7 ? 0.8 : 0.76;
 
   options.onProgress?.(`Extracting ${views.length} plane-parallax silhouettes & carving 3D mesh...`);
   const prepared = computePerViewExposureGains(views, resolvedTagSpecs);

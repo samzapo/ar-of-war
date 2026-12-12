@@ -39,6 +39,7 @@ import {
 } from '../src/pose/miniLocalizer';
 import { poolDINOv2Embedding } from '../src/pose/dinov2Matcher';
 import {
+  computeCameraCenterFloorFocusTarget,
   computeSyncFocusTarget,
   computeSweepParallaxStats,
   formatHoldSweepPrompt,
@@ -83,6 +84,7 @@ import {
   isValidLocalizedSnapshot,
 } from '../src/vision/poseQuality';
 import {
+  calibrateFovFromMultiTagFrame,
   Correspondence2D3D,
   estimateCameraIntrinsics,
   getCameraCenterInBoard,
@@ -2807,5 +2809,111 @@ describe('Background scan queue, pure-math support planes, and wake-lock lifecyc
       visibleTagIds: [0],
     };
     expect(computeOrbitViewFromArPose(upwardPose, K48, 48)).toBeNull();
+  });
+
+  it('places Sync pivot circle on the floor near camera frame center and ignores noisy AprilTag spikes in SLAM', () => {
+    const W = 240;
+    const H = 180;
+    const K = estimateCameraIntrinsics(W, H, 64);
+    const camPose = lookAtBoardPose([0.15, -0.45, 0.42], [0.15, 0.08, 0]);
+    const floorTarget = computeCameraCenterFloorFocusTarget(camPose, K, 0.095, 'Armager', 1);
+    expect(floorTarget).not.toBeNull();
+    expect(floorTarget!.centerXM).toBeCloseTo(0.15, 3);
+    expect(floorTarget!.centerYM).toBeCloseTo(0.08, 3);
+    expect(floorTarget!.centerZM).toBe(0);
+
+    // Build textured battlefield pattern for keypoint SLAM + noisy single-tag spikes.
+    const preset = getBoardPreset('banner-24x36');
+    const slam = new VisualFeatureSlam();
+    slam.setBoardPreset(preset);
+
+    const renderScene = (pose: BoardCameraPose): Uint8ClampedArray => {
+      const rgba = new Uint8ClampedArray(W * H * 4);
+      for (let v = 0; v < H; v++) {
+        for (let u = 0; u < W; u++) {
+          const pt = unprojectPixelToPlaneZ(pose, K, u + 0.5, v + 0.5, 0);
+          let lum = 122;
+          if (pt && Math.abs(pt[0]) <= 1.2 && Math.abs(pt[1]) <= 1.2) {
+            // High-contrast 18 mm deterministic battlefield grid + textured tiles for dense Shi-Tomasi corners.
+            const gx = Math.floor((pt[0] + 2) / 0.018);
+            const gy = Math.floor((pt[1] + 2) / 0.018);
+            const fx = (pt[0] + 2) / 0.018 - gx;
+            const fy = (pt[1] + 2) / 0.018 - gy;
+            const hash = ((gx * 73856093) ^ (gy * 19349663)) & 15;
+            if (fx < 0.14 || fy < 0.14) {
+              lum = 195;
+            } else if (fx > 0.28 && fx < 0.72 && fy > 0.28 && fy < 0.72 && hash < 9) {
+              lum = hash % 2 === 0 ? 235 : 42;
+            } else if (((gx + gy) & 1) === 0) {
+              lum = 92;
+            }
+          }
+          const idx = (v * W + u) * 4;
+          rgba[idx] = lum;
+          rgba[idx + 1] = lum;
+          rgba[idx + 2] = lum;
+          rgba[idx + 3] = 255;
+        }
+      }
+      return rgba;
+    };
+
+    const tag0 = getBoardTrackingTags(preset)[0];
+    const tagWc = getTagBoardCorners(tag0);
+    const makeTagCorrs = (pose: BoardCameraPose, jitterPx = 0): Correspondence2D3D[] =>
+      tagWc.map((wc, i) => {
+        const p = projectBoardPoint(pose, K, wc);
+        return {
+          X: wc[0],
+          Y: wc[1],
+          Z: wc[2],
+          u: p.u + (i % 2 === 0 ? jitterPx : -jitterPx),
+          v: p.v + (i < 2 ? jitterPx : -jitterPx),
+        };
+      });
+
+    // Step 0: bootstrap from clean anchor tag.
+    const p0 = lookAtBoardPose([-0.2, -0.35, 0.35], [0, 0, 0]);
+    const r0 = slam.processFrame(renderScene(p0), W, H, K, { ...p0, visibleTagIds: [tag0.id], reprojErrorPx: 0.2 }, makeTagCorrs(p0), 0);
+    expect(r0.pose).not.toBeNull();
+
+    // Steps 1..4: smooth pan where single tag suddenly emits a noisy / jumped pose spike (14 cm off + rotated!).
+    for (let s = 1; s <= 4; s++) {
+      const truePose = lookAtBoardPose([-0.2 + s * 0.015, -0.35, 0.35], [s * 0.015, 0, 0]);
+      const rgba = renderScene(truePose);
+      const noisyTagPose = s === 3 ? lookAtBoardPose([0.08, -0.52, 0.48], [0.1, 0.1, 0]) : truePose;
+      const tagArg: BoardCameraPose = {
+        ...noisyTagPose,
+        visibleTagIds: [tag0.id],
+        reprojErrorPx: s === 3 ? 2.1 : 0.25,
+      };
+      const res = slam.processFrame(rgba, W, H, K, tagArg, makeTagCorrs(noisyTagPose, s === 3 ? 2.0 : 0), s * 40);
+      expect(res.pose).not.toBeNull();
+      expect(res.inlierCount).toBeGreaterThanOrEqual(20);
+      const estCam = getCameraCenterInBoard(res.pose!);
+      const trueCam = getCameraCenterInBoard(truePose);
+      const errMm = Math.hypot(estCam[0] - trueCam[0], estCam[1] - trueCam[1], estCam[2] - trueCam[2]) * 1000;
+      expect(errMm).toBeLessThan(8.0);
+    }
+
+    // Calibrates vertical FOV cleanly from a single multi-tag frame.
+    const multiTags = getBoardTrackingTags(preset).slice(0, 3);
+    const portraitW = 800;
+    const portraitH = 1422;
+    const trueK = estimateCameraIntrinsics(portraitW, portraitH, 73);
+    const framePose = lookAtBoardPose([-0.15, -0.5, 0.55], [-0.15, -0.15, 0]);
+    const dets: DetectedAprilTag[] = multiTags.map((t) => ({
+      id: t.id,
+      corners: getTagBoardCorners(t).map((c) => {
+        const p = projectBoardPoint(framePose, trueK, c);
+        return { x: p.u, y: p.v };
+      }) as DetectedAprilTag['corners'],
+      center: { x: 0, y: 0 },
+      hamming: 0,
+      decisionMargin: 90,
+    }));
+    const cal = calibrateFovFromMultiTagFrame(dets, multiTags, portraitW, portraitH);
+    expect(cal).not.toBeNull();
+    expect(Math.abs(cal!.fovDeg - 73)).toBeLessThan(1.5);
   });
 });

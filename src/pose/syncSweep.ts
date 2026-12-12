@@ -1,5 +1,5 @@
-import { BoardCameraPose, PlacedUnit } from '../types/game';
-import { getCameraCenterInBoard } from '../vision/pnpSolver';
+import { BoardCameraPose, CameraIntrinsics, PlacedUnit } from '../types/game';
+import { getCameraCenterInBoard, unprojectPixelToPlaneZ } from '../vision/pnpSolver';
 
 export interface SyncFocusTarget {
   centerXM: number;
@@ -183,5 +183,50 @@ export function formatHoldSweepPrompt(
     tone: 'ready',
     headline: 'Great 3D arc — release Sync to locate!',
     detail: `Captured ${stats.count} crisp angles (${spreadCm} cm spread · ${stats.azimuthSpanDeg}° around ${targetName})`,
+  };
+}
+
+/**
+ * Projects the center of the camera frame onto the floor plane (`z = 0`) so the hold-to-pan
+ * Sync pivot circle starts directly where the player is aiming and stays affixed in world space.
+ */
+export function computeCameraCenterFloorFocusTarget(
+  pose: BoardCameraPose | null | undefined,
+  intrinsics: CameraIntrinsics | null | undefined,
+  radiusM = 0.095,
+  label = 'target area',
+  unitCount = 1,
+): SyncFocusTarget | null {
+  if (!pose || !intrinsics || intrinsics.width <= 0 || intrinsics.height <= 0) return null;
+  if (!Number.isFinite(pose.R[8]) || pose.R[8] >= -0.05) return null;
+
+  const cam = getCameraCenterInBoard(pose);
+  if (!cam.every(Number.isFinite) || cam[2] < 0.08) return null;
+
+  let hit = unprojectPixelToPlaneZ(pose, intrinsics, intrinsics.width * 0.5, intrinsics.height * 0.5, 0);
+  if (hit) {
+    const rayDist = Math.hypot(hit[0] - cam[0], hit[1] - cam[1], hit[2] - cam[2]);
+    if (rayDist > 3.2 || !Number.isFinite(hit[0]) || !Number.isFinite(hit[1])) {
+      hit = null;
+    }
+  }
+
+  if (!hit) {
+    // Shallow downward aim near horizon: project 1.2x height ahead along camera horizontal look axis.
+    const hx = pose.R[6];
+    const hy = pose.R[7];
+    const hLen = Math.hypot(hx, hy);
+    if (hLen < 1e-4) return null;
+    const ahead = Math.min(2.0, Math.max(0.35, cam[2] * 1.4));
+    hit = [cam[0] + (hx / hLen) * ahead, cam[1] + (hy / hLen) * ahead, 0];
+  }
+
+  return {
+    centerXM: Math.max(-2.5, Math.min(2.5, hit[0])),
+    centerYM: Math.max(-2.5, Math.min(2.5, hit[1])),
+    centerZM: 0,
+    radiusM: Math.max(0.06, Math.min(0.32, radiusM)),
+    label,
+    unitCount,
   };
 }

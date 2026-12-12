@@ -221,6 +221,20 @@ const BANNER_24X36_TAGS: BoardTagSpec[] = [
   tagIn(11, 26.0, 22.25, 42, 'North-3 (26", 22.25")'),
 ];
 
+const BANNER_24X48_TAGS: BoardTagSpec[] = (() => {
+  const xs = [2.0, 13.0, 24.0, 35.0, 46.0];
+  const ys = [2.0, 12.0, 22.0];
+  const tags: BoardTagSpec[] = [];
+  let id = 0;
+  for (let r = 0; r < ys.length; r++) {
+    for (let c = 0; c < xs.length; c++) {
+      tags.push(tagIn(id, xs[c], ys[r], 36, `Grid (${xs[c]}", ${ys[r]}")`));
+      id++;
+    }
+  }
+  return tags;
+})();
+
 const DESK_TEST_TAGS: BoardTagSpec[] = [
   { id: 20, xM: 0.025, yM: 0.025, zM: 0, blackSizeM: 0.032, yawRad: 0, label: 'Desk-SW' },
   { id: 21, xM: 0.127, yM: 0.025, zM: 0, blackSizeM: 0.032, yawRad: 0, label: 'Desk-S' },
@@ -286,6 +300,20 @@ export const BOARD_PRESETS: Record<BoardPresetId, BoardPreset> = {
     playOffsetYM: 0,
     gridStepM: INCH_TO_M,
     tags: BANNER_24X36_TAGS,
+  },
+  'banner-24x48': {
+    id: 'banner-24x48',
+    name: '24x48" Banner (2×4 ft) — 15-Tag Sparse Grid + SLAM',
+    description:
+      'Standard 2×4 ft (48×24") matte vinyl banner with a 5×3 sparse grid of 36 mm tags (#0–#14, ~11" spacing) so at least 2–4 tags stay in frame everywhere while leaving >92% open mat.',
+    matWidthM: 48 * INCH_TO_M,
+    matDepthM: 24 * INCH_TO_M,
+    playWidthM: 48 * INCH_TO_M,
+    playDepthM: 24 * INCH_TO_M,
+    playOffsetXM: 0,
+    playOffsetYM: 0,
+    gridStepM: INCH_TO_M,
+    tags: BANNER_24X48_TAGS,
   },
   'strike-force-44x60': {
     id: 'strike-force-44x60',

@@ -68,8 +68,11 @@ export function buildBoardTrueScalePdf(preset: BoardPreset): Uint8Array {
   }
 
   // Center objective circle (3" radius + 6" outer ring) at center of playable area.
-  const cxPlay = (preset.playOffsetXM + preset.playWidthM * 0.5) * PT_PER_M;
-  const cyPlay = (preset.playOffsetYM + preset.playDepthM * 0.5) * PT_PER_M;
+  const cxPlayM = preset.playOffsetXM + preset.playWidthM * 0.5;
+  const cyPlayM = preset.playOffsetYM + preset.playDepthM * 0.5;
+  const cxPlay = cxPlayM * PT_PER_M;
+  const cyPlay = cyPlayM * PT_PER_M;
+  const hasCenterTag = preset.tags.some((t) => Math.hypot(t.xM - cxPlayM, t.yM - cyPlayM) < 0.08);
   const drawCircle = (cx: number, cy: number, r: number) => {
     const k = 0.55228475 * r;
     ops.push(`${fmt(cx + r)} ${fmt(cy)} m`);
@@ -80,8 +83,10 @@ export function buildBoardTrueScalePdf(preset: BoardPreset): Uint8Array {
   };
   ops.push('[6 4] 0 d 1.0 w 0.55 0.35 0.08 RG');
   drawCircle(cxPlay, cyPlay, 3 * inchPt);
-  ops.push('[] 0 d 0.6 w 0.75 0.62 0.42 RG');
-  drawCircle(cxPlay, cyPlay, 0.75 * inchPt);
+  if (!hasCenterTag) {
+    ops.push('[] 0 d 0.6 w 0.75 0.62 0.42 RG');
+    drawCircle(cxPlay, cyPlay, 0.75 * inchPt);
+  }
 
   // Horizontal & Vertical True-Scale Verification Bars (12.00" = 304.8 mm) placed cleanly inside open margins.
   ops.push('[] 0 d 1.4 w 0.05 0.08 0.14 RG 0.05 0.08 0.14 rg');

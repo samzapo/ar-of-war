@@ -85,23 +85,25 @@ export function buildBoardTrueScalePdf(preset: BoardPreset): Uint8Array {
 
   // Horizontal & Vertical True-Scale Verification Bars (12.00" = 304.8 mm) placed cleanly inside open margins.
   ops.push('[] 0 d 1.4 w 0.05 0.08 0.14 RG 0.05 0.08 0.14 rg');
-  const hBarX = 6.0 * inchPt;
-  const hBarY = 5.25 * inchPt;
-  const bar12 = 12 * inchPt;
+  const hBarX = Math.min(6.0, Math.max(4.5, colsIn * 0.15)) * inchPt;
+  const hBarY = Math.min(5.25, Math.max(4.0, rowsIn * 0.18)) * inchPt;
+  const bar12 = Math.min(12, Math.max(4, colsIn - 12)) * inchPt;
   ops.push(`${fmt(hBarX)} ${fmt(hBarY)} m ${fmt(hBarX + bar12)} ${fmt(hBarY)} l S`);
   ops.push(`${fmt(hBarX)} ${fmt(hBarY - 6)} m ${fmt(hBarX)} ${fmt(hBarY + 6)} l S`);
   ops.push(`${fmt(hBarX + bar12)} ${fmt(hBarY - 6)} m ${fmt(hBarX + bar12)} ${fmt(hBarY + 6)} l S`);
   ops.push(`BT /F1 9 Tf ${fmt(hBarX + 4)} ${fmt(hBarY + 8)} Td (${pdfEsc('SCALE CHECK X: EXACTLY 12.00 IN (304.8 mm) - PRINT 100% ACTUAL SIZE')}) Tj ET`);
 
-  const vBarX = 5.25 * inchPt;
-  const vBarY = 16.0 * inchPt;
-  ops.push(`${fmt(vBarX)} ${fmt(vBarY)} m ${fmt(vBarX)} ${fmt(vBarY + bar12)} l S`);
+  const vBarX = Math.min(5.25, Math.max(4.0, colsIn * 0.12)) * inchPt;
+  const vBarY = Math.max(5.5, Math.min(16.0, rowsIn * 0.5 - 6)) * inchPt;
+  const vBar12 = Math.min(12, Math.max(4, rowsIn - 12)) * inchPt;
+  ops.push(`${fmt(vBarX)} ${fmt(vBarY)} m ${fmt(vBarX)} ${fmt(vBarY + vBar12)} l S`);
   ops.push(`${fmt(vBarX - 6)} ${fmt(vBarY)} m ${fmt(vBarX + 6)} ${fmt(vBarY)} l S`);
-  ops.push(`${fmt(vBarX - 6)} ${fmt(vBarY + bar12)} m ${fmt(vBarX + 6)} ${fmt(vBarY + bar12)} l S`);
-  ops.push(`BT /F1 8 Tf ${fmt(vBarX + 8)} ${fmt(vBarY + bar12 * 0.5)} Td (${pdfEsc('SCALE CHECK Y: 12.00 IN (304.8 mm)')}) Tj ET`);
+  ops.push(`${fmt(vBarX - 6)} ${fmt(vBarY + vBar12)} m ${fmt(vBarX + 6)} ${fmt(vBarY + vBar12)} l S`);
+  ops.push(`BT /F1 8 Tf ${fmt(vBarX + 8)} ${fmt(vBarY + vBar12 * 0.5)} Td (${pdfEsc('SCALE CHECK Y: 12.00 IN (304.8 mm)')}) Tj ET`);
 
-  // Header metadata centered near top/bottom clear edge.
-  ops.push(`0.15 0.22 0.34 rg BT /F1 10 Tf ${fmt(20.0 * inchPt)} ${fmt(5.25 * inchPt)} Td (${pdfEsc(`AR OF WAR - ${preset.name.toUpperCase()} (${(preset.matWidthM / INCH_TO_M).toFixed(0)}" x ${(preset.matDepthM / INCH_TO_M).toFixed(0)}") · MATTE / NO SCALE`)}) Tj ET`);
+  // Header metadata centered near bottom clear margin.
+  const metaX = Math.max(hBarX + bar12 + 18, colsIn * 0.52 * inchPt);
+  ops.push(`0.15 0.22 0.34 rg BT /F1 9 Tf ${fmt(metaX)} ${fmt(hBarY)} Td (${pdfEsc(`AR OF WAR - ${preset.name.toUpperCase()} (${colsIn}" x ${rowsIn}") · MATTE / NO SCALE`)}) Tj ET`);
 
   // Render every AprilTag with protected solid white quiet zone and exact orientation (+Y = TOP).
   for (const tag of preset.tags) {

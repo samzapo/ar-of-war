@@ -206,6 +206,21 @@ const BANNER_44X60_TAGS: BoardTagSpec[] = [
   tagIn(15, 46.0, 41.75, 54, 'North-4 (46", 41.75")'),
 ];
 
+const BANNER_24X36_TAGS: BoardTagSpec[] = [
+  tagIn(0, 1.75, 1.75, 42, 'SW Corner (1.75", 1.75")'),
+  tagIn(1, 1.75, 12.0, 42, 'West-Mid (1.75", 12")'),
+  tagIn(2, 1.75, 22.25, 42, 'NW Corner (1.75", 22.25")'),
+  tagIn(3, 34.25, 1.75, 42, 'SE Corner (34.25", 1.75")'),
+  tagIn(4, 34.25, 12.0, 42, 'East-Mid (34.25", 12")'),
+  tagIn(5, 34.25, 22.25, 42, 'NE Corner (34.25", 22.25")'),
+  tagIn(6, 10.0, 1.75, 42, 'South-1 (10", 1.75")'),
+  tagIn(7, 18.0, 1.75, 42, 'South-2 (18", 1.75")'),
+  tagIn(8, 26.0, 1.75, 42, 'South-3 (26", 1.75")'),
+  tagIn(9, 10.0, 22.25, 42, 'North-1 (10", 22.25")'),
+  tagIn(10, 18.0, 22.25, 42, 'North-2 (18", 22.25")'),
+  tagIn(11, 26.0, 22.25, 42, 'North-3 (26", 22.25")'),
+];
+
 const DESK_TEST_TAGS: BoardTagSpec[] = [
   { id: 20, xM: 0.025, yM: 0.025, zM: 0, blackSizeM: 0.032, yawRad: 0, label: 'Desk-SW' },
   { id: 21, xM: 0.127, yM: 0.025, zM: 0, blackSizeM: 0.032, yawRad: 0, label: 'Desk-S' },
@@ -257,6 +272,20 @@ export const BOARD_PRESETS: Record<BoardPresetId, BoardPreset> = {
     playOffsetYM: 0,
     gridStepM: INCH_TO_M,
     tags: BANNER_44X60_TAGS,
+  },
+  'banner-24x36': {
+    id: 'banner-24x36',
+    name: '24x36" Skirmish Banner / Poster — 12 Perimeter Tags + SLAM',
+    description:
+      'Standard 36x24" (ARCH D / 2x3 ft) poster or matte vinyl banner with 12 built-in 42 mm perimeter tags (#0–#11). Ideal for Kill Team, Combat Patrol, or desk play.',
+    matWidthM: 36 * INCH_TO_M,
+    matDepthM: 24 * INCH_TO_M,
+    playWidthM: 36 * INCH_TO_M,
+    playDepthM: 24 * INCH_TO_M,
+    playOffsetXM: 0,
+    playOffsetYM: 0,
+    gridStepM: INCH_TO_M,
+    tags: BANNER_24X36_TAGS,
   },
   'strike-force-44x60': {
     id: 'strike-force-44x60',

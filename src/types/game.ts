@@ -5,6 +5,7 @@ export type BoardPresetId =
   | 'strike-force-1tag-slam'
   | 'desk-test-1tag-slam'
   | 'banner-44x60'
+  | 'banner-24x36'
   | 'strike-force-44x60'
   | 'classic-46x70'
   | 'desk-test-letter';

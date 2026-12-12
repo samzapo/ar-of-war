@@ -2344,4 +2344,17 @@ describe('Background scan queue, pure-math support planes, and wake-lock lifecyc
       expect(text).toContain(`TAG #${id} \\(54mm\\)`);
     }
   });
+
+  it('builds a valid 100% scale 36x24 inch vector PDF for banner-24x36 with all 12 tags', () => {
+    const preset = getBoardPreset('banner-24x36');
+    expect(preset.tags.length).toBe(12);
+    const pdfBytes = buildBoardTrueScalePdf(preset);
+    const text = new TextDecoder().decode(pdfBytes);
+    expect(text.startsWith('%PDF-1.4\n')).toBe(true);
+    expect(text).toContain('/MediaBox [0 0 2592.000 1728.000]');
+    expect(text).toContain('%%EOF');
+    for (let id = 0; id < 12; id++) {
+      expect(text).toContain(`TAG #${id} \\(42mm\\)`);
+    }
+  });
 });

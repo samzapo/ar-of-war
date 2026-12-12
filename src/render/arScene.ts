@@ -56,7 +56,7 @@ export class ArTabletopRenderer {
   private readonly raycaster = new THREE.Raycaster();
 
   private viewMode: ViewMode = 'orbit';
-  private localRenderStyle: LocalRenderStyle = 'occlude';
+  private localRenderStyle: LocalRenderStyle = 'ghost';
   private showEngagementRings = false;
   private showCoherencyRings = false;
   private localSiteId: string;

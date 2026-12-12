@@ -75,8 +75,8 @@
           <button id="btn-capture-baseline" class="action-btn" title="Record empty static terrain frames for change detection">
             1. Baseline
           </button>
-          <button id="btn-sync-sweep" class="action-btn action-primary" title="Sweep phone over moved minis (2s) and broadcast poses">
-            2. Sync Sweep
+          <button id="btn-sync-sweep" class="action-btn action-primary" title="Sweep phone over minis (~2s) to localize models onto the board">
+            2. Locate / Sync
           </button>
           <button id="btn-tool-measure" class="action-btn" title="Tap two board points to measure inches & True Line of Sight">
             Measure / LoS
@@ -248,8 +248,8 @@
               <label class="field">
                 <span>Local Physical Terrain & Minis in Live AR</span>
                 <select id="select-local-style">
+                  <option value="ghost" selected>Translucent Ghost (Verify Alignment)</option>
                   <option value="occlude">Occlude Remote Models (Invisible Depth Mask)</option>
-                  <option value="ghost">Translucent Ghost (Verify Alignment)</option>
                   <option value="solid">Full Solid 3D</option>
                 </select>
               </label>

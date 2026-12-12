@@ -420,5 +420,7 @@ export interface LocalizationResult {
     foregroundPixelsAvg: number;
     clustersFound: number;
     dinov2Used: boolean;
+    searchBoundsM?: [number, number, number, number];
+    baselineMatchedFrames?: number;
   };
 }

@@ -193,6 +193,7 @@ class ArOfWarApp {
   private detectTimer = 0;
   private toastTimer = 0;
   private latestRawPose: BoardCameraPose | null = null;
+  private latestInstantPose: BoardCameraPose | null = null;
   private latestDetIntrinsics: CameraIntrinsics | null = null;
   private processingFrame = false;
   private sweeping = false;
@@ -226,7 +227,11 @@ class ArOfWarApp {
     this.visualSlam.setBoardPreset(getBoardPreset(initialPreset));
 
     this.p2p = new P2pBattleRoom({
-      onPeersChanged: (peers) => this.renderPeerList(peers),
+      onPeersChanged: (peers) => {
+        this.renderPeerList(peers);
+        this.renderModelLibrary();
+        this.renderUnitList();
+      },
       onRemoteSiteState: (state, peerId) => void this.handleRemoteSiteState(state, peerId),
       onGlbReceived: (hash, buf, peerId) => void this.handleGlbReceived(hash, buf, peerId),
       onGlbRequested: (hash) => loadGlbBlob(hash),
@@ -742,7 +747,7 @@ class ArOfWarApp {
       this.videoEl.classList.add('active');
       this.renderer.setViewMode('ar');
       el<HTMLElement>('drawer').classList.remove('drawer-open');
-      this.toast('Live AR active — point camera at your printed AprilTag mat.');
+      this.toast('Live AR active — aim at Tag #0 + minis, then tap 2. Locate / Sync to localize models!');
       return true;
     } else {
       this.stopCamera();
@@ -825,6 +830,7 @@ class ArOfWarApp {
     }
     this.videoEl.srcObject = null;
     this.latestRawPose = null;
+    this.latestInstantPose = null;
   }
 
   private startDetectionLoop(): void {
@@ -917,6 +923,8 @@ class ArOfWarApp {
       );
       const smoothed = this.trackerFilter.update(slam.pose, nowMs);
       this.latestRawPose = smoothed;
+      const instantPose = tagPose ?? (slam.mode === 'slam' ? slam.pose : null);
+      this.latestInstantPose = instantPose;
 
       const vp = el<HTMLDivElement>('viewport');
       const mapped = mapVideoIntrinsicsToCoverViewport(detK, vp.clientWidth, vp.clientHeight);
@@ -928,7 +936,6 @@ class ArOfWarApp {
 
       // CRITICAL: Pass exact instantaneous unsmoothed pose (preferring tagPose, never lagged smoothed!) to the scanner!
       if (this.scanSession) {
-        const instantPose = tagPose ?? (slam.mode === 'slam' ? slam.pose : null);
         if (instantPose) {
           this.updateOrbitScanFromPose(instantPose, detK, imgData.data, tags, tagPose !== null, nowMs);
         } else if (this.debugRecorder.enabled) {
@@ -1044,15 +1051,19 @@ class ArOfWarApp {
       this.toast('Switch to Live AR and point at your empty terrain first.');
       return;
     }
-    const frames = await this.recordCalibratedSweep(6, 1600, 'Capturing static terrain baseline');
+    const frames = await this.recordCalibratedSweep(6, 1500, 'Capturing static terrain baseline');
     if (frames.length === 0) {
       this.toast('No locked AprilTag frames captured — keep at least 1 mat tag in view.');
       return;
     }
     this.baselineFrames.push(...frames);
     el<HTMLElement>('baseline-count').textContent = String(this.baselineFrames.length);
+    this.debugRecorder.recordEvent('baseline_captured', `Stored ${frames.length} baseline keyframes (total: ${this.baselineFrames.length})`, {
+      captured: frames.length,
+      totalBaseline: this.baselineFrames.length,
+    });
     this.log(`Stored ${frames.length} empty-terrain baseline keyframes (total: ${this.baselineFrames.length}).`);
-    this.toast(`Baseline saved (${this.baselineFrames.length} views). Deploy minis, then tap Sync Sweep!`);
+    this.toast(`Baseline saved (${this.baselineFrames.length} views). Deploy minis, then tap 2. Locate / Sync!`);
   }
 
   private async runSyncSweep(): Promise<void> {
@@ -1064,9 +1075,12 @@ class ArOfWarApp {
 
     this.sweeping = true;
     try {
-      const sweepFrames = await this.recordCalibratedSweep(8, 2200, 'Sweeping moved miniatures');
+      const sweepFrames = await this.recordCalibratedSweep(7, 1900, 'Scanning tabletop minis');
       if (sweepFrames.length < 2) {
-        this.toast('Need at least 2 tag-locked frames during sweep. Keep perimeter AprilTags visible.');
+        this.debugRecorder.recordEvent('sync_sweep_failed', `Insufficient locked sweep frames (${sweepFrames.length})`, {
+          capturedFrames: sweepFrames.length,
+        });
+        this.toast('Need at least 2 tag/SLAM-locked frames during sweep. Keep Tag #0 in view and pan gently.');
         return;
       }
 
@@ -1096,7 +1110,7 @@ class ArOfWarApp {
         this.log(`Sending localization job ${req.jobId} -> Desktop Compute Peer ${peer.siteName}`);
         result = await this.p2p.runRemoteCompute(req, peer.peerId);
       } else {
-        this.toast(`Running local ${this.renderer.isWebGpuSupported ? 'WebGPU' : 'CPU'} multi-view localization...`);
+        this.toast(`Localizing minis across ${sweepFrames.length} views...`);
         result = await executeLocalizationJob(
           req,
           this.dinoMatcher,
@@ -1105,13 +1119,44 @@ class ArOfWarApp {
         );
       }
 
-      this.localState.units = result.units;
-      await this.commitLocalState();
-      this.log(
-        `Sync complete via ${result.computeBackend} in ${result.elapsedMs}ms: ${result.units.length} minis localized (DINOv2: ${result.diagnostics.dinov2Used}).`,
+      this.debugRecorder.recordEvent(
+        'sync_sweep',
+        `Sync Sweep found ${result.units.length} units in ${result.elapsedMs}ms`,
+        {
+          computeBackend: result.computeBackend,
+          elapsedMs: result.elapsedMs,
+          framesUsed: result.diagnostics.framesUsed,
+          foregroundPixelsAvg: result.diagnostics.foregroundPixelsAvg,
+          clustersFound: result.diagnostics.clustersFound,
+          dinov2Used: result.diagnostics.dinov2Used,
+          searchBoundsM: result.diagnostics.searchBoundsM,
+          baselineMatchedFrames: result.diagnostics.baselineMatchedFrames,
+          assetCount: this.localState.assets.length,
+        },
       );
-      this.toast(`Synced ${result.units.length} minis in ${result.elapsedMs}ms (${result.computeBackend}).`);
+
+      if (result.units.length === 0) {
+        this.log(
+          `Sync found 0 minis (avg ${result.diagnostics.foregroundPixelsAvg} fg px across ${result.diagnostics.framesUsed} views, baselineMatched=${result.diagnostics.baselineMatchedFrames ?? 0}) — kept existing board units.`,
+        );
+        const hint =
+          result.diagnostics.foregroundPixelsAvg < 80
+            ? 'Low foreground pixels — tap 1. Baseline over empty table first or move closer.'
+            : 'Pan slightly around the minis (~15-30 deg) while keeping them in view.';
+        this.toast(`0 minis localized (avg ${result.diagnostics.foregroundPixelsAvg} fg px). ${hint}`, 5200);
+        return;
+      }
+
+      this.localState.units = result.units;
+      this.clearSelectedPiece();
+      await this.commitLocalState();
+      this.syncUiFromState();
+      this.log(
+        `Localized ${result.units.length} mini${result.units.length === 1 ? '' : 's'} via ${result.computeBackend} in ${result.elapsedMs}ms (DINOv2: ${result.diagnostics.dinov2Used}).`,
+      );
+      this.toast(`Localized ${result.units.length} mini${result.units.length === 1 ? '' : 's'} in ${result.elapsedMs}ms!`);
     } catch (err) {
+      this.log(`[Sync Error] ${err instanceof Error ? err.message : String(err)}`);
       this.toast(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       this.sweeping = false;
@@ -1124,20 +1169,31 @@ class ArOfWarApp {
     label: string,
   ): Promise<SweepKeyframe[]> {
     const frames: SweepKeyframe[] = [];
-    const intervalMs = Math.max(180, Math.floor(durationMs / targetCount));
+    const minSpacingMs = Math.max(150, Math.floor(durationMs / targetCount));
+    const deadlineMs = performance.now() + durationMs + 700;
+    let lastCapturedMs = 0;
 
-    for (let i = 0; i < targetCount; i++) {
-      this.toast(`${label} (${i + 1}/${targetCount}) — pan phone slowly...`);
-      await new Promise((r) => setTimeout(r, intervalMs));
-      if (!this.latestRawPose || !this.latestDetIntrinsics || this.detCanvas.width === 0) continue;
-      frames.push({
-        frameIndex: i,
-        width: this.detCanvas.width,
-        height: this.detCanvas.height,
-        intrinsics: this.latestDetIntrinsics,
-        pose: this.latestRawPose,
-        jpegDataUrl: this.detCanvas.toDataURL('image/jpeg', 0.78),
-      });
+    while (frames.length < targetCount && performance.now() < deadlineMs) {
+      const now = performance.now();
+      const pose = this.latestInstantPose ?? this.latestRawPose;
+      if (pose && this.latestDetIntrinsics && this.detCanvas.width > 0 && now - lastCapturedMs >= minSpacingMs) {
+        lastCapturedMs = now;
+        frames.push({
+          frameIndex: frames.length,
+          width: this.detCanvas.width,
+          height: this.detCanvas.height,
+          intrinsics: { ...this.latestDetIntrinsics },
+          pose: {
+            ...pose,
+            R: pose.R.slice(),
+            t: [...pose.t] as [number, number, number],
+            visibleTagIds: pose.visibleTagIds.slice(),
+          },
+          jpegDataUrl: this.detCanvas.toDataURL('image/jpeg', 0.8),
+        });
+        this.toast(`${label} (${frames.length}/${targetCount}) — pan phone gently around minis...`);
+      }
+      await new Promise((r) => setTimeout(r, 75));
     }
     return frames;
   }
@@ -1477,7 +1533,7 @@ class ArOfWarApp {
     this.syncUiFromState();
     el<HTMLSelectElement>('select-active-asset').value = newAsset.id;
     this.log(`Imported mini GLB "${file.name}" (${formatBaseSummary(baseId, baseRotationDeg)}, height ${(heightM * 1000).toFixed(0)} mm).`);
-    this.toast(`Imported ${cleanName}! Tap "Edit" to tweak base/rotation or "Place Unit".`);
+    this.toast(`Imported ${cleanName}! Tap "Edit" to tweak base, "Place Unit" in Table view, or "2. Locate / Sync" in Live AR.`);
   }
 
   private async importTerrainGlb(file: File): Promise<void> {
@@ -2400,9 +2456,11 @@ class ArOfWarApp {
     this.refreshMergedScene();
     this.renderPeerList(this.p2p.getPeers());
     this.renderModelLibrary();
+    this.renderUnitList();
 
-    // Automatically fetch any missing custom .glb terrain or miniature meshes P2P!
+    // Automatically fetch any missing custom .glb terrain, unit, or library asset meshes P2P!
     const neededHashes = new Set<string>();
+    for (const a of state.assets) if (a.glbHash) neededHashes.add(a.glbHash);
     for (const t of state.terrain) if (t.glbHash) neededHashes.add(t.glbHash);
     for (const u of state.units) if (u.glbHash) neededHashes.add(u.glbHash);
 
@@ -2412,6 +2470,27 @@ class ArOfWarApp {
         await this.p2p.fetchGlbFromPeer(hash, peerId);
       }
     }
+  }
+
+  private async importRemoteAssetCopy(remoteAsset: UnitAssetMeta, fromSiteName: string): Promise<void> {
+    const existing = this.localState.assets.find(
+      (a) => (remoteAsset.glbHash && a.glbHash === remoteAsset.glbHash) || a.id === remoteAsset.id,
+    );
+    if (existing) {
+      el<HTMLSelectElement>('select-active-asset').value = existing.id;
+      this.toast(`"${existing.name}" is already in your local army library.`);
+      return;
+    }
+    const copy: UnitAssetMeta = {
+      ...remoteAsset,
+      id: remoteAsset.glbHash ? `peer-${remoteAsset.glbHash.slice(0, 12)}` : `peer-${Date.now()}`,
+      colorHex: this.localState.colorHex,
+    };
+    this.localState.assets.push(copy);
+    await this.commitLocalState();
+    this.syncUiFromState();
+    el<HTMLSelectElement>('select-active-asset').value = copy.id;
+    this.toast(`Added copy of "${copy.name}" from ${fromSiteName} to your local library.`);
   }
 
   private async handleGlbReceived(hash: string, buf: ArrayBuffer, peerId: string): Promise<void> {
@@ -2489,11 +2568,22 @@ class ArOfWarApp {
 
     const remotePendingMinis: Array<{ siteName: string; colorHex: string; scan: PendingScanInfo }> = [];
     const remotePendingTerrain: Array<{ siteName: string; colorHex: string; scan: PendingScanInfo }> = [];
+    const remoteCustomAssets: Array<{ siteName: string; colorHex: string; asset: UnitAssetMeta }> = [];
+    const remoteTerrains: Array<{ siteName: string; colorHex: string; piece: TerrainPiece }> = [];
+    const localGlbHashes = new Set(this.localState.assets.map((a) => a.glbHash).filter(Boolean));
     for (const remote of this.remoteStates.values()) {
       for (const scan of remote.pendingScans ?? []) {
         const entry = { siteName: remote.siteName, colorHex: remote.colorHex, scan };
         if (scan.kind === 'mini') remotePendingMinis.push(entry);
         else remotePendingTerrain.push(entry);
+      }
+      for (const a of remote.assets) {
+        if (a.glbHash && !localGlbHashes.has(a.glbHash)) {
+          remoteCustomAssets.push({ siteName: remote.siteName, colorHex: remote.colorHex, asset: a });
+        }
+      }
+      for (const t of remote.terrain) {
+        remoteTerrains.push({ siteName: remote.siteName, colorHex: remote.colorHex, piece: t });
       }
     }
 
@@ -2587,20 +2677,27 @@ class ArOfWarApp {
       listEl.appendChild(li);
     };
 
-    // 1. Unit Model Library (In-Progress Scans + View, Rename, Index DINOv2, Delete).
+    // 1. Unit Model Library (In-Progress Scans + View, Rename, Index DINOv2, Delete + Remote Room Models).
     const assetList = el<HTMLUListElement>('asset-library-list');
     const activeMiniBuilds = miniJobs.length + remotePendingMinis.length;
     el<HTMLElement>('asset-count').textContent =
       activeMiniBuilds > 0
-        ? `${this.localState.assets.length} + ${activeMiniBuilds} building`
-        : String(this.localState.assets.length);
+        ? `${this.localState.assets.length + remoteCustomAssets.length} + ${activeMiniBuilds} building`
+        : remoteCustomAssets.length > 0
+          ? `${this.localState.assets.length} + ${remoteCustomAssets.length} peer`
+          : String(this.localState.assets.length);
     assetList.innerHTML = '';
 
     for (const job of miniJobs) appendPendingJobCard(assetList, job);
     for (const remote of remotePendingMinis) appendRemotePendingCard(assetList, remote);
     for (const failure of miniFailures) appendFailedCard(assetList, failure);
 
-    if (this.localState.assets.length === 0 && activeMiniBuilds === 0 && miniFailures.length === 0) {
+    if (
+      this.localState.assets.length === 0 &&
+      remoteCustomAssets.length === 0 &&
+      activeMiniBuilds === 0 &&
+      miniFailures.length === 0
+    ) {
       assetList.innerHTML = '<li class="model-item"><span class="model-item-meta">No unit models yet — Scan or Import a .GLB above.</span></li>';
     } else {
       for (const a of this.localState.assets) {
@@ -2639,23 +2736,55 @@ class ArOfWarApp {
         li.append(head, meta, actions);
         assetList.appendChild(li);
       }
+
+      for (const remote of remoteCustomAssets) {
+        const a = remote.asset;
+        const li = document.createElement('li');
+        li.className = 'model-item';
+
+        const head = document.createElement('div');
+        head.className = 'model-item-head';
+        head.innerHTML = `<span><span class="swatch" style="background:${remote.colorHex}"></span><strong>${escapeHtml(a.name)}</strong></span><span class="pill pill-muted">${escapeHtml(remote.siteName)}</span>`;
+
+        const meta = document.createElement('div');
+        meta.className = 'model-item-meta';
+        const glbReady = a.glbHash && this.knownGlbHashes.has(a.glbHash) ? '3D Synced' : 'Fetching P2P...';
+        meta.textContent = `${formatBaseSummary(a.baseId, a.baseRotationDeg)} · ${Math.round(a.heightM * 1000)} mm tall · ${glbReady}`;
+
+        const actions = document.createElement('div');
+        actions.className = 'model-item-actions';
+
+        const copyBtn = document.createElement('button');
+        copyBtn.className = 'btn btn-secondary';
+        copyBtn.textContent = 'Copy to My Army';
+        copyBtn.addEventListener('click', () => void this.importRemoteAssetCopy(a, remote.siteName));
+        actions.appendChild(copyBtn);
+
+        li.append(head, meta, actions);
+        assetList.appendChild(li);
+      }
     }
 
-    // 2. Terrain Library (In-Progress Scans + Edit/View, Remove/Delete).
+    // 2. Terrain Library (In-Progress Scans + Edit/View, Remove/Delete + Remote Room Terrain).
     const terrainList = el<HTMLUListElement>('terrain-library-list');
     const activeTerrainBuilds = terrainJobs.length + remotePendingTerrain.length;
     el<HTMLElement>('terrain-count').textContent =
       activeTerrainBuilds > 0
-        ? `${this.localState.terrain.length} + ${activeTerrainBuilds} building`
-        : String(this.localState.terrain.length);
+        ? `${this.localState.terrain.length + remoteTerrains.length} + ${activeTerrainBuilds} building`
+        : String(this.localState.terrain.length + remoteTerrains.length);
     terrainList.innerHTML = '';
 
     for (const job of terrainJobs) appendPendingJobCard(terrainList, job);
     for (const remote of remotePendingTerrain) appendRemotePendingCard(terrainList, remote);
     for (const failure of terrainFailures) appendFailedCard(terrainList, failure);
 
-    if (this.localState.terrain.length === 0 && activeTerrainBuilds === 0 && terrainFailures.length === 0) {
-      terrainList.innerHTML = '<li class="model-item"><span class="model-item-meta">No local terrain placed yet.</span></li>';
+    if (
+      this.localState.terrain.length === 0 &&
+      remoteTerrains.length === 0 &&
+      activeTerrainBuilds === 0 &&
+      terrainFailures.length === 0
+    ) {
+      terrainList.innerHTML = '<li class="model-item"><span class="model-item-meta">No terrain placed yet.</span></li>';
     } else {
       for (const t of this.localState.terrain) {
         const li = document.createElement('li');
@@ -2686,15 +2815,43 @@ class ArOfWarApp {
         li.append(head, meta, actions);
         terrainList.appendChild(li);
       }
+
+      for (const remote of remoteTerrains) {
+        const t = remote.piece;
+        const li = document.createElement('li');
+        li.className = 'model-item';
+
+        const head = document.createElement('div');
+        head.className = 'model-item-head';
+        head.innerHTML = `<span><span class="swatch" style="background:${remote.colorHex}"></span><strong>${escapeHtml(t.name)}</strong></span><span class="pill pill-muted">${escapeHtml(remote.siteName)}</span>`;
+
+        const meta = document.createElement('div');
+        meta.className = 'model-item-meta';
+        meta.textContent = `${Math.round(t.widthM * 1000)}×${Math.round(t.depthM * 1000)}×${Math.round(t.heightM * 1000)} mm · ${t.supportPlanes.length} elevated floor${t.supportPlanes.length === 1 ? '' : 's'}`;
+
+        li.append(head, meta);
+        terrainList.appendChild(li);
+      }
     }
   }
 
   private renderUnitList(): void {
     const list = el<HTMLUListElement>('unit-list');
-    el<HTMLElement>('unit-count').textContent = String(this.localState.units.length);
+    const remoteUnits: Array<{ siteName: string; colorHex: string; unit: PlacedUnit }> = [];
+    for (const remote of this.remoteStates.values()) {
+      for (const u of remote.units) {
+        remoteUnits.push({ siteName: remote.siteName, colorHex: remote.colorHex, unit: u });
+      }
+    }
+
+    const totalUnits = this.localState.units.length + remoteUnits.length;
+    el<HTMLElement>('unit-count').textContent =
+      remoteUnits.length > 0
+        ? `${this.localState.units.length} local + ${remoteUnits.length} peer`
+        : String(this.localState.units.length);
     list.innerHTML = '';
 
-    if (this.localState.units.length === 0) {
+    if (totalUnits === 0) {
       const li = document.createElement('li');
       li.className = 'empty';
       li.textContent = 'No units placed yet.';
@@ -2716,6 +2873,14 @@ class ArOfWarApp {
         void this.removePlacedUnitFromBoard(u.id);
       });
       li.appendChild(delBtn);
+      list.appendChild(li);
+    }
+
+    for (const remote of remoteUnits) {
+      const u = remote.unit;
+      const li = document.createElement('li');
+      const posText = `(${(u.xM / INCH_TO_M).toFixed(1)}", ${(u.yM / INCH_TO_M).toFixed(1)}"${u.zM > 0.01 ? `, +${(u.zM / INCH_TO_M).toFixed(1)}"` : ''})`;
+      li.innerHTML = `<span><span class="swatch" style="background:${remote.colorHex}"></span>${escapeHtml(u.label)} <small style="color:#94a3b8">${posText}</small></span><span class="pill pill-muted">${escapeHtml(remote.siteName)}</span>`;
       list.appendChild(li);
     }
   }

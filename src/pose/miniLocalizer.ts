@@ -1,6 +1,8 @@
-import { getBoardPreset } from '../board/boardConfig';
+import { getBoardPreset, getTagBoardCorners } from '../board/boardConfig';
 import {
   BoardCameraPose,
+  BoardPreset,
+  BoardTagSpec,
   CameraIntrinsics,
   getEffectiveFootprintM,
   LocalizationRequest,
@@ -9,7 +11,7 @@ import {
   SupportPlane,
   UnitAssetMeta,
 } from '../types/game';
-import { getCameraCenterInBoard, projectBoardPoint } from '../vision/pnpSolver';
+import { getCameraCenterInBoard, projectBoardPoint, unprojectPixelToPlaneZ } from '../vision/pnpSolver';
 import { DinoV2Matcher } from './dinov2Matcher';
 
 export interface BinaryMaskFrame {
@@ -216,11 +218,15 @@ function extractPeaksFromScoreGrid(
     // Ignore tiny speckle (< 14 mm equiv diameter).
     if (areaM2 < 0.00015) continue;
 
-    // Check if blob is large enough to be multiple touching bases (diameter > 52 mm) via local maxima.
+    // Only attempt splitting if blob is wide enough to hold multiple touching bases (> 54 mm equiv diameter)
+    // AND contains distinct local maxima separated by a score valley (so single 50-60 mm hulls stay intact).
     const eqDiam = 2 * Math.sqrt(areaM2 / Math.PI);
-    const localPeaks = findSeparatedPeaks(cells, grid, cols, rows, cellSizeM, 0.024);
+    const localPeaks =
+      eqDiam > 0.054
+        ? findSeparatedPeaks(cells, grid, cols, rows, cellSizeM, 0.028)
+        : [];
 
-    if (localPeaks.length > 1 && eqDiam > 0.048) {
+    if (localPeaks.length > 1) {
       for (const pk of localPeaks) {
         out.push({
           xM: minX + (pk.c + 0.5) * cellSizeM,
@@ -230,17 +236,21 @@ function extractPeaksFromScoreGrid(
         });
       }
     } else {
-      // Weighted centroid gives true sub-cell (~1-2 mm) center precision!
+      // Concentrate centroid on the dense visual-hull core so partial-arc silhouette tails do not skew base position.
+      let maxS = 0;
+      for (const cell of cells) {
+        if (cell.s > maxS) maxS = cell.s;
+      }
+      const coreCutoff = maxS * 0.92;
       let wSum = 0;
       let cx = 0;
       let cy = 0;
-      let maxS = 0;
       for (const cell of cells) {
-        const w = cell.s * cell.s;
+        const baseW = cell.s * cell.s;
+        const w = cell.s >= coreCutoff ? baseW * baseW : baseW * 0.15;
         wSum += w;
         cx += (cell.c + 0.5) * w;
         cy += (cell.r + 0.5) * w;
-        if (cell.s > maxS) maxS = cell.s;
       }
       out.push({
         xM: minX + (cx / wSum) * cellSizeM,
@@ -262,31 +272,66 @@ function findSeparatedPeaks(
   cellSizeM: number,
   minSepM: number,
 ): { c: number; r: number; s: number }[] {
-  // Smooth score slightly (3x3 box average) to find stable interior peaks in melee clusters.
-  const scored = cells
-    .map(({ c, r }) => {
-      let sum = 0;
-      let cnt = 0;
-      for (let dr = -1; dr <= 1; dr++) {
-        for (let dc = -1; dc <= 1; dc++) {
-          const nr = r + dr;
-          const nc = c + dc;
-          if (nr >= 0 && nr < rows && nc >= 0 && nc < cols) {
-            sum += grid[nr * cols + nc];
-            cnt++;
-          }
+  // Smooth score with a 3x3 box filter to locate interior peak maxima rather than fringe rim cells.
+  const smooth = new Float32Array(cols * rows);
+  for (const { c, r } of cells) {
+    let sum = 0;
+    let cnt = 0;
+    for (let dr = -1; dr <= 1; dr++) {
+      for (let dc = -1; dc <= 1; dc++) {
+        const nr = r + dr;
+        const nc = c + dc;
+        if (nr >= 0 && nr < rows && nc >= 0 && nc < cols) {
+          sum += grid[nr * cols + nc];
+          cnt++;
         }
       }
-      return { c, r, s: sum / cnt };
-    })
+    }
+    smooth[r * cols + c] = cnt > 0 ? sum / cnt : 0;
+  }
+
+  const scored = cells
+    .map(({ c, r }) => ({ c, r, s: smooth[r * cols + c], raw: grid[r * cols + c] }))
+    .filter((pt) => pt.raw >= 0.72)
     .sort((a, b) => b.s - a.s);
 
   const minSepCellsSq = (minSepM / cellSizeM) ** 2;
   const peaks: { c: number; r: number; s: number }[] = [];
 
   for (const pt of scored) {
-    if (peaks.every((p) => (p.c - pt.c) ** 2 + (p.r - pt.r) ** 2 >= minSepCellsSq)) {
-      peaks.push(pt);
+    // Reject rim slope cells that are strictly lower than a close neighbor.
+    let isLocalMax = true;
+    for (let dr = -1; dr <= 1 && isLocalMax; dr++) {
+      for (let dc = -1; dc <= 1; dc++) {
+        if (dr === 0 && dc === 0) continue;
+        const nr = pt.r + dr;
+        const nc = pt.c + dc;
+        if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && smooth[nr * cols + nc] > pt.s + 0.015) {
+          isLocalMax = false;
+          break;
+        }
+      }
+    }
+    if (!isLocalMax) continue;
+
+    // Accept the top peak, and any additional peak separated by both minSepM and a measurable valley dip.
+    let validSecondary = peaks.length === 0;
+    if (!validSecondary) {
+      validSecondary = peaks.every((p) => {
+        if ((p.c - pt.c) ** 2 + (p.r - pt.r) ** 2 < minSepCellsSq) return false;
+        const steps = Math.max(4, Math.ceil(Math.hypot(p.c - pt.c, p.r - pt.r)));
+        let minOnLine = Infinity;
+        for (let k = 1; k < steps; k++) {
+          const t = k / steps;
+          const lc = Math.round(p.c + (pt.c - p.c) * t);
+          const lr = Math.round(p.r + (pt.r - p.r) * t);
+          minOnLine = Math.min(minOnLine, smooth[lr * cols + lc]);
+        }
+        return minOnLine < Math.min(p.s, pt.s) * 0.92;
+      });
+    }
+    if (validSecondary) {
+      peaks.push({ c: pt.c, r: pt.r, s: pt.s });
     }
   }
   return peaks;
@@ -409,9 +454,131 @@ export function resolveBaseOverlaps(candidates: DetectedMiniCandidate[]): Detect
 }
 
 /**
+ * Computes the horizontal [minX, maxX, minY, maxY] ground region actually observed across sweep
+ * frames, clamped to a generous padded perimeter around the mat (including marginal anchor tags
+ * like Tag #0 on 44x60" Strike Force presets).
+ */
+export function computeSweepVisibleFloorBounds(
+  frames: { width: number; height: number; intrinsics: CameraIntrinsics; pose: BoardCameraPose }[],
+  preset: BoardPreset,
+  marginM = 0.14,
+): [number, number, number, number] {
+  const padPerimeter = 0.25;
+  const fullMinX = -padPerimeter;
+  const fullMaxX = preset.matWidthM + padPerimeter;
+  const fullMinY = -padPerimeter;
+  const fullMaxY = preset.matDepthM + padPerimeter;
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let hits = 0;
+
+  for (const f of frames) {
+    const cam = getCameraCenterInBoard(f.pose);
+    for (let ry = 1; ry <= 5; ry++) {
+      const v = (ry / 6) * (f.height - 1);
+      for (let rx = 0; rx <= 6; rx++) {
+        const u = (rx / 6) * (f.width - 1);
+        const pt = unprojectPixelToPlaneZ(f.pose, f.intrinsics, u + 0.5, v + 0.5, 0);
+        if (!pt) continue;
+        const dist = Math.hypot(pt[0] - cam[0], pt[1] - cam[1], pt[2] - cam[2]);
+        if (dist > 1.6) continue;
+        minX = Math.min(minX, pt[0]);
+        maxX = Math.max(maxX, pt[0]);
+        minY = Math.min(minY, pt[1]);
+        maxY = Math.max(maxY, pt[1]);
+        hits++;
+      }
+    }
+  }
+
+  if (hits < 3 || !Number.isFinite(minX)) {
+    return [fullMinX, fullMaxX, fullMinY, fullMaxY];
+  }
+
+  const bx0 = Math.max(fullMinX, minX - marginM);
+  const bx1 = Math.min(fullMaxX, maxX + marginM);
+  const by0 = Math.max(fullMinY, minY - marginM);
+  const by1 = Math.min(fullMaxY, maxY + marginM);
+  if (bx1 <= bx0 + 0.04 || by1 <= by0 + 0.04) {
+    return [fullMinX, fullMaxX, fullMinY, fullMaxY];
+  }
+  return [bx0, bx1, by0, by1];
+}
+
+/**
+ * Zeroes out projected AprilTag paper regions (including white quiet-zone border) from a binary
+ * foreground mask so high-contrast fiducials never register as miniature foreground blobs.
+ */
+export function clearTagQuadsFromMask(
+  mask: Uint8Array,
+  width: number,
+  height: number,
+  pose: BoardCameraPose,
+  K: CameraIntrinsics,
+  tags: BoardTagSpec[],
+): void {
+  const expand = 1.34;
+  for (const tag of tags) {
+    const worldCorners = getTagBoardCorners(tag);
+    const pts: { x: number; y: number }[] = [];
+    let minU = width;
+    let maxU = -1;
+    let minV = height;
+    let maxV = -1;
+    let valid = true;
+
+    for (const c of worldCorners) {
+      const ex: [number, number, number] = [
+        tag.xM + (c[0] - tag.xM) * expand,
+        tag.yM + (c[1] - tag.yM) * expand,
+        tag.zM + (c[2] - tag.zM) * expand,
+      ];
+      const p = projectBoardPoint(pose, K, ex);
+      if (p.zCam <= 0.04) {
+        valid = false;
+        break;
+      }
+      pts.push({ x: p.u, y: p.v });
+      if (p.u < minU) minU = p.u;
+      if (p.u > maxU) maxU = p.u;
+      if (p.v < minV) minV = p.v;
+      if (p.v > maxV) maxV = p.v;
+    }
+    if (!valid) continue;
+
+    const x0 = Math.max(0, Math.floor(minU));
+    const x1 = Math.min(width - 1, Math.ceil(maxU));
+    const y0 = Math.max(0, Math.floor(minV));
+    const y1 = Math.min(height - 1, Math.ceil(maxV));
+    if (x1 < x0 || y1 < y0) continue;
+
+    const sign = (ax: number, ay: number, bx: number, by: number, px: number, py: number) =>
+      (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+
+    for (let y = y0; y <= y1; y++) {
+      const py = y + 0.5;
+      const row = y * width;
+      for (let x = x0; x <= x1; x++) {
+        const px = x + 0.5;
+        const s0 = sign(pts[0].x, pts[0].y, pts[1].x, pts[1].y, px, py);
+        const s1 = sign(pts[1].x, pts[1].y, pts[2].x, pts[2].y, px, py);
+        const s2 = sign(pts[2].x, pts[2].y, pts[3].x, pts[3].y, px, py);
+        const s3 = sign(pts[3].x, pts[3].y, pts[0].x, pts[0].y, px, py);
+        if ((s0 >= 0 && s1 >= 0 && s2 >= 0 && s3 >= 0) || (s0 <= 0 && s1 <= 0 && s2 <= 0 && s3 <= 0)) {
+          mask[row + x] = 0;
+        }
+      }
+    }
+  }
+}
+
+/**
  * Computes a foreground mask from an RGBA sweep image.
  * If a matching empty-terrain baseline image is available (similar viewpoint), performs
- * illumination-normalized difference; otherwise segments non-mat/non-tag foreground objects.
+ * illumination-normalized difference; otherwise adapts cleanly to dark cutting mats or general desks.
  */
 export function computeForegroundMaskFromRgba(
   rgba: Uint8ClampedArray,
@@ -424,33 +591,237 @@ export function computeForegroundMaskFromRgba(
 
   if (baselineRgba && baselineRgba.length === rgba.length) {
     // Illumination-compensated absolute RGB difference vs empty-terrain baseline.
+    let sumCurr = 0;
+    let sumBase = 0;
+    const step = Math.max(4, Math.floor(n / 900) * 4);
+    for (let p = 0; p < rgba.length; p += step) {
+      sumCurr += (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2]) >> 8;
+      sumBase += (77 * baselineRgba[p] + 150 * baselineRgba[p + 1] + 29 * baselineRgba[p + 2]) >> 8;
+    }
+    const gain = sumBase > 200 ? Math.max(0.65, Math.min(1.5, sumCurr / sumBase)) : 1.0;
+
     for (let i = 0, p = 0; i < n; i++, p += 4) {
-      const dr = Math.abs(rgba[p] - baselineRgba[p]);
-      const dg = Math.abs(rgba[p + 1] - baselineRgba[p + 1]);
-      const db = Math.abs(rgba[p + 2] - baselineRgba[p + 2]);
-      if (dr + dg + db > 78) {
+      const dr = Math.abs(rgba[p] - Math.min(255, baselineRgba[p] * gain));
+      const dg = Math.abs(rgba[p + 1] - Math.min(255, baselineRgba[p + 1] * gain));
+      const db = Math.abs(rgba[p + 2] - Math.min(255, baselineRgba[p + 2] * gain));
+      if (dr + dg + db > 76) {
         mask[i] = 1;
       }
     }
   } else {
-    // Cutting-mat heuristic: detects painted/saturated or mid-tone sculpted regions distinct from
-    // the neutral dark charcoal cutting mat and pure bright white tag paper.
-    for (let i = 0, p = 0; i < n; i++, p += 4) {
-      const r = rgba[p];
-      const g = rgba[p + 1];
-      const b = rgba[p + 2];
-      const maxC = Math.max(r, g, b);
-      const minC = Math.min(r, g, b);
-      const sat = maxC - minC;
-      const lum = (77 * r + 150 * g + 29 * b) >> 8;
-      // Saturated paint OR mid-tone grey plastic distinct from dark mat (< 55) and bright tag (> 215).
-      if (sat > 24 || (lum > 68 && lum < 205)) {
-        mask[i] = 1;
+    // Estimate dominant planar table color from a coarse stratified sample across the frame.
+    const rs: number[] = [];
+    const gs: number[] = [];
+    const bs: number[] = [];
+    const cols = 28;
+    const rows = 28;
+    for (let ry = 0; ry < rows; ry++) {
+      const y = Math.floor(((ry + 0.5) / rows) * height);
+      for (let rx = 0; rx < cols; rx++) {
+        const x = Math.floor(((rx + 0.5) / cols) * width);
+        const p = (y * width + x) * 4;
+        const r = rgba[p];
+        const g = rgba[p + 1];
+        const b = rgba[p + 2];
+        const lum = (77 * r + 150 * g + 29 * b) >> 8;
+        if (lum >= 8 && lum <= 245) {
+          rs.push(r);
+          gs.push(g);
+          bs.push(b);
+        }
+      }
+    }
+
+    if (rs.length >= 24) {
+      rs.sort((a, b) => a - b);
+      gs.sort((a, b) => a - b);
+      bs.sort((a, b) => a - b);
+      const mid = rs.length >> 1;
+      const bgR = rs[mid];
+      const bgG = gs[mid];
+      const bgB = bs[mid];
+      const medLum = (77 * bgR + 150 * bgG + 29 * bgB) >> 8;
+      const bgSat = Math.max(bgR, bgG, bgB) - Math.min(bgR, bgG, bgB);
+
+      if (medLum < 58 && bgSat < 22) {
+        // Dark neutral cutting mat: preserve high sensitivity to painted and grey miniatures.
+        const lumLo = Math.max(66, medLum + 24);
+        for (let i = 0, p = 0; i < n; i++, p += 4) {
+          const r = rgba[p];
+          const g = rgba[p + 1];
+          const b = rgba[p + 2];
+          const sat = Math.max(r, g, b) - Math.min(r, g, b);
+          const lum = (77 * r + 150 * g + 29 * b) >> 8;
+          if (sat > 24 || (lum > lumLo && lum < 238)) {
+            mask[i] = 1;
+          }
+        }
+      } else {
+        // Light mat, wood desk, grey felt, or tabletop surface: adaptive median-background deviation.
+        const diffs: number[] = [];
+        for (let k = 0; k < rs.length; k++) {
+          diffs.push(Math.abs(rs[k] - bgR) + Math.abs(gs[k] - bgG) + Math.abs(bs[k] - bgB));
+        }
+        diffs.sort((a, b) => a - b);
+        const madRgb = diffs[diffs.length >> 1];
+        const thresh = Math.max(54, Math.min(130, madRgb * 3.1));
+        for (let i = 0, p = 0; i < n; i++, p += 4) {
+          const d =
+            Math.abs(rgba[p] - bgR) +
+            Math.abs(rgba[p + 1] - bgG) +
+            Math.abs(rgba[p + 2] - bgB);
+          if (d > thresh) {
+            mask[i] = 1;
+          }
+        }
+      }
+    } else {
+      for (let i = 0, p = 0; i < n; i++, p += 4) {
+        const r = rgba[p];
+        const g = rgba[p + 1];
+        const b = rgba[p + 2];
+        const sat = Math.max(r, g, b) - Math.min(r, g, b);
+        const lum = (77 * r + 150 * g + 29 * b) >> 8;
+        if (sat > 24 || (lum > 68 && lum < 205)) {
+          mask[i] = 1;
+        }
       }
     }
   }
 
   return morphOpenClose3x3(mask, width, height);
+}
+
+/**
+ * Computes a foreground mask by reprojecting a nearby baseline view through the z = 0 tabletop
+ * plane via exact 3x3 homography, tolerating +/- 1.5 px calibration jitter and lighting gain.
+ */
+function computeForegroundMaskViaGroundHomography(
+  currRgba: Uint8ClampedArray,
+  currPose: BoardCameraPose,
+  currK: CameraIntrinsics,
+  width: number,
+  height: number,
+  baseRgba: Uint8ClampedArray,
+  basePose: BoardCameraPose,
+  baseK: CameraIntrinsics,
+  baseWidth: number,
+  baseHeight: number,
+): Uint8Array | null {
+  const H = computeGroundHomography3x3(currPose, currK, basePose, baseK);
+  if (!H) return null;
+
+  const mask = new Uint8Array(width * height);
+  // Sample brightness gain over in-bounds ground correspondences.
+  let sumCurr = 0;
+  let sumBase = 0;
+  let gainSamples = 0;
+  for (let y = 12; y < height; y += 24) {
+    for (let x = 12; x < width; x += 24) {
+      const w = H[6] * x + H[7] * y + H[8];
+      if (Math.abs(w) < 1e-6) continue;
+      const bu = Math.round((H[0] * x + H[1] * y + H[2]) / w);
+      const bv = Math.round((H[3] * x + H[4] * y + H[5]) / w);
+      if (bu < 1 || bu >= baseWidth - 1 || bv < 1 || bv >= baseHeight - 1) continue;
+      const cp = (y * width + x) * 4;
+      const bp = (bv * baseWidth + bu) * 4;
+      sumCurr += (77 * currRgba[cp] + 150 * currRgba[cp + 1] + 29 * currRgba[cp + 2]) >> 8;
+      sumBase += (77 * baseRgba[bp] + 150 * baseRgba[bp + 1] + 29 * baseRgba[bp + 2]) >> 8;
+      gainSamples++;
+    }
+  }
+  const gain = gainSamples >= 12 && sumBase > 200 ? Math.max(0.65, Math.min(1.5, sumCurr / sumBase)) : 1.0;
+
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const w = H[6] * x + H[7] * y + H[8];
+      if (Math.abs(w) < 1e-6) continue;
+      const buCenter = Math.round((H[0] * x + H[1] * y + H[2]) / w);
+      const bvCenter = Math.round((H[3] * x + H[4] * y + H[5]) / w);
+      if (buCenter < 1 || buCenter >= baseWidth - 1 || bvCenter < 1 || bvCenter >= baseHeight - 1) continue;
+
+      const cp = (row + x) * 4;
+      const cr = currRgba[cp];
+      const cg = currRgba[cp + 1];
+      const cb = currRgba[cp + 2];
+
+      // Compare against 3x3 neighborhood in baseline to tolerate sub-pixel alignment jitter on grid lines.
+      let minDiff = Infinity;
+      for (let dy = -1; dy <= 1; dy++) {
+        const bRow = (bvCenter + dy) * baseWidth;
+        for (let dx = -1; dx <= 1; dx++) {
+          const bp = (bRow + buCenter + dx) * 4;
+          const d =
+            Math.abs(cr - Math.min(255, baseRgba[bp] * gain)) +
+            Math.abs(cg - Math.min(255, baseRgba[bp + 1] * gain)) +
+            Math.abs(cb - Math.min(255, baseRgba[bp + 2] * gain));
+          if (d < minDiff) minDiff = d;
+        }
+      }
+      if (minDiff > 82) {
+        mask[row + x] = 1;
+      }
+    }
+  }
+
+  return morphOpenClose3x3(mask, width, height);
+}
+
+function buildGroundToCameraMatrix3x3(pose: BoardCameraPose, K: CameraIntrinsics): number[] {
+  const { R, t } = pose;
+  return [
+    K.fx * R[0] + K.cx * R[6],
+    K.fx * R[1] + K.cx * R[7],
+    K.fx * t[0] + K.cx * t[2],
+    K.fy * R[3] + K.cy * R[6],
+    K.fy * R[4] + K.cy * R[7],
+    K.fy * t[1] + K.cy * t[2],
+    R[6],
+    R[7],
+    t[2],
+  ];
+}
+
+function invertMatrix3x3(m: number[]): number[] | null {
+  const a = m[0], b = m[1], c = m[2];
+  const d = m[3], e = m[4], f = m[5];
+  const g = m[6], h = m[7], i = m[8];
+  const A = e * i - f * h;
+  const B = -(d * i - f * g);
+  const C = d * h - e * g;
+  const D = -(b * i - c * h);
+  const E = a * i - c * g;
+  const F = -(a * h - b * g);
+  const G = b * f - c * e;
+  const H = -(a * f - c * d);
+  const I = a * e - b * d;
+  const det = a * A + b * B + c * C;
+  if (Math.abs(det) < 1e-12) return null;
+  const invDet = 1 / det;
+  return [A * invDet, D * invDet, G * invDet, B * invDet, E * invDet, H * invDet, C * invDet, F * invDet, I * invDet];
+}
+
+function computeGroundHomography3x3(
+  srcPose: BoardCameraPose,
+  srcK: CameraIntrinsics,
+  dstPose: BoardCameraPose,
+  dstK: CameraIntrinsics,
+): number[] | null {
+  const mSrc = buildGroundToCameraMatrix3x3(srcPose, srcK);
+  const invSrc = invertMatrix3x3(mSrc);
+  if (!invSrc) return null;
+  const mDst = buildGroundToCameraMatrix3x3(dstPose, dstK);
+  const out = new Array<number>(9);
+  for (let r = 0; r < 3; r++) {
+    for (let c = 0; c < 3; c++) {
+      out[r * 3 + c] =
+        mDst[r * 3] * invSrc[c] +
+        mDst[r * 3 + 1] * invSrc[3 + c] +
+        mDst[r * 3 + 2] * invSrc[6 + c];
+    }
+  }
+  return out;
 }
 
 function morphOpenClose3x3(mask: Uint8Array, w: number, h: number): Uint8Array {
@@ -497,32 +868,64 @@ export async function executeLocalizationJob(
   const baselineImages = await Promise.all(
     req.baselineFrames.map(async (bf) => ({
       pose: bf.pose,
+      intrinsics: bf.intrinsics,
+      width: bf.width,
+      height: bf.height,
       camCenter: getCameraCenterInBoard(bf.pose),
       img: await decodeDataUrlToRgba(bf.jpegDataUrl, bf.width, bf.height),
     })),
   );
 
+  let baselineMatchedFrames = 0;
   for (const sf of req.sweepFrames) {
     const rgba = await decodeDataUrlToRgba(sf.jpegDataUrl, sf.width, sf.height);
-    // Match closest baseline view if within 8 cm camera position (same vantage static diff).
-    let matchedBase: Uint8ClampedArray | null = null;
-    if (baselineImages.length > 0) {
-      const camC = getCameraCenterInBoard(sf.pose);
-      let bestDist = 0.08;
-      for (const b of baselineImages) {
-        const d = Math.hypot(
-          camC[0] - b.camCenter[0],
-          camC[1] - b.camCenter[1],
-          camC[2] - b.camCenter[2],
-        );
-        if (d < bestDist && b.img.length === rgba.length) {
-          bestDist = d;
-          matchedBase = b.img;
-        }
+    const camC = getCameraCenterInBoard(sf.pose);
+
+    // Pick closest calibrated baseline view within 0.45 m.
+    let bestBase: (typeof baselineImages)[number] | null = null;
+    let bestDist = 0.45;
+    for (const b of baselineImages) {
+      const d = Math.hypot(
+        camC[0] - b.camCenter[0],
+        camC[1] - b.camCenter[1],
+        camC[2] - b.camCenter[2],
+      );
+      if (d < bestDist) {
+        bestDist = d;
+        bestBase = b;
       }
     }
 
-    const mask = computeForegroundMaskFromRgba(rgba, sf.width, sf.height, matchedBase);
+    let mask: Uint8Array;
+    if (bestBase && bestDist < 0.035 && bestBase.img.length === rgba.length) {
+      mask = computeForegroundMaskFromRgba(rgba, sf.width, sf.height, bestBase.img);
+      baselineMatchedFrames++;
+    } else if (bestBase) {
+      const warpedMask = computeForegroundMaskViaGroundHomography(
+        rgba,
+        sf.pose,
+        sf.intrinsics,
+        sf.width,
+        sf.height,
+        bestBase.img,
+        bestBase.pose,
+        bestBase.intrinsics,
+        bestBase.width,
+        bestBase.height,
+      );
+      if (warpedMask) {
+        mask = warpedMask;
+        baselineMatchedFrames++;
+      } else {
+        mask = computeForegroundMaskFromRgba(rgba, sf.width, sf.height, null);
+      }
+    } else {
+      mask = computeForegroundMaskFromRgba(rgba, sf.width, sf.height, null);
+    }
+
+    // Remove projected AprilTags + white border paper from foreground mask before 3D carving.
+    clearTagQuadsFromMask(mask, sf.width, sf.height, sf.pose, sf.intrinsics, preset.tags);
+
     let count = 0;
     for (let i = 0; i < mask.length; i++) count += mask[i];
     fgSum += count;
@@ -537,17 +940,14 @@ export async function executeLocalizationJob(
     });
   }
 
-  onProgress?.('Running multi-view support-plane space carving (5 mm grid)...');
-  const margin = 0.02;
+  onProgress?.('Running multi-view support-plane space carving...');
   const isDesk = preset.id === 'desk-test-letter' || preset.id === 'desk-test-1tag-slam';
+  const searchBoundsM = computeSweepVisibleFloorBounds(decodedSweeps, preset);
+  const searchAreaM2 = Math.max(0.01, (searchBoundsM[1] - searchBoundsM[0]) * (searchBoundsM[3] - searchBoundsM[2]));
+  const adaptiveCellSizeM = Math.max(isDesk ? 0.004 : 0.005, Math.sqrt(searchAreaM2 / 40_000));
   const detected = localizeMinisFromMasks(decodedSweeps, req.supportPlanes, {
-    cellSizeM: isDesk ? 0.004 : 0.006,
-    boundsM: [
-      preset.playOffsetXM + margin,
-      preset.playOffsetXM + preset.playWidthM - margin,
-      preset.playOffsetYM + margin,
-      preset.playOffsetYM + preset.playDepthM - margin,
-    ],
+    cellSizeM: adaptiveCellSizeM,
+    boundsM: searchBoundsM,
   });
 
   let dinov2Used = false;
@@ -623,6 +1023,8 @@ export async function executeLocalizationJob(
       foregroundPixelsAvg: decodedSweeps.length > 0 ? Math.round(fgSum / decodedSweeps.length) : 0,
       clustersFound: detected.length,
       dinov2Used,
+      searchBoundsM,
+      baselineMatchedFrames,
     },
   };
 }
@@ -636,7 +1038,11 @@ function matchAssetByGeometry(
   let bestErr = Infinity;
   for (const a of assets) {
     const footprint = getEffectiveFootprintM(a);
-    const err = Math.abs(footprint.nominalDiamM - diamM) * 2 + Math.abs(a.heightM - heightM);
+    let err = Math.abs(footprint.nominalDiamM - diamM) * 2 + Math.abs(a.heightM - heightM);
+    // Slightly prefer user-uploaded / scanned custom GLB models over generic built-in templates when sizes match closely.
+    if (a.silhouette === 'custom-glb' || a.glbHash) {
+      err -= 0.012;
+    }
     if (err < bestErr) {
       bestErr = err;
       best = a;

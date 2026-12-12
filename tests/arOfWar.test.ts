@@ -19,7 +19,13 @@ import {
 } from '../src/debug/debugRecorder';
 import { AppPowerLifecycle } from '../src/device/powerManager';
 import { mergeSiteStates } from '../src/net/p2pRoom';
-import { BinaryMaskFrame, localizeMinisFromMasks } from '../src/pose/miniLocalizer';
+import {
+  BinaryMaskFrame,
+  clearTagQuadsFromMask,
+  computeForegroundMaskFromRgba,
+  computeSweepVisibleFloorBounds,
+  localizeMinisFromMasks,
+} from '../src/pose/miniLocalizer';
 import { createUnitObject, parseGlbToBoardObject } from '../src/render/models';
 import {
   autoCalibrateViewsFromTags,
@@ -1822,5 +1828,111 @@ describe('Background scan queue, pure-math support planes, and wake-lock lifecyc
     const rmTerrain = removeBoardPiece(state, { kind: 'terrain', id: 't1' });
     expect(rmTerrain).toEqual({ removed: true, orphanedGlbHash: 'hash-t1' });
     expect(state.terrain).toEqual([]);
+  });
+
+  it('localizes a miniature placed near Anchor Tag #0 on strike-force-1tag-slam over a light patterned rug without baseline', () => {
+    const preset = getBoardPreset('strike-force-1tag-slam');
+    const tag0 = preset.tags[0];
+    const W = 180;
+    const H = 135;
+    const K = estimateCameraIntrinsics(W, H, 56);
+
+    // Mini positioned near Tag #0 (inside the margin where old playOffsetXM = 127mm previously skipped!).
+    const miniGt = { xM: 0.095, yM: 0.145, zM: 0, radiusM: 0.016, heightM: 0.044 };
+    const lookTarget: [number, number, number] = [0.085, 0.125, 0.015];
+    const bitGrid = getTag36h11Bits(tag0.id);
+    const cellM = tag0.blackSizeM / TAG36H11_BLACK_CELLS;
+    const halfTotal = (cellM * TAG36H11_TOTAL_CELLS) / 2;
+
+    const frames: BinaryMaskFrame[] = [];
+    for (let k = 0; k < 6; k++) {
+      const az = -Math.PI * 0.72 + (Math.PI * 0.52 * k) / 5;
+      const eye: [number, number, number] = [
+        lookTarget[0] + Math.cos(az) * 0.28,
+        lookTarget[1] + Math.sin(az) * 0.28,
+        0.24,
+      ];
+      const pose = lookAtBoardPose(eye, lookTarget);
+      const rgba = new Uint8ClampedArray(W * H * 4);
+
+      for (let v = 0; v < H; v++) {
+        for (let u = 0; u < W; u++) {
+          const idx = (v * W + u) * 4;
+          const pt = unprojectPixelToPlaneZ(pose, K, u + 0.5, v + 0.5, 0);
+          let r = 165, g = 148, b = 124; // warm tan/beige living room rug
+          if (pt) {
+            const swirl = Math.sin(pt[0] * 110) * Math.cos(pt[1] * 110);
+            r = Math.round(166 + swirl * 16);
+            g = Math.round(148 + swirl * 14);
+            b = Math.round(122 + swirl * 12);
+
+            const dx = pt[0] - tag0.xM;
+            const dy = pt[1] - tag0.yM;
+            if (Math.abs(dx) <= halfTotal && Math.abs(dy) <= halfTotal) {
+              const col = Math.floor((dx + halfTotal) / cellM);
+              const row = Math.floor((halfTotal - dy) / cellM);
+              const val =
+                row === 0 || row === 9 || col === 0 || col === 9
+                  ? 246
+                  : row === 1 || row === 8 || col === 1 || col === 8
+                    ? 14
+                    : bitGrid[(row - 2) * 6 + (col - 2)] === 1
+                      ? 246
+                      : 14;
+              r = val;
+              g = val;
+              b = val;
+            }
+          }
+          rgba[idx] = r;
+          rgba[idx + 1] = g;
+          rgba[idx + 2] = b;
+          rgba[idx + 3] = 255;
+        }
+      }
+
+      // Render colorful orange-and-dark painted miniature over the rug.
+      for (let z = 0; z <= miniGt.heightM; z += 0.0025) {
+        for (let rad = 0; rad <= miniGt.radiusM; rad += 0.003) {
+          const steps = rad === 0 ? 1 : 14;
+          for (let a = 0; a < steps; a++) {
+            const th = (2 * Math.PI * a) / steps;
+            const p = projectBoardPoint(pose, K, [
+              miniGt.xM + Math.cos(th) * rad,
+              miniGt.yM + Math.sin(th) * rad,
+              miniGt.zM + z,
+            ]);
+            const px = Math.round(p.u);
+            const py = Math.round(p.v);
+            for (let dy = -1; dy <= 1; dy++) {
+              for (let dx = -1; dx <= 1; dx++) {
+                const nx = px + dx;
+                const ny = py + dy;
+                if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+                  const idx = (ny * W + nx) * 4;
+                  rgba[idx] = z > 0.015 ? 232 : 44;
+                  rgba[idx + 1] = z > 0.015 ? 88 : 42;
+                  rgba[idx + 2] = z > 0.015 ? 28 : 48;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      const mask = computeForegroundMaskFromRgba(rgba, W, H, null);
+      clearTagQuadsFromMask(mask, W, H, pose, K, preset.tags);
+      frames.push({ width: W, height: H, mask, intrinsics: K, pose, rgba });
+    }
+
+    const boundsM = computeSweepVisibleFloorBounds(frames, preset);
+    // Must include the Anchor Tag #0 region around x = 0.095 m (even though playOffsetXM = 0.127 m!).
+    expect(boundsM[0]).toBeLessThan(0.08);
+    expect(boundsM[1]).toBeGreaterThan(0.11);
+
+    const found = localizeMinisFromMasks(frames, [], { cellSizeM: 0.005, boundsM });
+    expect(found.length).toBe(1);
+    const errMm = Math.hypot(found[0].xM - miniGt.xM, found[0].yM - miniGt.yM) * 1000;
+    expect(errMm).toBeLessThan(12.0);
   });
 });

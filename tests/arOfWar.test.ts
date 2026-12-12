@@ -78,6 +78,11 @@ import {
   triggerSingleShotAutofocus,
 } from '../src/vision/cameraTuning';
 import {
+  assessPoseLocalizationQuality,
+  computeOrbitViewFromArPose,
+  isValidLocalizedSnapshot,
+} from '../src/vision/poseQuality';
+import {
   Correspondence2D3D,
   estimateCameraIntrinsics,
   getCameraCenterInBoard,
@@ -2705,5 +2710,102 @@ describe('Background scan queue, pure-math support planes, and wake-lock lifecyc
     const pReady = formatHoldSweepPrompt(wideStats, selFocus, true);
     expect(pReady.tone).toBe('ready');
     expect(pReady.headline).toContain('release Sync');
+  });
+
+  it('strictly gates poorly localized poses, motion blur, and flipped views while accepting valid multi-tag/SLAM snapshots', () => {
+    const validPose: BoardCameraPose = {
+      ...lookAtBoardPose([0.1, -0.45, 0.5], [0, 0, 0]),
+      reprojErrorPx: 0.75,
+      visibleTagIds: [0, 1],
+    };
+    const okQual = assessPoseLocalizationQuality(validPose, 'tag+slam', 24, 2.5);
+    expect(okQual.valid).toBe(true);
+    expect(okQual.score).toBeGreaterThan(30);
+
+    // Rejects weak/noisy single-tag pose without strong SLAM support.
+    const weakSingleTag: BoardCameraPose = {
+      ...validPose,
+      visibleTagIds: [0],
+      reprojErrorPx: 1.9,
+    };
+    expect(assessPoseLocalizationQuality(weakSingleTag, 'tag-lock', 0, 1.0).valid).toBe(false);
+
+    // Rejects motion-blurred frames during rapid panning.
+    expect(assessPoseLocalizationQuality(validPose, 'tag+slam', 24, 15.0).valid).toBe(false);
+
+    // Rejects underground / inverted camera glitches.
+    const undergroundPose: BoardCameraPose = {
+      ...lookAtBoardPose([0.1, -0.45, -0.2], [0, 0, 0]),
+      reprojErrorPx: 0.5,
+      visibleTagIds: [0, 1, 2],
+    };
+    expect(assessPoseLocalizationQuality(undergroundPose, 'tag-lock', 0, 0).valid).toBe(false);
+
+    // Validates shareable LocalizedFrameSnapshot payloads from remote players.
+    const K = estimateCameraIntrinsics(960, 540, 58);
+    expect(
+      isValidLocalizedSnapshot({
+        frameId: 'peer-1-f1',
+        siteId: 'peer-1',
+        siteName: 'Opponent Table',
+        colorHex: '#ef4444',
+        pose: validPose,
+        intrinsics: K,
+        width: 960,
+        height: 540,
+        jpegDataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
+        reprojErrorPx: 0.75,
+        tagCount: 2,
+        slamInliers: 24,
+        qualityLabel: '2 tags · 0.8px',
+        capturedAtMs: Date.now(),
+      }),
+    ).toBe(true);
+    expect(
+      isValidLocalizedSnapshot({
+        frameId: 'peer-1-bad',
+        siteId: 'peer-1',
+        siteName: 'Opponent Table',
+        colorHex: '#ef4444',
+        pose: weakSingleTag,
+        intrinsics: K,
+        width: 960,
+        height: 540,
+        jpegDataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
+        reprojErrorPx: 1.9,
+        tagCount: 1,
+        slamInliers: 0,
+        qualityLabel: '1 tag · 1.9px',
+        capturedAtMs: Date.now(),
+      }),
+    ).toBe(false);
+  });
+
+  it('aligns 3D Table orbit camera and ground target to match a recent localized AR viewpoint', () => {
+    const eye: [number, number, number] = [0.22, -0.58, 0.46];
+    const lookTarget: [number, number, number] = [0.18, 0.05, 0];
+    const pose: BoardCameraPose = {
+      ...lookAtBoardPose(eye, lookTarget),
+      reprojErrorPx: 0.65,
+      visibleTagIds: [0, 1],
+    };
+    // Exact 48-deg vertical FOV matching OrbitControls default -> camera position matches eye 1:1.
+    const K48 = estimateCameraIntrinsics(1280, 720, 48);
+    const orbitSameFov = computeOrbitViewFromArPose(pose, K48, 48);
+    expect(orbitSameFov).not.toBeNull();
+    expect(orbitSameFov!.target[0]).toBeCloseTo(lookTarget[0], 3);
+    expect(orbitSameFov!.target[1]).toBeCloseTo(lookTarget[1], 3);
+    expect(orbitSameFov!.target[2]).toBeCloseTo(0, 4);
+    expect(orbitSameFov!.position[0]).toBeCloseTo(eye[0], 3);
+    expect(orbitSameFov!.position[1]).toBeCloseTo(eye[1], 3);
+    expect(orbitSameFov!.position[2]).toBeCloseTo(eye[2], 3);
+
+    // Rejects upward-pointing poses when mapping to tabletop orbit view.
+    const upwardPose: BoardCameraPose = {
+      ...lookAtBoardPose([0, -0.5, 0.4], [0, 0, 1.2]),
+      reprojErrorPx: 0.5,
+      visibleTagIds: [0],
+    };
+    expect(computeOrbitViewFromArPose(upwardPose, K48, 48)).toBeNull();
   });
 });

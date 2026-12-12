@@ -4,6 +4,7 @@ import { normalizeGlbArrayBuffer } from '../storage/localStore';
 import {
   LocalizationRequest,
   LocalizationResult,
+  LocalizedFrameSnapshot,
   SiteState,
 } from '../types/game';
 
@@ -21,6 +22,7 @@ export interface PeerPresence {
 export interface RoomCallbacks {
   onPeersChanged: (peers: PeerPresence[]) => void;
   onRemoteSiteState: (state: SiteState, peerId: string) => void;
+  onRemoteLocalizedFrame?: (frame: LocalizedFrameSnapshot, peerId: string) => void;
   onGlbReceived: (hash: string, buffer: ArrayBuffer, peerId: string) => void;
   onGlbRequested: (hash: string) => Promise<ArrayBuffer | null>;
   onComputeRequest?: (req: LocalizationRequest, peerId: string) => Promise<LocalizationResult>;
@@ -62,10 +64,12 @@ export class P2pBattleRoom {
   private readonly peers = new Map<string, PeerPresence>();
   private localPresence: PeerPresence | null = null;
   private latestLocalState: SiteState | null = null;
+  private latestLocalFrame: LocalizedFrameSnapshot | null = null;
   private callbacks: RoomCallbacks;
 
   private sendPresenceAction: ((p: PeerPresence, target?: string) => Promise<void>) | null = null;
   private sendStateAction: ((s: SiteState, target?: string) => Promise<void>) | null = null;
+  private sendLocFrameAction: ((f: string, target?: string) => Promise<void>) | null = null;
   private requestGlbAction: ((hash: string, targetPeerId: string) => Promise<ArrayBuffer | null>) | null = null;
   private requestComputeAction:
     | ((req: LocalizationRequest, targetPeerId: string) => Promise<LocalizationResult>)
@@ -179,6 +183,20 @@ export class P2pBattleRoom {
       return JSON.stringify(result);
     });
 
+    // 5. Well-localized camera snapshot channel (for viewing opponent/team localized angles).
+    const locFrameAct = room.makeAction<string>('loc-frame');
+    this.sendLocFrameAction = async (raw, target) => {
+      await locFrameAct.send(raw, target ? { target } : undefined);
+    };
+    locFrameAct.onMessage((raw, ctx) => {
+      try {
+        const frame = JSON.parse(raw) as LocalizedFrameSnapshot;
+        this.callbacks.onRemoteLocalizedFrame?.(frame, ctx.peerId);
+      } catch {
+        // Ignore malformed frame payloads.
+      }
+    });
+
     room.onPeerJoin(({ peerId }) => {
       this.callbacks.onStatusLog?.(`Peer connected: ${peerId.slice(0, 8)}...`);
       if (this.localPresence) {
@@ -186,6 +204,9 @@ export class P2pBattleRoom {
       }
       if (this.latestLocalState) {
         void this.sendStateAction?.(this.latestLocalState, peerId);
+      }
+      if (this.latestLocalFrame) {
+        void this.sendLocFrameAction?.(JSON.stringify(this.latestLocalFrame), peerId);
       }
     });
 
@@ -211,6 +232,16 @@ export class P2pBattleRoom {
       await this.sendStateAction(state);
     } catch {
       // Peers may not be joined yet; state is pushed automatically onPeerJoin.
+    }
+  }
+
+  async broadcastLocalizedFrame(frame: LocalizedFrameSnapshot | null): Promise<void> {
+    this.latestLocalFrame = frame;
+    if (!frame || !this.sendLocFrameAction) return;
+    try {
+      await this.sendLocFrameAction(JSON.stringify(frame));
+    } catch {
+      // Peers receive latestLocalFrame automatically onPeerJoin.
     }
   }
 
@@ -240,6 +271,7 @@ export class P2pBattleRoom {
     this.peers.clear();
     this.sendPresenceAction = null;
     this.sendStateAction = null;
+    this.sendLocFrameAction = null;
     this.requestGlbAction = null;
     this.requestComputeAction = null;
     this.callbacks.onPeersChanged([]);

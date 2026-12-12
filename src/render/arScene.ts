@@ -10,6 +10,7 @@ import {
 } from '../types/game';
 import { ScanVolume } from '../scan/orbitScanner';
 import type { HoldSweepPrompt, SyncFocusTarget } from '../pose/syncSweep';
+import { computeOrbitViewFromArPose } from '../vision/poseQuality';
 import {
   createArPlayAreaGuide,
   createCuttingMatGroup,
@@ -57,6 +58,7 @@ export class ArTabletopRenderer {
   private showEngagementRings = false;
   private showCoherencyRings = false;
   private localSiteId: string;
+  private arPerspectiveOwnerSiteId: string | null = null;
   private latestSites: SiteState[] = [];
   private selectedPieces: { kind: 'unit' | 'terrain'; id: string }[] = [];
   private activePose: BoardCameraPose | null = null;
@@ -176,6 +178,14 @@ export class ArTabletopRenderer {
     this.rebuildSceneObjects();
   }
 
+  /** Sets which player's physical camera perspective is currently displayed in AR (renders their physical site as ghost/occlude and opponents as solid). */
+  setArPerspectiveOwner(siteId: string | null): void {
+    const next = siteId && siteId !== this.localSiteId ? siteId : null;
+    if (this.arPerspectiveOwnerSiteId === next) return;
+    this.arPerspectiveOwnerSiteId = next;
+    this.rebuildSceneObjects();
+  }
+
   setRings(engagement: boolean, coherency: boolean): void {
     this.showEngagementRings = engagement;
     this.showCoherencyRings = coherency;
@@ -240,10 +250,11 @@ export class ArTabletopRenderer {
     clearGroup(this.terrainGroup);
     clearGroup(this.unitsGroup);
 
+    const activeOwnerId = this.arPerspectiveOwnerSiteId ?? this.localSiteId;
     for (const site of this.latestSites) {
-      const isLocal = site.siteId === this.localSiteId;
+      const isActiveOwner = site.siteId === activeOwnerId;
       const mode: OcclusionRenderMode =
-        this.viewMode === 'ar' && isLocal ? this.localRenderStyle : 'solid';
+        this.viewMode === 'ar' && isActiveOwner ? this.localRenderStyle : 'solid';
 
       for (const piece of site.terrain) {
         const glb = piece.glbHash ? this.glbCache.get(piece.glbHash) : null;
@@ -306,6 +317,23 @@ export class ArTabletopRenderer {
       0, 0, -1, 0,
     );
     this.arCamera.projectionMatrixInverse.copy(this.arCamera.projectionMatrix).invert();
+  }
+
+  /**
+   * Aligns the 3D Table OrbitControls camera to match a tracked AR camera pose so switching
+   * from AR to Table view preserves the user's current perspective over the battlefield.
+   */
+  syncOrbitCameraToPose(pose: BoardCameraPose | null | undefined, intrinsics?: CameraIntrinsics | null): boolean {
+    const view = computeOrbitViewFromArPose(pose, intrinsics, this.orbitCamera.fov);
+    if (!view) return false;
+
+    const wasDamping = this.controls.enableDamping;
+    this.controls.enableDamping = false;
+    this.orbitCamera.position.set(view.position[0], view.position[1], view.position[2]);
+    this.controls.target.set(view.target[0], view.target[1], view.target[2]);
+    this.controls.update();
+    this.controls.enableDamping = wasDamping;
+    return true;
   }
 
   /**

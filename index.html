@@ -12,6 +12,7 @@
       <!-- Full-bleed viewport: live rear camera + AprilTag debug canvas + Three.js AR scene -->
       <div id="viewport">
         <video id="camera-video" playsinline muted autoplay></video>
+        <img id="localized-frame-img" alt="Well-localized battlefield frame" />
         <div id="three-root"></div>
         <canvas id="tag-overlay"></canvas>
 
@@ -29,11 +30,25 @@
           <div class="hud-right">
             <button id="btn-toggle-debug" class="chip" title="Record scan frames, foreground masks, tag corners, poses &amp; GLB for debugging">Debug</button>
             <button id="btn-export-debug" class="chip chip-debug-export hidden" title="Download captured debug log (.json) to upload for analysis">Export Log</button>
-            <button id="btn-mode-orbit" class="chip chip-active" title="3D Virtual Tabletop View">Table</button>
-            <button id="btn-mode-ar" class="chip" title="Live Phone Camera AR View">Live AR</button>
             <button id="btn-toggle-drawer" class="chip chip-accent" title="Open Controls">Menu</button>
           </div>
         </header>
+
+        <!-- AR View Mode & Shared Localized Viewpoints bar -->
+        <div id="ar-source-bar" class="ar-source-bar hidden">
+          <div class="ar-source-controls">
+            <button id="btn-ar-locked" class="chip chip-active" title="Show steady still well-localized frame (no realign jitter)">Locked Frame</button>
+            <button id="btn-ar-live" class="chip" title="Show continuous live camera when localization is valid">Live Validated</button>
+            <button id="btn-ar-recapture" class="chip chip-accent" title="Capture a fresh well-localized angle from your camera">New Angle</button>
+          </div>
+          <div id="ar-view-sources" class="ar-view-sources"></div>
+        </div>
+
+        <!-- Calm status overlay shown only when no valid localized frame is available yet -->
+        <div id="ar-unlocalized-hint" class="ar-unlocalized-hint hidden">
+          <strong>Waiting for valid localization...</strong>
+          <span>Hold steady facing AprilTags on your board (or select another player's view above).</span>
+        </div>
 
         <!-- Measurement / Toast banner -->
         <div id="status-banner" class="hidden"></div>
@@ -85,22 +100,43 @@
           <div id="sync-guide-sub" class="sync-guide-sub">Keep target centered &amp; slide camera sideways while holding</div>
         </div>
 
-        <!-- Bottom-right circular Locate / Sync button (Hold to pan, release to locate) -->
-        <button
-          id="btn-sync-sweep"
-          class="sync-fab"
-          aria-label="Hold to sweep camera and sync models"
-          title="Hold while panning camera around target units, release to locate (or tap for quick capture)"
-        >
-          <svg class="sync-fab-icon" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-            <path d="M3 3v5h5" />
-            <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
-            <path d="M16 16h5v5" />
-          </svg>
-          <span class="sync-fab-spinner" aria-hidden="true"></span>
-          <span id="sync-fab-count" class="sync-fab-badge hidden">0</span>
-        </button>
+        <!-- Bottom-right action stack: AR/Table view toggle above Locate/Sync -->
+        <div class="bottom-right-fabs">
+          <button
+            id="btn-toggle-view-mode"
+            class="mode-fab"
+            aria-label="Switch to Live AR view"
+            title="Switch to Live AR view"
+          >
+            <svg class="mode-fab-icon mode-fab-icon-ar" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
+              <circle cx="12" cy="13" r="3" />
+            </svg>
+            <svg class="mode-fab-icon mode-fab-icon-table" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
+              <polyline points="3.27 6.96 12 12.01 20.73 6.96" />
+              <line x1="12" y1="22.08" x2="12" y2="12" />
+            </svg>
+            <span id="mode-fab-label" class="mode-fab-label">AR</span>
+          </button>
+
+          <!-- Circular Locate / Sync button (Hold to pan, release to locate) -->
+          <button
+            id="btn-sync-sweep"
+            class="sync-fab"
+            aria-label="Hold to sweep camera and sync models"
+            title="Hold while panning camera around target units, release to locate (or tap for quick capture)"
+          >
+            <svg class="sync-fab-icon" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+              <path d="M3 3v5h5" />
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+              <path d="M16 16h5v5" />
+            </svg>
+            <span class="sync-fab-spinner" aria-hidden="true"></span>
+            <span id="sync-fab-count" class="sync-fab-badge hidden">0</span>
+          </button>
+        </div>
       </div>
 
       <!-- Interactive 3D Model Viewer / Editor Modal -->

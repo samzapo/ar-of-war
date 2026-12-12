@@ -61,6 +61,7 @@ import {
   INCH_TO_M,
   LocalizationRequest,
   LocalizationResult,
+  LocalizedFrameSnapshot,
   normalizeBaseRotationDeg,
   parseBaseConfig,
   PendingScanInfo,
@@ -86,6 +87,7 @@ import {
   solveBoardPoseFromTags,
 } from './vision/pnpSolver';
 import { PoseTrackerFilter } from './vision/poseFilter';
+import { assessPoseLocalizationQuality, isValidLocalizedSnapshot } from './vision/poseQuality';
 import { SlamFeatureViz, VisualFeatureSlam } from './vision/visualSlam';
 
 type ActiveTool = 'none' | 'place-unit' | 'place-terrain';
@@ -157,8 +159,12 @@ function mapVideoIntrinsicsToCoverViewport(
   vidIntrinsics: CameraIntrinsics,
   viewW: number,
   viewH: number,
+  fit: 'cover' | 'contain' = 'cover',
 ): { intrinsics: CameraIntrinsics; scale: number; offsetX: number; offsetY: number } {
-  const scale = Math.max(viewW / vidIntrinsics.width, viewH / vidIntrinsics.height);
+  const scale =
+    fit === 'contain'
+      ? Math.min(viewW / vidIntrinsics.width, viewH / vidIntrinsics.height)
+      : Math.max(viewW / vidIntrinsics.width, viewH / vidIntrinsics.height);
   const offsetX = (vidIntrinsics.width * scale - viewW) * 0.5;
   const offsetY = (vidIntrinsics.height * scale - viewH) * 0.5;
   return {
@@ -179,6 +185,7 @@ function mapVideoIntrinsicsToCoverViewport(
 class ArOfWarApp {
   private readonly siteId = generateSiteId();
   private readonly videoEl = el<HTMLVideoElement>('camera-video');
+  private readonly locFrameImgEl = el<HTMLImageElement>('localized-frame-img');
   private readonly threeRoot = el<HTMLDivElement>('three-root');
   private readonly tagCanvas = el<HTMLCanvasElement>('tag-overlay');
   private readonly tagCtx = this.tagCanvas.getContext('2d');
@@ -232,8 +239,18 @@ class ArOfWarApp {
   private latestDetIntrinsics: CameraIntrinsics | null = null;
   private processingFrame = false;
   private sweeping = false;
+  private baselineCapturing = false;
   private scanSession: OrbitScanSession | null = null;
   private holdSyncSession: HoldSyncSession | null = null;
+
+  private arDisplayMode: 'locked' | 'live' = 'locked';
+  private activeArViewSource = 'local';
+  private awaitingFreshLocalFrame = true;
+  private localWellLocalizedFrame: LocalizedFrameSnapshot | null = null;
+  private readonly remoteLocalizedFrames = new Map<string, LocalizedFrameSnapshot>();
+  private prevProcessLuma: Uint8Array | null = null;
+  private lastLocFrameBroadcastMs = 0;
+  private lastValidLivePose: { pose: BoardCameraPose; intrinsics: CameraIntrinsics; atMs: number } | null = null;
 
   // Offscreen canvas for AprilTag detection + sweep keyframe capture.
   private readonly detCanvas = document.createElement('canvas');
@@ -272,6 +289,7 @@ class ArOfWarApp {
         this.renderUnitList();
       },
       onRemoteSiteState: (state, peerId) => void this.handleRemoteSiteState(state, peerId),
+      onRemoteLocalizedFrame: (frame) => this.handleRemoteLocalizedFrame(frame),
       onGlbReceived: (hash, buf, peerId) => void this.handleGlbReceived(hash, buf, peerId),
       onGlbRequested: (hash) => loadGlbBlob(hash),
       onComputeRequest: (req, peerId) => this.handleIncomingComputeJob(req, peerId),
@@ -526,8 +544,33 @@ class ArOfWarApp {
       this.syncDebugUi();
       this.toast('Cleared recorded debug scans and logs.');
     });
-    el<HTMLButtonElement>('btn-mode-orbit').addEventListener('click', () => void this.setViewMode('orbit'));
-    el<HTMLButtonElement>('btn-mode-ar').addEventListener('click', () => void this.setViewMode('ar'));
+    el<HTMLButtonElement>('btn-toggle-view-mode').addEventListener('click', () => {
+      if (this.viewMode === 'ar') {
+        void this.setViewMode('orbit');
+      } else {
+        this.activeArViewSource = 'local';
+        this.awaitingFreshLocalFrame = true;
+        void this.setViewMode('ar');
+      }
+    });
+    el<HTMLButtonElement>('btn-ar-locked').addEventListener('click', () => {
+      this.arDisplayMode = 'locked';
+      if (!this.localWellLocalizedFrame) this.awaitingFreshLocalFrame = true;
+      this.updateArViewportDisplay();
+    });
+    el<HTMLButtonElement>('btn-ar-live').addEventListener('click', () => {
+      this.arDisplayMode = 'live';
+      this.activeArViewSource = 'local';
+      void this.ensureLocalCameraForAr();
+      this.updateArViewportDisplay();
+    });
+    el<HTMLButtonElement>('btn-ar-recapture').addEventListener('click', () => {
+      this.activeArViewSource = 'local';
+      this.awaitingFreshLocalFrame = true;
+      void this.ensureLocalCameraForAr();
+      this.updateArViewportDisplay();
+      this.toast('Point calmly at AprilTags to capture a fresh well-localized angle.');
+    });
     el<HTMLElement>('badge-build-queue').addEventListener('click', () => this.openModelsTab());
     el<HTMLButtonElement>('badge-update-app').addEventListener('click', () => this.reloadLatestBuild());
 
@@ -826,35 +869,104 @@ class ArOfWarApp {
     if (this.viewerTarget) {
       this.modelViewer.resize();
     }
+    if (this.viewMode === 'ar') {
+      this.updateArViewportDisplay();
+    }
   }
 
-  private async setViewMode(mode: ViewMode): Promise<boolean> {
-    if (this.viewMode === mode) return true;
+  private async ensureLocalCameraForAr(): Promise<boolean> {
+    if (this.cameraStream) return true;
+    const ok = await this.startCamera();
+    if (!ok) return false;
+    this.updateArViewportDisplay();
+    return true;
+  }
+
+  private syncViewModeToggleButton(mode: ViewMode): void {
+    const btn = el<HTMLButtonElement>('btn-toggle-view-mode');
+    const label = el<HTMLElement>('mode-fab-label');
+    const inAr = mode === 'ar';
+    btn.classList.toggle('is-ar', inAr);
+    label.textContent = inAr ? 'Table' : 'AR';
+    const nextLabel = inAr ? 'Switch to 3D Table view' : 'Switch to Live AR view';
+    btn.setAttribute('aria-label', nextLabel);
+    btn.title = nextLabel;
+  }
+
+  private getRecentLocalizedCameraView(nowMs = performance.now()): {
+    pose: BoardCameraPose;
+    intrinsics: CameraIntrinsics;
+  } | null {
+    const vp = el<HTMLDivElement>('viewport');
+    const vpW = Math.max(1, vp.clientWidth);
+    const vpH = Math.max(1, vp.clientHeight);
+    const RECENT_MS = 30_000;
+
+    if (this.activeArViewSource !== 'local') {
+      const remoteSnap = this.remoteLocalizedFrames.get(this.activeArViewSource);
+      if (remoteSnap) {
+        const mapped = mapVideoIntrinsicsToCoverViewport(remoteSnap.intrinsics, vpW, vpH, 'contain');
+        return { pose: remoteSnap.pose, intrinsics: mapped.intrinsics };
+      }
+    }
+
+    if (this.arDisplayMode === 'locked' && !this.awaitingFreshLocalFrame && this.localWellLocalizedFrame) {
+      const mapped = mapVideoIntrinsicsToCoverViewport(this.localWellLocalizedFrame.intrinsics, vpW, vpH, 'contain');
+      return { pose: this.localWellLocalizedFrame.pose, intrinsics: mapped.intrinsics };
+    }
+
+    if (this.lastValidLivePose && nowMs - this.lastValidLivePose.atMs <= RECENT_MS) {
+      return { pose: this.lastValidLivePose.pose, intrinsics: this.lastValidLivePose.intrinsics };
+    }
+
+    if (this.localWellLocalizedFrame && Date.now() - this.localWellLocalizedFrame.capturedAtMs <= RECENT_MS) {
+      const mapped = mapVideoIntrinsicsToCoverViewport(this.localWellLocalizedFrame.intrinsics, vpW, vpH, 'contain');
+      return { pose: this.localWellLocalizedFrame.pose, intrinsics: mapped.intrinsics };
+    }
+
+    return null;
+  }
+
+  private async setViewMode(mode: ViewMode, opts: { skipLocalCamera?: boolean } = {}): Promise<boolean> {
+    if (this.viewMode === mode) {
+      if (mode === 'ar') this.updateArViewportDisplay();
+      return true;
+    }
+    const wasArMode = this.viewMode === 'ar';
     this.viewMode = mode;
 
-    el<HTMLButtonElement>('btn-mode-orbit').classList.toggle('chip-active', mode === 'orbit');
-    el<HTMLButtonElement>('btn-mode-ar').classList.toggle('chip-active', mode === 'ar');
+    this.syncViewModeToggleButton(mode);
 
     if (mode === 'ar') {
-      const ok = await this.startCamera();
-      if (!ok) {
-        this.viewMode = 'orbit';
-        el<HTMLButtonElement>('btn-mode-orbit').classList.add('chip-active');
-        el<HTMLButtonElement>('btn-mode-ar').classList.remove('chip-active');
-        return false;
+      const viewingRemote = this.activeArViewSource !== 'local' && this.remoteLocalizedFrames.has(this.activeArViewSource);
+      if (!viewingRemote && !opts.skipLocalCamera) {
+        const ok = await this.startCamera();
+        if (!ok) {
+          this.viewMode = 'orbit';
+          this.syncViewModeToggleButton('orbit');
+          return false;
+        }
       }
-      this.videoEl.classList.add('active');
       this.renderer.setViewMode('ar');
       el<HTMLElement>('drawer').classList.remove('drawer-open');
-      this.toast('Live AR active — aim at Tag #0 + minis, then tap 2. Locate / Sync to localize models!');
+      this.updateArViewportDisplay();
       return true;
     } else {
+      const recentView = wasArMode ? this.getRecentLocalizedCameraView() : null;
       this.stopCamera();
       this.cameraWasActiveBeforeHide = false;
       this.resumeArAfterDrawer = false;
       this.resumeArAfterViewer = false;
       this.videoEl.classList.remove('active');
+      this.locFrameImgEl.classList.remove('active');
+      el<HTMLElement>('ar-source-bar').classList.add('hidden');
+      el<HTMLElement>('ar-unlocalized-hint').classList.add('hidden');
       this.clearTagOverlay();
+      this.renderer.setArPerspectiveOwner(null);
+      this.renderer.setArCameraPose(null, null);
+      if (recentView) {
+        this.renderer.syncOrbitCameraToPose(recentView.pose, recentView.intrinsics);
+      }
       this.renderer.setViewMode('orbit');
       this.setTagBadge('Orbit View', 'pill-muted');
       return true;
@@ -981,6 +1093,14 @@ class ArOfWarApp {
 
   private processCameraFrame(): void {
     if (this.processingFrame || this.viewMode !== 'ar' || this.videoEl.readyState < 2 || !this.detCtx) return;
+    const needsLiveVision =
+      this.scanSession !== null ||
+      this.holdSyncSession !== null ||
+      this.baselineCapturing ||
+      (this.activeArViewSource === 'local' &&
+        (this.arDisplayMode === 'live' || this.awaitingFreshLocalFrame || !this.localWellLocalizedFrame));
+    if (!needsLiveVision) return;
+
     this.processingFrame = true;
     try {
       const vw = this.videoEl.videoWidth;
@@ -997,6 +1117,25 @@ class ArOfWarApp {
 
       this.detCtx.drawImage(this.videoEl, 0, 0, targetW, targetH);
       const imgData = this.detCtx.getImageData(0, 0, targetW, targetH);
+
+      // Measure frame-to-frame luma change to guard against blurry whip-pan snapshots.
+      const sampleStride = 16;
+      const sampleLen = Math.floor((targetW * targetH) / sampleStride);
+      const curLuma = new Uint8Array(sampleLen);
+      for (let i = 0; i < sampleLen; i++) {
+        const p = i * sampleStride * 4;
+        curLuma[i] = (77 * imgData.data[p] + 150 * imgData.data[p + 1] + 29 * imgData.data[p + 2]) >> 8;
+      }
+      let motionDelta = 0;
+      if (this.prevProcessLuma && this.prevProcessLuma.length === sampleLen) {
+        let diff = 0;
+        for (let i = 0; i < sampleLen; i++) diff += Math.abs(curLuma[i] - this.prevProcessLuma[i]);
+        motionDelta = diff / sampleLen;
+      } else {
+        motionDelta = 20;
+      }
+      this.prevProcessLuma = curLuma;
+
       const tags = detectAprilTags36h11(imgData.data, targetW, targetH);
 
       const detK = estimateCameraIntrinsics(targetW, targetH, this.verticalFovDeg);
@@ -1066,12 +1205,66 @@ class ArOfWarApp {
       const instantPose = tagPose ?? (slam.mode === 'slam' ? slam.pose : null);
       this.latestInstantPose = instantPose;
 
-      const vp = el<HTMLDivElement>('viewport');
-      const mapped = mapVideoIntrinsicsToCoverViewport(detK, vp.clientWidth, vp.clientHeight);
-      this.renderer.setArCameraPose(smoothed, mapped.intrinsics);
+      const locQuality = assessPoseLocalizationQuality(
+        instantPose,
+        slam.mode,
+        slam.inlierCount,
+        motionDelta,
+      );
 
-      if (this.showTagOverlay) {
-        this.drawTagOverlay(tags, slam.trackedFeatures, mapped.scale, mapped.offsetX, mapped.offsetY);
+      const vp = el<HTMLDivElement>('viewport');
+      const mapped = mapVideoIntrinsicsToCoverViewport(detK, vp.clientWidth, vp.clientHeight, 'cover');
+      const activelyRecordingOp =
+        this.scanSession !== null || this.holdSyncSession !== null || this.baselineCapturing;
+
+      if (activelyRecordingOp) {
+        this.renderer.setArCameraPose(locQuality.valid ? (smoothed ?? instantPose) : smoothed, mapped.intrinsics);
+        el<HTMLElement>('ar-unlocalized-hint').classList.add('hidden');
+        if (this.showTagOverlay) {
+          this.drawTagOverlay(tags, slam.trackedFeatures, mapped.scale, mapped.offsetX, mapped.offsetY);
+        }
+      } else if (this.activeArViewSource === 'local') {
+        if (locQuality.valid && instantPose) {
+          const validPose = smoothed ?? instantPose;
+          this.lastValidLivePose = { pose: validPose, intrinsics: mapped.intrinsics, atMs: nowMs };
+          const settleReady = nowMs - this.cameraStartedAtMs >= 400 && motionDelta <= 7.5;
+
+          if (this.arDisplayMode === 'locked' && (this.awaitingFreshLocalFrame || !this.localWellLocalizedFrame) && settleReady) {
+            const snap = this.captureWellLocalizedSnapshot(instantPose, detK, locQuality);
+            this.localWellLocalizedFrame = snap;
+            this.awaitingFreshLocalFrame = false;
+            this.publishLocalizedFrame(snap, true);
+            this.updateArViewportDisplay();
+          } else if (this.arDisplayMode === 'live') {
+            this.renderer.setArCameraPose(validPose, mapped.intrinsics);
+            el<HTMLElement>('ar-unlocalized-hint').classList.add('hidden');
+            if (this.showTagOverlay) {
+              this.drawTagOverlay(tags, slam.trackedFeatures, mapped.scale, mapped.offsetX, mapped.offsetY);
+            }
+            if (settleReady && nowMs - this.lastLocFrameBroadcastMs >= 2600) {
+              const snap = this.captureWellLocalizedSnapshot(instantPose, detK, locQuality);
+              this.localWellLocalizedFrame = snap;
+              this.publishLocalizedFrame(snap, false);
+            }
+          }
+        } else {
+          // Only show overlays/live AR when localization is valid — never show disorienting unlocalized frames!
+          if (this.arDisplayMode === 'live') {
+            if (this.lastValidLivePose && nowMs - this.lastValidLivePose.atMs < 450) {
+              this.renderer.setArCameraPose(this.lastValidLivePose.pose, this.lastValidLivePose.intrinsics);
+            } else {
+              this.renderer.setArCameraPose(null, null);
+              el<HTMLElement>('ar-unlocalized-hint').classList.remove('hidden');
+            }
+            this.clearTagOverlay();
+          } else if (this.awaitingFreshLocalFrame || !this.localWellLocalizedFrame) {
+            this.renderer.setArCameraPose(null, null);
+            el<HTMLElement>('ar-unlocalized-hint').classList.remove('hidden');
+            if (this.showTagOverlay) {
+              this.drawTagOverlay(tags, slam.trackedFeatures, mapped.scale, mapped.offsetX, mapped.offsetY);
+            }
+          }
+        }
       }
 
       if (this.holdSyncSession?.recording) {
@@ -1122,6 +1315,239 @@ class ArOfWarApp {
       }
     } finally {
       this.processingFrame = false;
+    }
+  }
+
+  private captureWellLocalizedSnapshot(
+    pose: BoardCameraPose,
+    detK: CameraIntrinsics,
+    qual: ReturnType<typeof assessPoseLocalizationQuality>,
+  ): LocalizedFrameSnapshot {
+    const scaled = computeScaledSweepTarget(
+      this.videoEl.videoWidth,
+      this.videoEl.videoHeight,
+      this.detCanvas.width,
+      this.detCanvas.height,
+      detK,
+      960,
+    );
+    let dataUrl: string;
+    if (this.sweepCtx && scaled.width > this.detCanvas.width && this.videoEl.readyState >= 2) {
+      if (this.sweepCanvas.width !== scaled.width || this.sweepCanvas.height !== scaled.height) {
+        this.sweepCanvas.width = scaled.width;
+        this.sweepCanvas.height = scaled.height;
+      }
+      this.sweepCtx.drawImage(this.videoEl, 0, 0, scaled.width, scaled.height);
+      dataUrl = this.sweepCanvas.toDataURL('image/jpeg', 0.78);
+    } else {
+      dataUrl = this.detCanvas.toDataURL('image/jpeg', 0.78);
+    }
+    const label =
+      qual.tagCount > 0
+        ? `${qual.tagCount} tag${qual.tagCount === 1 ? '' : 's'} · ${qual.reprojErrorPx.toFixed(1)}px`
+        : `SLAM ${qual.slamInliers} pts · ${qual.reprojErrorPx.toFixed(1)}px`;
+    return {
+      frameId: `${this.siteId}-f-${Date.now()}`,
+      siteId: this.siteId,
+      siteName: this.localState.siteName,
+      colorHex: this.localState.colorHex,
+      pose: {
+        R: pose.R.slice(),
+        t: [...pose.t] as [number, number, number],
+        reprojErrorPx: pose.reprojErrorPx,
+        visibleTagIds: pose.visibleTagIds.slice(),
+        timestampMs: pose.timestampMs,
+      },
+      intrinsics: scaled.intrinsics,
+      width: scaled.width,
+      height: scaled.height,
+      jpegDataUrl: dataUrl,
+      reprojErrorPx: qual.reprojErrorPx,
+      tagCount: qual.tagCount,
+      slamInliers: qual.slamInliers,
+      qualityLabel: label,
+      capturedAtMs: Date.now(),
+    };
+  }
+
+  private promoteBestSweepFrameToSnapshot(sweepFrames: SweepKeyframe[]): void {
+    let best: { frame: SweepKeyframe; score: number } | null = null;
+    for (const sf of sweepFrames) {
+      const qual = assessPoseLocalizationQuality(
+        sf.pose,
+        sf.pose.visibleTagIds.length > 0 ? 'tag+slam' : 'slam',
+        25,
+        0,
+      );
+      if (!qual.valid) continue;
+      if (!best || qual.score > best.score) {
+        best = { frame: sf, score: qual.score };
+      }
+    }
+    if (!best) return;
+    const sf = best.frame;
+    const snap: LocalizedFrameSnapshot = {
+      frameId: `${this.siteId}-f-${Date.now()}`,
+      siteId: this.siteId,
+      siteName: this.localState.siteName,
+      colorHex: this.localState.colorHex,
+      pose: {
+        R: sf.pose.R.slice(),
+        t: [...sf.pose.t] as [number, number, number],
+        reprojErrorPx: sf.pose.reprojErrorPx,
+        visibleTagIds: sf.pose.visibleTagIds.slice(),
+        timestampMs: sf.pose.timestampMs,
+      },
+      intrinsics: { ...sf.intrinsics },
+      width: sf.width,
+      height: sf.height,
+      jpegDataUrl: sf.jpegDataUrl,
+      reprojErrorPx: sf.pose.reprojErrorPx,
+      tagCount: sf.pose.visibleTagIds.length,
+      slamInliers: 25,
+      qualityLabel: `${sf.pose.visibleTagIds.length} tag${sf.pose.visibleTagIds.length === 1 ? '' : 's'} · ${sf.pose.reprojErrorPx.toFixed(1)}px`,
+      capturedAtMs: Date.now(),
+    };
+    if (!isValidLocalizedSnapshot(snap)) return;
+    this.localWellLocalizedFrame = snap;
+    this.awaitingFreshLocalFrame = false;
+    this.activeArViewSource = 'local';
+    this.publishLocalizedFrame(snap, true);
+  }
+
+  private publishLocalizedFrame(snap: LocalizedFrameSnapshot, force: boolean): void {
+    const now = performance.now();
+    if (!force && now - this.lastLocFrameBroadcastMs < 2200) return;
+    this.lastLocFrameBroadcastMs = now;
+    this.renderArViewSources();
+    if (this.p2p.isConnected) {
+      void this.p2p.broadcastLocalizedFrame(snap);
+    }
+  }
+
+  private handleRemoteLocalizedFrame(frame: LocalizedFrameSnapshot): void {
+    if (frame.siteId === this.siteId || !isValidLocalizedSnapshot(frame)) return;
+    const prev = this.remoteLocalizedFrames.get(frame.siteId);
+    if (!prev || frame.capturedAtMs >= prev.capturedAtMs) {
+      this.remoteLocalizedFrames.set(frame.siteId, frame);
+      this.renderPeerList(this.p2p.getPeers());
+      this.renderArViewSources();
+      if (this.viewMode === 'ar' && this.activeArViewSource === frame.siteId) {
+        this.updateArViewportDisplay();
+      }
+    }
+  }
+
+  private async viewRemoteLocalizedFrame(siteId: string): Promise<void> {
+    if (!this.remoteLocalizedFrames.has(siteId)) return;
+    this.activeArViewSource = siteId;
+    if (this.viewMode !== 'ar') {
+      await this.setViewMode('ar', { skipLocalCamera: true });
+    } else {
+      this.updateArViewportDisplay();
+    }
+    el<HTMLElement>('drawer').classList.remove('drawer-open');
+  }
+
+  private updateArViewportDisplay(): void {
+    const sourceBar = el<HTMLElement>('ar-source-bar');
+    const unlocHint = el<HTMLElement>('ar-unlocalized-hint');
+
+    if (this.viewMode !== 'ar') {
+      sourceBar.classList.add('hidden');
+      unlocHint.classList.add('hidden');
+      this.locFrameImgEl.classList.remove('active');
+      this.videoEl.classList.remove('active');
+      return;
+    }
+
+    const activelyRecordingOp =
+      this.scanSession !== null || this.holdSyncSession !== null || this.baselineCapturing;
+    sourceBar.classList.toggle('hidden', activelyRecordingOp);
+    el<HTMLButtonElement>('btn-ar-locked').classList.toggle('chip-active', this.arDisplayMode === 'locked');
+    el<HTMLButtonElement>('btn-ar-live').classList.toggle('chip-active', this.arDisplayMode === 'live');
+    this.renderArViewSources();
+
+    const vp = el<HTMLDivElement>('viewport');
+    const vpW = Math.max(1, vp.clientWidth);
+    const vpH = Math.max(1, vp.clientHeight);
+
+    if (activelyRecordingOp) {
+      this.locFrameImgEl.classList.remove('active');
+      if (this.cameraStream) this.videoEl.classList.add('active');
+      unlocHint.classList.add('hidden');
+      this.renderer.setArPerspectiveOwner(null);
+      return;
+    }
+
+    if (this.activeArViewSource !== 'local') {
+      const remoteSnap = this.remoteLocalizedFrames.get(this.activeArViewSource);
+      if (remoteSnap) {
+        this.videoEl.classList.remove('active');
+        if (this.locFrameImgEl.src !== remoteSnap.jpegDataUrl) {
+          this.locFrameImgEl.src = remoteSnap.jpegDataUrl;
+        }
+        this.locFrameImgEl.classList.add('active');
+        unlocHint.classList.add('hidden');
+        this.clearTagOverlay();
+        this.renderer.setArPerspectiveOwner(remoteSnap.siteId);
+        const mapped = mapVideoIntrinsicsToCoverViewport(remoteSnap.intrinsics, vpW, vpH, 'contain');
+        this.renderer.setArCameraPose(remoteSnap.pose, mapped.intrinsics);
+        this.setTagBadge(`${remoteSnap.siteName} · ${remoteSnap.qualityLabel}`, 'pill-ok');
+        return;
+      }
+      this.activeArViewSource = 'local';
+    }
+
+    this.renderer.setArPerspectiveOwner(null);
+    if (this.arDisplayMode === 'locked' && !this.awaitingFreshLocalFrame && this.localWellLocalizedFrame) {
+      const snap = this.localWellLocalizedFrame;
+      this.videoEl.classList.remove('active');
+      if (this.locFrameImgEl.src !== snap.jpegDataUrl) {
+        this.locFrameImgEl.src = snap.jpegDataUrl;
+      }
+      this.locFrameImgEl.classList.add('active');
+      unlocHint.classList.add('hidden');
+      this.clearTagOverlay();
+      const mapped = mapVideoIntrinsicsToCoverViewport(snap.intrinsics, vpW, vpH, 'contain');
+      this.renderer.setArCameraPose(snap.pose, mapped.intrinsics);
+      this.setTagBadge(`Locked · ${snap.qualityLabel}`, 'pill-ok');
+      return;
+    }
+
+    this.locFrameImgEl.classList.remove('active');
+    if (this.cameraStream) {
+      this.videoEl.classList.add('active');
+    }
+    if (!this.lastValidLivePose || performance.now() - this.lastValidLivePose.atMs >= 450) {
+      this.renderer.setArCameraPose(null, null);
+      unlocHint.classList.remove('hidden');
+    }
+  }
+
+  private renderArViewSources(): void {
+    const wrap = el<HTMLElement>('ar-view-sources');
+    wrap.innerHTML = '';
+
+    const localBtn = document.createElement('button');
+    localBtn.className = `chip ${this.activeArViewSource === 'local' ? 'chip-active' : ''}`;
+    localBtn.innerHTML = `<span class="view-source-dot" style="background:${this.localState.colorHex}"></span>My View`;
+    localBtn.addEventListener('click', () => {
+      this.activeArViewSource = 'local';
+      void this.ensureLocalCameraForAr();
+      this.updateArViewportDisplay();
+    });
+    wrap.appendChild(localBtn);
+
+    for (const snap of this.remoteLocalizedFrames.values()) {
+      const btn = document.createElement('button');
+      btn.className = `chip ${this.activeArViewSource === snap.siteId ? 'chip-active' : ''}`;
+      btn.innerHTML = `<span class="view-source-dot" style="background:${snap.colorHex}"></span>${escapeHtml(snap.siteName)} · ${snap.reprojErrorPx.toFixed(1)}px`;
+      btn.title = `View ${snap.siteName}'s well-localized frame (${snap.qualityLabel})`;
+      btn.addEventListener('click', () => {
+        void this.viewRemoteLocalizedFrame(snap.siteId);
+      });
+      wrap.appendChild(btn);
     }
   }
 
@@ -1191,6 +1617,7 @@ class ArOfWarApp {
   }
 
   private async captureBaselineFrames(): Promise<void> {
+    this.activeArViewSource = 'local';
     if (this.viewMode !== 'ar') {
       const ok = await this.setViewMode('ar');
       if (!ok) return;
@@ -1199,8 +1626,17 @@ class ArOfWarApp {
       await new Promise((r) => setTimeout(r, 400));
     } else {
       el<HTMLElement>('drawer').classList.remove('drawer-open');
+      await this.ensureLocalCameraForAr();
     }
-    const frames = await this.recordCalibratedSweep(6, 1500, 'Capturing static terrain baseline');
+    this.baselineCapturing = true;
+    this.updateArViewportDisplay();
+    let frames: SweepKeyframe[] = [];
+    try {
+      frames = await this.recordCalibratedSweep(6, 1500, 'Capturing static terrain baseline');
+    } finally {
+      this.baselineCapturing = false;
+      this.updateArViewportDisplay();
+    }
     if (frames.length === 0) {
       this.toast('Point at empty table + Tag #0, then tap Capture Baseline again.');
       return;
@@ -1219,6 +1655,13 @@ class ArOfWarApp {
     if (this.sweeping || this.holdSyncSession) return;
     if (this.viewMode !== 'ar') {
       this.toast('Switch to Live AR to locate & sync physical minis.');
+      return;
+    }
+    if (this.activeArViewSource !== 'local') {
+      this.activeArViewSource = 'local';
+      void this.ensureLocalCameraForAr();
+      this.toast('Switched back to your camera — hold Sync to localize.');
+      this.updateArViewportDisplay();
       return;
     }
     if (this.localState.units.length === 0) {
@@ -1250,6 +1693,7 @@ class ArOfWarApp {
     };
 
     syncBtn.classList.add('is-recording');
+    this.updateArViewportDisplay();
     this.renderer.setSyncFocusGuide(focus, 'need-pan');
     this.syncHoldSweepHud(false);
   }
@@ -1368,6 +1812,7 @@ class ArOfWarApp {
 
     if (this.sweeping) return;
     await this.processLocalizationSweep(sess.frames);
+    this.updateArViewportDisplay();
   }
 
   private async runSyncSweep(): Promise<void> {
@@ -1525,9 +1970,11 @@ class ArOfWarApp {
       this.log(`[Sync Error] ${err instanceof Error ? err.message : String(err)}`);
       this.toast(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
+      this.promoteBestSweepFrameToSnapshot(sweepFrames);
       this.sweeping = false;
       syncBtn.classList.remove('is-syncing');
       syncBtn.disabled = false;
+      this.updateArViewportDisplay();
     }
   }
 
@@ -2044,6 +2491,7 @@ class ArOfWarApp {
 
   private async openOrbitScanner(kind: ScanTargetKind): Promise<void> {
     this.resumeArAfterDrawer = false;
+    this.activeArViewSource = 'local';
     this.clearSelectedPieces();
     this.scanQueue.warmup();
     if (this.viewMode !== 'ar') {
@@ -2052,7 +2500,6 @@ class ArOfWarApp {
     } else if (!this.cameraStream) {
       const ok = await this.startCamera();
       if (!ok) return;
-      this.videoEl.classList.add('active');
     }
 
     const preset = getBoardPreset(this.localState.boardPresetId);
@@ -2085,6 +2532,7 @@ class ArOfWarApp {
     };
 
     this.renderer.setScanVolumeGuide(this.scanSession.volume);
+    this.updateArViewportDisplay();
     el<HTMLElement>('drawer').classList.remove('drawer-open');
     el<HTMLElement>('bottom-bar').classList.add('hidden');
     el<HTMLElement>('scan-hud').classList.remove('hidden');
@@ -2941,6 +3389,13 @@ class ArOfWarApp {
   private async leaveRoom(): Promise<void> {
     await this.p2p.disconnect();
     this.remoteStates.clear();
+    this.remoteLocalizedFrames.clear();
+    if (this.activeArViewSource !== 'local') {
+      this.activeArViewSource = 'local';
+      this.updateArViewportDisplay();
+    } else {
+      this.renderArViewSources();
+    }
     this.refreshMergedScene();
     el<HTMLButtonElement>('btn-leave-room').classList.add('hidden');
     this.renderPeerList([]);
@@ -3453,7 +3908,29 @@ class ArOfWarApp {
       const st = this.remoteStates.get(p.siteId);
       const roleTag = p.role === 'compute-peer' ? 'GPU Peer' : `${st?.units.length ?? 0} minis`;
       const li = document.createElement('li');
-      li.innerHTML = `<span><span class="swatch" style="background:${p.colorHex}"></span><strong>${p.siteName}</strong></span><span class="pill ${p.role === 'compute-peer' ? 'pill-ok' : 'pill-muted'}">${roleTag}</span>`;
+      const left = document.createElement('span');
+      left.innerHTML = `<span class="swatch" style="background:${p.colorHex}"></span><strong>${escapeHtml(p.siteName)}</strong>`;
+      li.appendChild(left);
+
+      const right = document.createElement('span');
+      right.style.display = 'inline-flex';
+      right.style.alignItems = 'center';
+      right.style.gap = '6px';
+      const remoteFrame = this.remoteLocalizedFrames.get(p.siteId);
+      if (remoteFrame) {
+        const viewBtn = document.createElement('button');
+        viewBtn.className = 'btn btn-secondary';
+        viewBtn.style.padding = '3px 8px';
+        viewBtn.textContent = 'View Frame';
+        viewBtn.title = `Inspect ${p.siteName}'s latest well-localized frame (${remoteFrame.qualityLabel})`;
+        viewBtn.addEventListener('click', () => void this.viewRemoteLocalizedFrame(p.siteId));
+        right.appendChild(viewBtn);
+      }
+      const badge = document.createElement('span');
+      badge.className = `pill ${p.role === 'compute-peer' ? 'pill-ok' : 'pill-muted'}`;
+      badge.textContent = roleTag;
+      right.appendChild(badge);
+      li.appendChild(right);
       list.appendChild(li);
     }
   }

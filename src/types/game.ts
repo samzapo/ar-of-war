@@ -414,6 +414,23 @@ export interface SweepKeyframe {
   jpegDataUrl: string;
 }
 
+export interface LocalizedFrameSnapshot {
+  frameId: string;
+  siteId: string;
+  siteName: string;
+  colorHex: string;
+  pose: BoardCameraPose;
+  intrinsics: CameraIntrinsics;
+  width: number;
+  height: number;
+  jpegDataUrl: string;
+  reprojErrorPx: number;
+  tagCount: number;
+  slamInliers: number;
+  qualityLabel: string;
+  capturedAtMs: number;
+}
+
 export interface LocalizationRequest {
   jobId: string;
   siteId: string;

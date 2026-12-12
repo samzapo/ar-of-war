@@ -1,5 +1,11 @@
 import './styles.css';
-import { BOARD_PRESETS, getBoardPreset, getTagBoardCorners } from './board/boardConfig';
+import {
+  BOARD_PRESETS,
+  getBoardPreset,
+  getBoardTrackingTags,
+  getTagBoardCorners,
+  normalizeSiteStateToBattlefieldOrigin,
+} from './board/boardConfig';
 import { buildBoardTrueScalePdf } from './board/bannerPdf';
 import { openPrintableCalibrationSheet, openPrintableScanCoaster } from './board/printableSheet';
 import { buildSampleSkirmish, createDefaultArmyCatalog } from './data/defaultCatalog';
@@ -208,7 +214,7 @@ class ArOfWarApp {
 
   constructor() {
     const initialColor = randomFactionColor();
-    const initialPreset: BoardPresetId = 'strike-force-1tag-slam';
+    const initialPreset: BoardPresetId = 'banner-24x48';
     const defaultAssets = createDefaultArmyCatalog(initialColor);
 
     this.localState = {
@@ -216,6 +222,7 @@ class ArOfWarApp {
       siteName: `Table-${this.siteId.slice(-4).toUpperCase()}`,
       colorHex: initialColor,
       boardPresetId: initialPreset,
+      coordOrigin: 'center',
       terrain: [],
       units: [],
       assets: defaultAssets,
@@ -325,7 +332,7 @@ class ArOfWarApp {
 
     const saved = await loadLocalSiteState(roomCode);
     if (saved) {
-      this.localState = { ...saved, siteId: this.siteId };
+      this.localState = normalizeSiteStateToBattlefieldOrigin({ ...saved, siteId: this.siteId });
       const restoredPreset = getBoardPreset(this.localState.boardPresetId);
       this.renderer.setBoardPreset(restoredPreset);
       this.visualSlam.setBoardPreset(restoredPreset);
@@ -553,7 +560,9 @@ class ArOfWarApp {
       a.download = `ar-of-war-${preset.id}-true-scale.pdf`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 4000);
-      this.toast(`Downloaded 100% scale PDF (${(preset.matWidthM / INCH_TO_M).toFixed(0)}" × ${(preset.matDepthM / INCH_TO_M).toFixed(0)}").`);
+      const wIn = Number((preset.matWidthM / INCH_TO_M).toFixed(2));
+      const dIn = Number((preset.matDepthM / INCH_TO_M).toFixed(2));
+      this.toast(`Downloaded 100% scale PDF (${wIn}" × ${dIn}").`);
     });
 
     // AR camera & occlusion settings.
@@ -873,7 +882,7 @@ class ArOfWarApp {
       const nowMs = performance.now();
 
       // If scanning on a 360-degree Scan Coaster (tags #30..#33), automatically switch anchor tags to the coaster!
-      let activeTagSpecs = preset.tags;
+      let activeTagSpecs = getBoardTrackingTags(preset);
       if (this.scanSession) {
         const coasterTags = getScanCoasterTags(this.scanSession.kind);
         const coasterIds = new Set(coasterTags.map((t) => t.id));
@@ -1670,9 +1679,8 @@ class ArOfWarApp {
     this.knownGlbHashes.add(hash);
     await this.renderer.registerGlbBlob(hash, buffer);
 
-    const preset = getBoardPreset(this.localState.boardPresetId);
-    const cx = preset.playOffsetXM + preset.playWidthM * 0.5;
-    const cy = preset.playOffsetYM + preset.playDepthM * 0.5;
+    const cx = 0;
+    const cy = 0;
 
     const shiftedPlanes: SupportPlane[] = parsed.supportPlanes.map((p) => ({
       ...p,
@@ -1719,15 +1727,15 @@ class ArOfWarApp {
     }
 
     const preset = getBoardPreset(this.localState.boardPresetId);
-    const anchor = preset.tags[0];
+    const anchor = getBoardTrackingTags(preset)[0];
 
     // Automatic generous metric volume derived from target type (exact bounds auto-cropped after carving!).
     const autoRadiusM = kind === 'mini' ? 0.044 : 0.072;
     const autoHeightM = kind === 'mini' ? 0.092 : 0.155;
 
     // Default scan volume next to board anchor tag (auto-snaps to (0,0,0) if a 360° Coaster is detected).
-    const centerXM = anchor ? anchor.xM : preset.matWidthM * 0.5;
-    const centerYM = anchor ? anchor.yM + anchor.blackSizeM * 0.65 + autoRadiusM + 0.015 : preset.matDepthM * 0.5;
+    const centerXM = anchor ? anchor.xM : 0;
+    const centerYM = anchor ? anchor.yM + anchor.blackSizeM * 0.65 + autoRadiusM + 0.015 : 0;
 
     this.scanSession = {
       kind,
@@ -2049,7 +2057,7 @@ class ArOfWarApp {
     const rawName = el<HTMLInputElement>('input-scan-name').value.trim() || `Scanned ${sess.kind} ${this.scanSequenceNum}`;
     this.scanSequenceNum++;
     const preset = getBoardPreset(this.localState.boardPresetId);
-    const tagSpecs = sess.usingCoaster ? getScanCoasterTags(sess.kind) : preset.tags;
+    const tagSpecs = sess.usingCoaster ? getScanCoasterTags(sess.kind) : getBoardTrackingTags(preset);
     const { baseId, baseRotationDeg } = this.readNewBaseConfig();
 
     // Pause capture immediately so the old model isn't re-scanned while being swapped off the coaster.
@@ -2139,9 +2147,8 @@ class ArOfWarApp {
     this.knownGlbHashes.add(hash);
     await this.renderer.registerGlbBlob(hash, result.glbBuffer);
 
-    const preset = getBoardPreset(this.localState.boardPresetId);
-    const boardCenterX = preset.playOffsetXM + preset.playWidthM * 0.5;
-    const boardCenterY = preset.playOffsetYM + preset.playDepthM * 0.5;
+    const boardCenterX = 0;
+    const boardCenterY = 0;
 
     if (result.kind === 'mini') {
       const heightM = Math.max(0.02, result.sizeM[2]);
@@ -2517,9 +2524,7 @@ class ArOfWarApp {
 
     if (this.activeTool === 'place-terrain') {
       const kind = el<HTMLSelectElement>('select-terrain-kind').value as TerrainPiece['kind'];
-      const isDesk =
-        this.localState.boardPresetId === 'desk-test-letter' ||
-        this.localState.boardPresetId === 'desk-test-1tag-slam';
+      const isDesk = this.localState.boardPresetId === 'letter-8.5x11';
       const dims =
         kind === 'ruin-2story'
           ? isDesk
@@ -2625,7 +2630,8 @@ class ArOfWarApp {
   }
 
   private async handleRemoteSiteState(state: SiteState, peerId: string): Promise<void> {
-    this.remoteStates.set(state.siteId, state);
+    const normalized = normalizeSiteStateToBattlefieldOrigin(state);
+    this.remoteStates.set(normalized.siteId, normalized);
     this.refreshMergedScene();
     this.renderPeerList(this.p2p.getPeers());
     this.renderModelLibrary();
@@ -2633,13 +2639,13 @@ class ArOfWarApp {
 
     // Automatically fetch any missing custom .glb terrain, unit, or library asset meshes P2P!
     const neededHashes = new Set<string>();
-    for (const a of state.assets) if (a.glbHash) neededHashes.add(a.glbHash);
-    for (const t of state.terrain) if (t.glbHash) neededHashes.add(t.glbHash);
-    for (const u of state.units) if (u.glbHash) neededHashes.add(u.glbHash);
+    for (const a of normalized.assets) if (a.glbHash) neededHashes.add(a.glbHash);
+    for (const t of normalized.terrain) if (t.glbHash) neededHashes.add(t.glbHash);
+    for (const u of normalized.units) if (u.glbHash) neededHashes.add(u.glbHash);
 
     for (const hash of neededHashes) {
       if (!this.knownGlbHashes.has(hash) || !this.renderer.getRegisteredGlb(hash)) {
-        this.log(`Fetching missing 3D scan ${hash} P2P from ${state.siteName}...`);
+        this.log(`Fetching missing 3D scan ${hash} P2P from ${normalized.siteName}...`);
         await this.p2p.fetchGlbFromPeer(hash, peerId);
       }
     }

@@ -143,11 +143,9 @@ export class ArTabletopRenderer {
     this.matGroup.add(createCuttingMatGroup(preset));
     this.guideGroup.add(createArPlayAreaGuide(preset));
 
-    const cx = preset.matWidthM / 2;
-    const cy = preset.matDepthM / 2;
     const span = Math.max(preset.matWidthM, preset.matDepthM);
-    this.orbitCamera.position.set(cx, cy - span * 0.82, span * 0.68);
-    this.controls.target.set(cx, cy, 0);
+    this.orbitCamera.position.set(0, -span * 0.82, span * 0.68);
+    this.controls.target.set(0, 0, 0);
     this.controls.update();
 
     this.updateVisibilityForMode();

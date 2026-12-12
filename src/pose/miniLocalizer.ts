@@ -1,4 +1,9 @@
-import { getBoardPreset, getTagBoardCorners } from '../board/boardConfig';
+import {
+  getBattlefieldBoundsM,
+  getBoardPreset,
+  getBoardTrackingTags,
+  getTagBoardCorners,
+} from '../board/boardConfig';
 import {
   BoardCameraPose,
   BoardPreset,
@@ -804,11 +809,7 @@ export function computeSweepVisibleFloorBounds(
   preset: BoardPreset,
   marginM = 0.14,
 ): [number, number, number, number] {
-  const padPerimeter = 0.05;
-  const fullMinX = -padPerimeter;
-  const fullMaxX = preset.matWidthM + padPerimeter;
-  const fullMinY = -padPerimeter;
-  const fullMaxY = preset.matDepthM + padPerimeter;
+  const [fullMinX, fullMaxX, fullMinY, fullMaxY] = getBattlefieldBoundsM(preset);
 
   let minX = Infinity;
   let maxX = -Infinity;
@@ -1312,7 +1313,7 @@ export async function executeLocalizationJob(
     }
 
     // Remove projected AprilTags + white border paper from foreground mask before 3D carving.
-    clearTagQuadsFromMask(mask, sf.width, sf.height, sf.pose, sf.intrinsics, preset.tags);
+    clearTagQuadsFromMask(mask, sf.width, sf.height, sf.pose, sf.intrinsics, getBoardTrackingTags(preset));
 
     let count = 0;
     for (let i = 0; i < mask.length; i++) count += mask[i];
@@ -1329,7 +1330,7 @@ export async function executeLocalizationJob(
   }
 
   onProgress?.('Running multi-view support-plane space carving...');
-  const isDesk = preset.id === 'desk-test-letter' || preset.id === 'desk-test-1tag-slam';
+  const isDesk = preset.id === 'letter-8.5x11';
   const searchBoundsM = computeSweepVisibleFloorBounds(decodedSweeps, preset);
   const searchAreaM2 = Math.max(0.01, (searchBoundsM[1] - searchBoundsM[0]) * (searchBoundsM[3] - searchBoundsM[2]));
   const adaptiveCellSizeM = Math.max(isDesk ? 0.004 : 0.005, Math.sqrt(searchAreaM2 / 40_000));
@@ -1403,7 +1404,7 @@ export async function executeLocalizationJob(
       detected,
       assetById,
       dinov2Used ? { matcher, detObs } : undefined,
-      [0, preset.matWidthM, 0, preset.matDepthM],
+      getBattlefieldBoundsM(preset),
       req.selectedUnitIds,
     );
 

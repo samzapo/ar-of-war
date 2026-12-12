@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { TAG36H11_BLACK_CELLS, TAG36H11_TOTAL_CELLS } from '../board/apriltag36h11';
-import { computeTagDimensionSegments } from '../board/boardConfig';
+import { computeTagDimensionSegments, getBoardOriginOffset } from '../board/boardConfig';
 import { normalizeGlbArrayBuffer } from '../storage/localStore';
 import {
   BoardPreset,
@@ -26,7 +26,7 @@ export function createCuttingMatGroup(preset: BoardPreset): THREE.Group {
   group.name = 'cutting-mat';
 
   const canvas = document.createElement('canvas');
-  const isDesk = preset.id === 'desk-test-letter' || preset.id === 'desk-test-1tag-slam';
+  const isDesk = preset.id === 'letter-8.5x11';
   const pxPerInch = isDesk ? 130 : 36;
   const wIn = preset.matWidthM / INCH_TO_M;
   const hIn = preset.matDepthM / INCH_TO_M;
@@ -204,7 +204,28 @@ export function createCuttingMatGroup(preset: BoardPreset): THREE.Group {
 
       ctx.restore();
     }
+
+    // Crisp battlefield origin crosshair at center (0, 0) in 3D space.
+    const originInCtx = getBoardOriginOffset(preset);
+    const oxPx = originInCtx.xM * sx;
+    const oyPx = canvas.height - originInCtx.yM * sy;
+    const arm = Math.max(16, sx * 0.04);
+    ctx.save();
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.85)';
+    ctx.lineWidth = Math.max(2, sx * 0.003);
+    ctx.beginPath();
+    ctx.moveTo(oxPx - arm, oyPx);
+    ctx.lineTo(oxPx + arm, oyPx);
+    ctx.moveTo(oxPx, oyPx - arm);
+    ctx.lineTo(oxPx, oyPx + arm);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(oxPx, oyPx, Math.max(6, sx * 0.012), 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
   }
+
+  const origin = getBoardOriginOffset(preset);
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -217,7 +238,7 @@ export function createCuttingMatGroup(preset: BoardPreset): THREE.Group {
     metalness: 0.05,
   });
   const mesh = new THREE.Mesh(geo, mat);
-  mesh.position.set(preset.matWidthM / 2, preset.matDepthM / 2, -0.0004);
+  mesh.position.set(preset.matWidthM / 2 - origin.xM, preset.matDepthM / 2 - origin.yM, -0.0004);
   mesh.receiveShadow = true;
   mesh.name = 'cutting-mat-surface';
   group.add(mesh);
@@ -225,13 +246,14 @@ export function createCuttingMatGroup(preset: BoardPreset): THREE.Group {
   return group;
 }
 
-/** Creates an AR-safe translucent grid overlay (play area + 1" perimeter ticks) for live camera AR. */
+/** Creates an AR-safe translucent grid overlay (play area + 1" perimeter ticks) centered at (0, 0, 0). */
 export function createArPlayAreaGuide(preset: BoardPreset): THREE.Group {
   const group = new THREE.Group();
   group.name = 'ar-play-guide';
 
-  const x0 = preset.playOffsetXM;
-  const y0 = preset.playOffsetYM;
+  const origin = getBoardOriginOffset(preset);
+  const x0 = preset.playOffsetXM - origin.xM;
+  const y0 = preset.playOffsetYM - origin.yM;
   const x1 = x0 + preset.playWidthM;
   const y1 = y0 + preset.playDepthM;
 
@@ -246,14 +268,39 @@ export function createArPlayAreaGuide(preset: BoardPreset): THREE.Group {
   const borderMat = new THREE.LineBasicMaterial({ color: 0xf5b441, transparent: true, opacity: 0.85 });
   group.add(new THREE.Line(borderGeo, borderMat));
 
-  // Centerline for deployment reference.
-  const midX = (x0 + x1) / 2;
-  const midY = (y0 + y1) / 2;
+  // If player is using a compact calibration board (< 60x44"), show the shared Strike Force arena boundary around (0, 0).
+  const sfHalfW = 30 * INCH_TO_M;
+  const sfHalfD = 22 * INCH_TO_M;
+  if (preset.playWidthM < sfHalfW * 2 - 0.01 || preset.playDepthM < sfHalfD * 2 - 0.01) {
+    const outerGeo = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(-sfHalfW, -sfHalfD, 0.0008),
+      new THREE.Vector3(sfHalfW, -sfHalfD, 0.0008),
+      new THREE.Vector3(sfHalfW, sfHalfD, 0.0008),
+      new THREE.Vector3(-sfHalfW, sfHalfD, 0.0008),
+      new THREE.Vector3(-sfHalfW, -sfHalfD, 0.0008),
+    ]);
+    const outerMat = new THREE.LineDashedMaterial({
+      color: 0x38bdf8,
+      dashSize: 0.04,
+      gapSize: 0.03,
+      transparent: true,
+      opacity: 0.45,
+    });
+    const outerLine = new THREE.Line(outerGeo, outerMat);
+    outerLine.computeLineDistances();
+    group.add(outerLine);
+  }
+
+  // Centerline for deployment reference passing through shared battlefield origin (0, 0).
+  const spanX0 = Math.min(x0, -sfHalfW);
+  const spanX1 = Math.max(x1, sfHalfW);
+  const spanY0 = Math.min(y0, -sfHalfD);
+  const spanY1 = Math.max(y1, sfHalfD);
   const crossGeo = new THREE.BufferGeometry().setFromPoints([
-    new THREE.Vector3(midX, y0, 0.001),
-    new THREE.Vector3(midX, y1, 0.001),
-    new THREE.Vector3(x0, midY, 0.001),
-    new THREE.Vector3(x1, midY, 0.001),
+    new THREE.Vector3(0, preset.playWidthM < 0.4 ? y0 : spanY0, 0.001),
+    new THREE.Vector3(0, preset.playWidthM < 0.4 ? y1 : spanY1, 0.001),
+    new THREE.Vector3(preset.playWidthM < 0.4 ? x0 : spanX0, 0, 0.001),
+    new THREE.Vector3(preset.playWidthM < 0.4 ? x1 : spanX1, 0, 0.001),
   ]);
   const crossMat = new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.35 });
   group.add(new THREE.LineSegments(crossGeo, crossMat));

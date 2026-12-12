@@ -2,14 +2,9 @@ export const INCH_TO_M = 0.0254;
 export const MM_TO_M = 0.001;
 
 export type BoardPresetId =
-  | 'strike-force-1tag-slam'
-  | 'desk-test-1tag-slam'
-  | 'banner-44x60'
   | 'banner-24x36'
   | 'banner-24x48'
-  | 'strike-force-44x60'
-  | 'classic-46x70'
-  | 'desk-test-letter';
+  | 'letter-8.5x11';
 
 export type BaseShape = 'none' | 'round' | 'oval' | 'hull';
 
@@ -368,6 +363,13 @@ export interface SiteState {
   siteName: string;
   colorHex: string;
   boardPresetId: BoardPresetId;
+  /**
+   * Coordinate convention for terrain, units, and supportPlanes:
+   * `'center'` places `(0, 0, 0)` at the shared battlefield origin (center of play area), so
+   * every player in a room can calibrate with any board preset independently. Legacy states without
+   * this field used the bottom-left mat corner and are normalized automatically.
+   */
+  coordOrigin?: 'center' | 'mat-bottom-left';
   terrain: TerrainPiece[];
   units: PlacedUnit[];
   /** Asset catalog metadata owned by this site (binary .glb blobs transferred on demand). */

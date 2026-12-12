@@ -1,3 +1,4 @@
+import { getBattlefieldBoundsM } from '../board/boardConfig';
 import { BoardCameraPose, BoardPreset, CameraIntrinsics } from '../types/game';
 import {
   Correspondence2D3D,
@@ -78,11 +79,10 @@ export class VisualFeatureSlam {
   private nextTrackId = 1;
   private readonly maxTracks = 140;
   private readonly maxMapPoints = 600;
-  private boardBounds: [number, number, number, number] = [-0.25, 2.05, -0.25, 1.45];
+  private boardBounds: [number, number, number, number] = getBattlefieldBoundsM();
 
   setBoardPreset(preset: BoardPreset): void {
-    const pad = Math.max(0.12, preset.matWidthM * 0.15);
-    this.boardBounds = [-pad, preset.matWidthM + pad, -pad, preset.matDepthM + pad];
+    this.boardBounds = getBattlefieldBoundsM(preset);
     this.reset();
   }
 

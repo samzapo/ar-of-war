@@ -9,7 +9,7 @@ import { computeTagDimensionSegments } from './boardConfig';
  * All printable pages use white ink-saver backgrounds so only the fiducials and thin guides use ink.
  */
 export function buildPrintableHtml(preset: BoardPreset): string {
-  if (preset.id === 'desk-test-letter' || preset.id === 'desk-test-1tag-slam') {
+  if (preset.id === 'letter-8.5x11') {
     return buildDeskTestSheetHtml(preset);
   }
   return buildCuttingMatTilesHtml(preset);
@@ -22,40 +22,24 @@ function buildDeskTestSheetHtml(preset: BoardPreset): string {
   const dims = computeTagDimensionSegments(preset);
 
   const elements: string[] = [];
-  // White ink-saver sheet with thin black outline.
-  elements.push(`<rect x="0" y="0" width="${widthMm.toFixed(2)}" height="${heightMm.toFixed(2)}" fill="#ffffff" stroke="#1e293b" stroke-width="0.45"/>`);
+  // White ink-saver sheet with printer-safe 0.5" (12.7 mm) inner border so edges never clip.
+  elements.push(`<rect x="12.7" y="12.7" width="${(widthMm - 25.4).toFixed(2)}" height="${(heightMm - 25.4).toFixed(2)}" fill="none" stroke="#94a3b8" stroke-width="0.35" stroke-dasharray="2 1.5"/>`);
 
   // Thin 1-inch Warhammer grid lines (light slate ink).
-  for (let x = 0; x <= widthMm + 0.1; x += inchMm) {
+  for (let x = inchMm; x <= widthMm - 0.1; x += inchMm) {
     elements.push(`<line x1="${x.toFixed(2)}" y1="0" x2="${x.toFixed(2)}" y2="${heightMm.toFixed(2)}" stroke="#cbd5e1" stroke-width="0.25"/>`);
   }
-  for (let y = 0; y <= heightMm + 0.1; y += inchMm) {
+  for (let y = inchMm; y <= heightMm - 0.1; y += inchMm) {
     const svgY = heightMm - y;
     elements.push(`<line x1="0" y1="${svgY.toFixed(2)}" x2="${widthMm.toFixed(2)}" y2="${svgY.toFixed(2)}" stroke="#cbd5e1" stroke-width="0.25"/>`);
   }
 
-  // For single-tag SLAM desk sheet, add thin non-repeating corner ticks at grid intersections
-  // so visual-feature SLAM has rich, unambiguous features with minimal ink!
-  if (preset.tags.length === 1) {
-    const glyphs = ['+', '×', '◈', '◩', '◪', '▲', '●', '■'];
-    let gIdx = 0;
-    for (let xi = 1; xi < Math.round(widthMm / inchMm); xi++) {
-      for (let yi = 1; yi < Math.round(heightMm / inchMm); yi++) {
-        const gx = xi * inchMm;
-        const gy = heightMm - yi * inchMm;
-        if (gx < 62 && gy > heightMm - 62) continue;
-        const glyph = glyphs[(gIdx++ * 5 + xi * 3 + yi) % glyphs.length];
-        elements.push(
-          `<text x="${gx.toFixed(1)}" y="${(gy + 1.2).toFixed(1)}" text-anchor="middle" font-family="monospace" font-size="3.4" fill="#475569">${glyph}</text>`,
-        );
-      }
-    }
-  }
-
-  // Center objective crosshair.
+  // Center objective crosshair at shared battlefield origin (5.5", 4.25").
   elements.push(`<circle cx="${(widthMm / 2).toFixed(2)}" cy="${(heightMm / 2).toFixed(2)}" r="20" fill="none" stroke="#b45309" stroke-width="0.45" stroke-dasharray="2.5 1.8"/>`);
+  elements.push(`<line x1="${(widthMm / 2 - 6).toFixed(2)}" y1="${(heightMm / 2).toFixed(2)}" x2="${(widthMm / 2 + 6).toFixed(2)}" y2="${(heightMm / 2).toFixed(2)}" stroke="#b45309" stroke-width="0.45"/>`);
+  elements.push(`<line x1="${(widthMm / 2).toFixed(2)}" y1="${(heightMm / 2 - 6).toFixed(2)}" x2="${(widthMm / 2).toFixed(2)}" y2="${(heightMm / 2 + 6).toFixed(2)}" stroke="#b45309" stroke-width="0.45"/>`);
 
-  // Dimension lines in mm between tags (or from mat origin for single-tag SLAM).
+  // Dimension lines in mm between adjacent 6" grid tags.
   for (const seg of dims) {
     const x1 = seg.x1M * 1000;
     const y1 = heightMm - seg.y1M * 1000;
@@ -91,42 +75,52 @@ function buildDeskTestSheetHtml(preset: BoardPreset): string {
         }
       }
     }
-    // TOP orientation triangle strictly above the white quiet zone.
-    elements.push(`<polygon points="${cxMm.toFixed(2)},${(y0 - 3.6).toFixed(2)} ${(cxMm - 1.8).toFixed(2)},${(y0 - 1.0).toFixed(2)} ${(cxMm + 1.8).toFixed(2)},${(y0 - 1.0).toFixed(2)}" fill="#b45309"/>`);
-    elements.push(
-      `<text x="${cxMm.toFixed(2)}" y="${(y0 - 4.4).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.7" fill="#0f172a">TOP #${tag.id} (${blackMm.toFixed(0)} mm)</text>`,
-    );
+    // TOP orientation triangle & label kept >= 14 mm inside every paper edge so nothing ever clips.
+    const placeLabelBelow = y0 < 19;
+    if (placeLabelBelow) {
+      const ly = y0 + totalMm;
+      elements.push(`<polygon points="${cxMm.toFixed(2)},${(ly + 1.0).toFixed(2)} ${(cxMm - 1.8).toFixed(2)},${(ly + 3.6).toFixed(2)} ${(cxMm + 1.8).toFixed(2)},${(ly + 3.6).toFixed(2)}" fill="#b45309"/>`);
+      elements.push(
+        `<text x="${cxMm.toFixed(2)}" y="${(ly + 6.4).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.7" fill="#0f172a">TOP #${tag.id} (${blackMm.toFixed(0)} mm)</text>`,
+      );
+    } else {
+      elements.push(`<polygon points="${cxMm.toFixed(2)},${(y0 - 3.6).toFixed(2)} ${(cxMm - 1.8).toFixed(2)},${(y0 - 1.0).toFixed(2)} ${(cxMm + 1.8).toFixed(2)},${(y0 - 1.0).toFixed(2)}" fill="#b45309"/>`);
+      elements.push(
+        `<text x="${cxMm.toFixed(2)}" y="${(y0 - 4.4).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.7" fill="#0f172a">TOP #${tag.id} (${blackMm.toFixed(0)} mm)</text>`,
+      );
+    }
   }
 
-  // Thin 100 mm calibration ruler bar along the top-right margin (ink-friendly hairline + ticks).
-  const barX = widthMm - 108;
-  const barY = 10;
+  // Thin 100 mm calibration ruler bar centered horizontally inside the open upper margin (>= 20 mm from top edge).
+  const barX = (widthMm - 100) / 2;
+  const barY = 23;
   elements.push(`<line x1="${barX.toFixed(2)}" y1="${barY.toFixed(2)}" x2="${(barX + 100).toFixed(2)}" y2="${barY.toFixed(2)}" stroke="#111111" stroke-width="0.6"/>`);
   elements.push(`<line x1="${barX.toFixed(2)}" y1="${(barY - 2).toFixed(2)}" x2="${barX.toFixed(2)}" y2="${(barY + 2).toFixed(2)}" stroke="#111111" stroke-width="0.6"/>`);
   elements.push(`<line x1="${(barX + 100).toFixed(2)}" y1="${(barY - 2).toFixed(2)}" x2="${(barX + 100).toFixed(2)}" y2="${(barY + 2).toFixed(2)}" stroke="#111111" stroke-width="0.6"/>`);
   elements.push(
-    `<text x="${(barX + 50).toFixed(2)}" y="${(barY - 2.4).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.9" fill="#111111">VERIFY PRINT SCALE: EXACTLY 100 mm (3.94 in)</text>`,
+    `<text x="${(barX + 50).toFixed(2)}" y="${(barY - 2.6).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.9" fill="#111111">VERIFY PRINT SCALE: EXACTLY 100 mm (3.94 in)</text>`,
   );
 
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>AR of War — ${preset.name} (100% Scale · US Letter / A4)</title>
+<title>AR of War — ${preset.name} (100% Scale · US Letter)</title>
 <style>
-  @page { size: letter landscape; margin: 10mm; }
+  @page { size: letter landscape; margin: 0; }
   body { margin: 0; font-family: system-ui, sans-serif; background: #fff; color: #111; }
-  .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4mm; font-size: 11px; }
+  .header { display: flex; justify-content: space-between; align-items: center; padding: 6px 12px; font-size: 11px; border-bottom: 1px solid #e2e8f0; }
   .btn { padding: 6px 12px; font-weight: 600; cursor: pointer; }
+  svg.sheet { display: block; width: ${widthMm.toFixed(2)}mm; height: ${heightMm.toFixed(2)}mm; }
   @media print { .no-print { display: none; } }
 </style>
 </head>
 <body>
   <div class="header no-print">
-    <div><strong>AR of War — ${preset.name}</strong> · Ink-Saver US Letter / A4 Landscape · Print at <strong>100% / Actual Size</strong> (disable "Fit to Page").</div>
+    <div><strong>AR of War — ${preset.name}</strong> · 100% Scale US Letter Landscape (tags >= 0.56" inside all edges). Print at <strong>100% / Actual Size</strong> (disable "Fit to Page").</div>
     <button class="btn" onclick="window.print()">Print 100% Scale</button>
   </div>
-  <svg xmlns="http://www.w3.org/2000/svg" width="${widthMm.toFixed(2)}mm" height="${heightMm.toFixed(2)}mm" viewBox="0 0 ${widthMm.toFixed(2)} ${heightMm.toFixed(2)}">
+  <svg class="sheet" xmlns="http://www.w3.org/2000/svg" width="${widthMm.toFixed(2)}mm" height="${heightMm.toFixed(2)}mm" viewBox="0 0 ${widthMm.toFixed(2)} ${heightMm.toFixed(2)}">
     ${elements.join('\n    ')}
   </svg>
 </body>

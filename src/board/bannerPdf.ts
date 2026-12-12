@@ -28,25 +28,33 @@ export function buildBoardTrueScalePdf(preset: BoardPreset): Uint8Array {
   ops.push('1 1 1 rg');
   ops.push(`0 0 ${fmt(widthPt)} ${fmt(heightPt)} re f`);
 
-  // Subtle 1-inch tabletop grid (thin slate) + heavier 6-inch major lines for measurement clarity.
-  const colsIn = Math.round(preset.matWidthM / INCH_TO_M);
-  const rowsIn = Math.round(preset.matDepthM / INCH_TO_M);
-  for (let xi = 1; xi < colsIn; xi++) {
+  // Subtle 1-inch tabletop grid (thin slate) + heavier 6-inch major lines matching AprilTag spacing.
+  const colsIn = preset.matWidthM / INCH_TO_M;
+  const rowsIn = preset.matDepthM / INCH_TO_M;
+  const isLetter = colsIn <= 14;
+
+  for (let xi = 1; xi < colsIn - 1e-3; xi++) {
     const x = xi * inchPt;
     const major = xi % 6 === 0;
     ops.push(major ? '0.68 0.74 0.82 RG 0.65 w [6 4] 0 d' : '0.86 0.89 0.93 RG 0.35 w [] 0 d');
     ops.push(`${fmt(x)} ${fmt(0)} m ${fmt(x)} ${fmt(heightPt)} l S`);
   }
-  for (let yi = 1; yi < rowsIn; yi++) {
+  for (let yi = 1; yi < rowsIn - 1e-3; yi++) {
     const y = yi * inchPt;
     const major = yi % 6 === 0;
     ops.push(major ? '0.68 0.74 0.82 RG 0.65 w [6 4] 0 d' : '0.86 0.89 0.93 RG 0.35 w [] 0 d');
     ops.push(`0 ${fmt(y)} m ${fmt(widthPt)} ${fmt(y)} l S`);
   }
 
-  // Playable area boundary + outer trim/crop hairline.
-  ops.push('[] 0 d 1.0 w 0.12 0.16 0.24 RG');
-  ops.push(`1.5 1.5 ${fmt(widthPt - 3)} ${fmt(heightPt - 3)} re S`);
+  // Safe margin border (0.5" inset dashed frame on printer paper; outer trim frame on vinyl/poster banners).
+  if (isLetter) {
+    ops.push('[4 3] 0 d 0.7 w 0.45 0.52 0.62 RG');
+    const inset = 0.5 * inchPt;
+    ops.push(`${fmt(inset)} ${fmt(inset)} ${fmt(widthPt - 2 * inset)} ${fmt(heightPt - 2 * inset)} re S`);
+  } else {
+    ops.push('[] 0 d 1.0 w 0.12 0.16 0.24 RG');
+    ops.push(`1.5 1.5 ${fmt(widthPt - 3)} ${fmt(heightPt - 3)} re S`);
+  }
   if (preset.playOffsetXM > 0.001 || preset.playOffsetYM > 0.001) {
     ops.push('[10 5] 0 d 1.2 w 0.72 0.40 0.05 RG');
     ops.push(
@@ -54,20 +62,29 @@ export function buildBoardTrueScalePdf(preset: BoardPreset): Uint8Array {
     );
   }
 
-  // Subtle Visual SLAM corner cross-ticks at 6-inch intersections inside the central play zone
-  // (minimal ink, gives visual SLAM rich corner keypoints far from perimeter AprilTags).
+  // Subtle Visual SLAM corner cross-ticks at interior grid intersections (outside tag quiet zones).
   ops.push('[] 0 d 0.75 w 0.45 0.52 0.62 RG');
-  for (let xi = 6; xi <= colsIn - 6; xi += 6) {
-    for (let yi = 6; yi <= rowsIn - 6; yi += 6) {
+  const tickStep = isLetter ? 1 : 6;
+  const gxStart = isLetter ? 2 : 6;
+  const gyStart = isLetter ? 2 : 6;
+  for (let xi = gxStart; xi <= colsIn - gxStart + 1e-3; xi += tickStep) {
+    for (let yi = gyStart; yi <= rowsIn - gyStart + 1e-3; yi += tickStep) {
+      const xm = xi * INCH_TO_M;
+      const ym = yi * INCH_TO_M;
+      const insideTag = preset.tags.some((t) => {
+        const halfClear = (t.blackSizeM * TAG36H11_TOTAL_CELLS) / TAG36H11_BLACK_CELLS * 0.5 + 0.006;
+        return Math.abs(xm - t.xM) <= halfClear && Math.abs(ym - t.yM) <= halfClear;
+      });
+      if (insideTag) continue;
       const gx = xi * inchPt;
       const gy = yi * inchPt;
-      const arm = 5.5;
+      const arm = isLetter ? 4.0 : 5.5;
       ops.push(`${fmt(gx - arm)} ${fmt(gy)} m ${fmt(gx + arm)} ${fmt(gy)} l S`);
       ops.push(`${fmt(gx)} ${fmt(gy - arm)} m ${fmt(gx)} ${fmt(gy + arm)} l S`);
     }
   }
 
-  // Center objective circle (3" radius + 6" outer ring) at center of playable area.
+  // Center objective circle (battlefield origin (0, 0) + alignment axis ticks).
   const cxPlayM = preset.playOffsetXM + preset.playWidthM * 0.5;
   const cyPlayM = preset.playOffsetYM + preset.playDepthM * 0.5;
   const cxPlay = cxPlayM * PT_PER_M;
@@ -81,36 +98,66 @@ export function buildBoardTrueScalePdf(preset: BoardPreset): Uint8Array {
     ops.push(`${fmt(cx - r)} ${fmt(cy - k)} ${fmt(cx - k)} ${fmt(cy - r)} ${fmt(cx)} ${fmt(cy - r)} c`);
     ops.push(`${fmt(cx + k)} ${fmt(cy - r)} ${fmt(cx + r)} ${fmt(cy - k)} ${fmt(cx + r)} ${fmt(cy)} c S`);
   };
+  const ringRIn = isLetter ? 1.5 : 3.0;
   ops.push('[6 4] 0 d 1.0 w 0.55 0.35 0.08 RG');
-  drawCircle(cxPlay, cyPlay, 3 * inchPt);
+  drawCircle(cxPlay, cyPlay, ringRIn * inchPt);
+  ops.push('[] 0 d 0.9 w 0.45 0.30 0.08 RG');
+  const tickInner = (ringRIn + 0.05) * inchPt;
+  const tickOuter = (ringRIn + 0.45) * inchPt;
+  ops.push(`${fmt(cxPlay - tickOuter)} ${fmt(cyPlay)} m ${fmt(cxPlay - tickInner)} ${fmt(cyPlay)} l S`);
+  ops.push(`${fmt(cxPlay + tickInner)} ${fmt(cyPlay)} m ${fmt(cxPlay + tickOuter)} ${fmt(cyPlay)} l S`);
+  ops.push(`${fmt(cxPlay)} ${fmt(cyPlay - tickOuter)} m ${fmt(cxPlay)} ${fmt(cyPlay - tickInner)} l S`);
+  ops.push(`${fmt(cxPlay)} ${fmt(cyPlay + tickInner)} m ${fmt(cxPlay)} ${fmt(cyPlay + tickOuter)} l S`);
   if (!hasCenterTag) {
     ops.push('[] 0 d 0.6 w 0.75 0.62 0.42 RG');
-    drawCircle(cxPlay, cyPlay, 0.75 * inchPt);
+    drawCircle(cxPlay, cyPlay, (isLetter ? 0.35 : 0.75) * inchPt);
   }
 
-  // Horizontal & Vertical True-Scale Verification Bars (12.00" = 304.8 mm) placed cleanly inside open margins.
+  // Horizontal & Vertical True-Scale Verification Bars strictly inside safe margins & clear of all tags.
   ops.push('[] 0 d 1.4 w 0.05 0.08 0.14 RG 0.05 0.08 0.14 rg');
-  const hBarX = Math.min(6.0, Math.max(4.5, colsIn * 0.15)) * inchPt;
-  const hBarY = Math.min(5.25, Math.max(4.0, rowsIn * 0.18)) * inchPt;
-  const bar12 = Math.min(12, Math.max(4, colsIn - 12)) * inchPt;
-  ops.push(`${fmt(hBarX)} ${fmt(hBarY)} m ${fmt(hBarX + bar12)} ${fmt(hBarY)} l S`);
-  ops.push(`${fmt(hBarX)} ${fmt(hBarY - 6)} m ${fmt(hBarX)} ${fmt(hBarY + 6)} l S`);
-  ops.push(`${fmt(hBarX + bar12)} ${fmt(hBarY - 6)} m ${fmt(hBarX + bar12)} ${fmt(hBarY + 6)} l S`);
-  ops.push(`BT /F1 9 Tf ${fmt(hBarX + 4)} ${fmt(hBarY + 8)} Td (${pdfEsc('SCALE CHECK X: EXACTLY 12.00 IN (304.8 mm) - PRINT 100% ACTUAL SIZE')}) Tj ET`);
+  const wLabel = Number(colsIn.toFixed(2));
+  const hLabel = Number(rowsIn.toFixed(2));
+  if (isLetter) {
+    const hBarX = 3.5 * inchPt;
+    const hBarY = 7.25 * inchPt;
+    const hBarLen = 4.0 * inchPt;
+    ops.push(`${fmt(hBarX)} ${fmt(hBarY)} m ${fmt(hBarX + hBarLen)} ${fmt(hBarY)} l S`);
+    ops.push(`${fmt(hBarX)} ${fmt(hBarY - 5)} m ${fmt(hBarX)} ${fmt(hBarY + 5)} l S`);
+    ops.push(`${fmt(hBarX + hBarLen)} ${fmt(hBarY - 5)} m ${fmt(hBarX + hBarLen)} ${fmt(hBarY + 5)} l S`);
+    ops.push(`BT /F1 8 Tf ${fmt(hBarX + 12)} ${fmt(hBarY + 7)} Td (${pdfEsc('SCALE CHECK X: 4.00 IN (101.6 mm) - PRINT 100% ACTUAL SIZE')}) Tj ET`);
 
-  const vBarX = Math.min(5.25, Math.max(4.0, colsIn * 0.12)) * inchPt;
-  const vBarY = Math.max(5.5, Math.min(16.0, rowsIn * 0.5 - 6)) * inchPt;
-  const vBar12 = Math.min(12, Math.max(4, rowsIn - 12)) * inchPt;
-  ops.push(`${fmt(vBarX)} ${fmt(vBarY)} m ${fmt(vBarX)} ${fmt(vBarY + vBar12)} l S`);
-  ops.push(`${fmt(vBarX - 6)} ${fmt(vBarY)} m ${fmt(vBarX + 6)} ${fmt(vBarY)} l S`);
-  ops.push(`${fmt(vBarX - 6)} ${fmt(vBarY + vBar12)} m ${fmt(vBarX + 6)} ${fmt(vBarY + vBar12)} l S`);
-  ops.push(`BT /F1 8 Tf ${fmt(vBarX + 8)} ${fmt(vBarY + vBar12 * 0.5)} Td (${pdfEsc('SCALE CHECK Y: 12.00 IN (304.8 mm)')}) Tj ET`);
+    const vBarX = 1.05 * inchPt;
+    const vBarY = 2.25 * inchPt;
+    const vBarLen = 4.0 * inchPt;
+    ops.push(`${fmt(vBarX)} ${fmt(vBarY)} m ${fmt(vBarX)} ${fmt(vBarY + vBarLen)} l S`);
+    ops.push(`${fmt(vBarX - 5)} ${fmt(vBarY)} m ${fmt(vBarX + 5)} ${fmt(vBarY)} l S`);
+    ops.push(`${fmt(vBarX - 5)} ${fmt(vBarY + vBarLen)} m ${fmt(vBarX + 5)} ${fmt(vBarY + vBarLen)} l S`);
+    ops.push(`BT /F1 7.5 Tf ${fmt(vBarX + 7)} ${fmt(vBarY + vBarLen * 0.5)} Td (${pdfEsc('SCALE CHECK Y: 4.00 IN')}) Tj ET`);
 
-  // Header metadata centered near bottom clear margin.
-  const metaX = Math.max(hBarX + bar12 + 18, colsIn * 0.52 * inchPt);
-  ops.push(`0.15 0.22 0.34 rg BT /F1 9 Tf ${fmt(metaX)} ${fmt(hBarY)} Td (${pdfEsc(`AR OF WAR - ${preset.name.toUpperCase()} (${colsIn}" x ${rowsIn}") · MATTE / NO SCALE`)}) Tj ET`);
+    ops.push(`0.15 0.22 0.34 rg BT /F1 8 Tf ${fmt(3.4 * inchPt)} ${fmt(0.75 * inchPt)} Td (${pdfEsc(`AR OF WAR - 11" x 8.5" US LETTER · 6" TAG GRID · NO SCALE`)}) Tj ET`);
+  } else {
+    const hBarX = 4.5 * inchPt;
+    const hBarY = 1.05 * inchPt;
+    const bar12 = 12.0 * inchPt;
+    ops.push(`${fmt(hBarX)} ${fmt(hBarY)} m ${fmt(hBarX + bar12)} ${fmt(hBarY)} l S`);
+    ops.push(`${fmt(hBarX)} ${fmt(hBarY - 6)} m ${fmt(hBarX)} ${fmt(hBarY + 6)} l S`);
+    ops.push(`${fmt(hBarX + bar12)} ${fmt(hBarY - 6)} m ${fmt(hBarX + bar12)} ${fmt(hBarY + 6)} l S`);
+    ops.push(`BT /F1 9 Tf ${fmt(hBarX + 4)} ${fmt(hBarY + 8)} Td (${pdfEsc('SCALE CHECK X: EXACTLY 12.00 IN (304.8 mm) - PRINT 100% ACTUAL SIZE')}) Tj ET`);
+
+    const vBarX = 1.05 * inchPt;
+    const vBarY = 6.0 * inchPt;
+    const vBar12 = 12.0 * inchPt;
+    ops.push(`${fmt(vBarX)} ${fmt(vBarY)} m ${fmt(vBarX)} ${fmt(vBarY + vBar12)} l S`);
+    ops.push(`${fmt(vBarX - 6)} ${fmt(vBarY)} m ${fmt(vBarX + 6)} ${fmt(vBarY)} l S`);
+    ops.push(`${fmt(vBarX - 6)} ${fmt(vBarY + vBar12)} m ${fmt(vBarX + 6)} ${fmt(vBarY + vBar12)} l S`);
+    ops.push(`BT /F1 8 Tf ${fmt(vBarX + 8)} ${fmt(vBarY + vBar12 * 0.5)} Td (${pdfEsc('SCALE CHECK Y: 12.00 IN (304.8 mm)')}) Tj ET`);
+
+    const metaX = 18.0 * inchPt;
+    ops.push(`0.15 0.22 0.34 rg BT /F1 9 Tf ${fmt(metaX)} ${fmt(hBarY)} Td (${pdfEsc(`AR OF WAR - ${preset.name.toUpperCase()} (${wLabel}" x ${hLabel}") · MATTE / NO SCALE`)}) Tj ET`);
+  }
 
   // Render every AprilTag with protected solid white quiet zone and exact orientation (+Y = TOP).
+  const safeTopLimitPt = isLetter ? heightPt - 0.56 * inchPt : heightPt - 18;
   for (const tag of preset.tags) {
     const cx = tag.xM * PT_PER_M;
     const cy = tag.yM * PT_PER_M;
@@ -139,8 +186,8 @@ export function buildBoardTrueScalePdf(preset: BoardPreset): Uint8Array {
       }
     }
 
-    // 4. Crisp TOP arrow & coordinate label strictly outside the 10x10 quiet zone.
-    const labelY = tag.yM * PT_PER_M + totalPt * 0.5 > heightPt - 18
+    // 4. Crisp TOP arrow & coordinate label strictly outside the 10x10 quiet zone and safe from paper margin.
+    const labelY = cy + totalPt * 0.5 + 14 > safeTopLimitPt
       ? cy - totalPt * 0.5 - 11
       : cy + totalPt * 0.5 + 4;
     const xIn = (tag.xM / INCH_TO_M).toFixed(2).replace(/\.00$/, '');

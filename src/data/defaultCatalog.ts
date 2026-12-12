@@ -67,9 +67,10 @@ export function buildSampleSkirmish(
   colorHex: string,
   assets: UnitAssetMeta[],
 ): { terrain: TerrainPiece[]; units: PlacedUnit[] } {
-  const cx = preset.playOffsetXM + preset.playWidthM * 0.5;
-  const cy = preset.playOffsetYM + preset.playDepthM * 0.5;
-  const isDesk = preset.id === 'desk-test-letter' || preset.id === 'desk-test-1tag-slam';
+  // Canonical battlefield coordinates always place (0, 0, 0) at the shared battlefield origin.
+  const cx = 0;
+  const cy = 0;
+  const isDesk = preset.id === 'letter-8.5x11';
 
   const ruinBase = {
     id: `${siteId}-ruin-1`,

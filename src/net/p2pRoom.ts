@@ -1,4 +1,5 @@
 import { joinRoom, Room, TurnServerConfig } from 'trystero';
+import { normalizeSiteStateToBattlefieldOrigin } from '../board/boardConfig';
 import { normalizeGlbArrayBuffer } from '../storage/localStore';
 import {
   LocalizationRequest,
@@ -37,12 +38,12 @@ export function mergeSiteStates(
   remoteStates: ReadonlyMap<string, SiteState>,
 ): SiteState[] {
   const merged = new Map<string, SiteState>();
-  merged.set(localState.siteId, localState);
+  merged.set(localState.siteId, normalizeSiteStateToBattlefieldOrigin(localState));
   for (const [siteId, state] of remoteStates.entries()) {
     if (siteId === localState.siteId) continue;
     const prev = merged.get(siteId);
     if (!prev || state.updatedAt >= prev.updatedAt) {
-      merged.set(siteId, state);
+      merged.set(siteId, normalizeSiteStateToBattlefieldOrigin(state));
     }
   }
   return Array.from(merged.values()).sort((a, b) => {
@@ -135,7 +136,7 @@ export class P2pBattleRoom {
     };
     stateAct.onMessage((raw, ctx) => {
       try {
-        const state = JSON.parse(raw) as SiteState;
+        const state = normalizeSiteStateToBattlefieldOrigin(JSON.parse(raw) as SiteState);
         this.callbacks.onRemoteSiteState(state, ctx.peerId);
       } catch {
         // Ignore malformed payloads.

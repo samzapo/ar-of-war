@@ -1,8 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import { getTag36h11Bits, renderTag36h11ToRgba, TAG36H11_BLACK_CELLS, TAG36H11_TOTAL_CELLS } from '../src/board/apriltag36h11';
-import { getBoardPreset, getTagBoardCorners, computeTagDimensionSegments } from '../src/board/boardConfig';
+import {
+  BOARD_PRESETS,
+  computeTagDimensionSegments,
+  getBattlefieldBoundsM,
+  getBoardPreset,
+  getBoardTrackingTags,
+  getTagBoardCorners,
+  normalizeSiteStateToBattlefieldOrigin,
+} from '../src/board/boardConfig';
 import { buildBoardTrueScalePdf } from '../src/board/bannerPdf';
 import { buildPrintableHtml, buildScanCoasterHtml } from '../src/board/printableSheet';
+import { buildSampleSkirmish, createDefaultArmyCatalog } from '../src/data/defaultCatalog';
 import {
   deleteTerrainPiece,
   deleteUnitAsset,
@@ -186,12 +195,12 @@ describe('AprilTag tag36h11 detector', () => {
 
 describe('Multi-tag metric PnP board pose solver', () => {
   it('recovers camera pose to < 3 mm and board unprojection to < 2 mm under pixel noise', () => {
-    const preset = getBoardPreset('desk-test-letter');
+    const preset = getBoardPreset('letter-8.5x11');
     const K: CameraIntrinsics = estimateCameraIntrinsics(640, 480, 58);
-    const trueEye: [number, number, number] = [0.13, -0.14, 0.28];
-    const truePose = lookAtBoardPose(trueEye, [0.127, 0.089, 0]);
+    const trueEye: [number, number, number] = [0.14, -0.15, 0.30];
+    const truePose = lookAtBoardPose(trueEye, [0.14, 0.108, 0]);
 
-    // Project all 6 desk tags with deterministic +/- 0.3 px noise.
+    // Project all 4 US Letter tags with deterministic +/- 0.3 px noise.
     const dets: DetectedAprilTag[] = preset.tags.map((tag, tIdx) => {
       const worldCorners = getTagBoardCorners(tag);
       const imgCorners = worldCorners.map((wc, cIdx) => {
@@ -211,7 +220,7 @@ describe('Multi-tag metric PnP board pose solver', () => {
 
     const solved = solveBoardPoseFromTags(dets, preset.tags, K, 1000);
     expect(solved).not.toBeNull();
-    expect(solved!.visibleTagIds.length).toBe(6);
+    expect(solved!.visibleTagIds.length).toBe(4);
     expect(solved!.reprojErrorPx).toBeLessThan(0.6);
 
     const estEye = getCameraCenterInBoard(solved!);
@@ -220,7 +229,7 @@ describe('Multi-tag metric PnP board pose solver', () => {
     expect(posErrMm).toBeLessThan(3.0);
 
     // Check unprojecting an arbitrary mini base point on Z = 0.
-    const targetPt: [number, number, number] = [0.11, 0.095, 0];
+    const targetPt: [number, number, number] = [0.14, 0.11, 0];
     const proj = projectBoardPoint(truePose, K, targetPt);
     const unproj = unprojectPixelToPlaneZ(solved!, K, proj.u, proj.v, 0);
     expect(unproj).not.toBeNull();
@@ -229,12 +238,12 @@ describe('Multi-tag metric PnP board pose solver', () => {
   });
 
   it('end-to-end: detects perspective-rendered AprilTags from raw camera pixels and recovers < 4 mm camera pose', () => {
-    const preset = getBoardPreset('desk-test-letter');
+    const preset = getBoardPreset('letter-8.5x11');
     const W = 640;
     const H = 480;
     const K = estimateCameraIntrinsics(W, H, 56);
-    const trueEye: [number, number, number] = [0.127, -0.145, 0.25];
-    const truePose = lookAtBoardPose(trueEye, [0.127, 0.088, 0]);
+    const trueEye: [number, number, number] = [0.14, -0.155, 0.28];
+    const truePose = lookAtBoardPose(trueEye, [0.14, 0.108, 0]);
 
     // Raycast every pixel onto Z = 0 to render a clean perspective camera photo of the Desk Test Mat!
     const rgba = new Uint8ClampedArray(W * H * 4);
@@ -395,7 +404,7 @@ describe('P2P state merging & printable calibration sheets', () => {
       siteId: id,
       siteName: name,
       colorHex: '#3b82f6',
-      boardPresetId: 'strike-force-44x60',
+      boardPresetId: 'banner-24x36',
       terrain: [],
       units: [],
       assets: [],
@@ -411,13 +420,7 @@ describe('P2P state merging & printable calibration sheets', () => {
   });
 
   it('generates printable HTML with 100 mm scale bar, TOP orientation arrows, and mm spacing for all presets', () => {
-    for (const id of [
-      'strike-force-1tag-slam',
-      'desk-test-1tag-slam',
-      'strike-force-44x60',
-      'classic-46x70',
-      'desk-test-letter',
-    ] as const) {
+    for (const id of ['banner-24x48', 'banner-24x36', 'letter-8.5x11'] as const) {
       const preset = getBoardPreset(id);
       const dims = computeTagDimensionSegments(preset);
       expect(dims.length).toBeGreaterThan(0);
@@ -428,12 +431,15 @@ describe('P2P state merging & printable calibration sheets', () => {
       expect(html).toContain('<svg');
       expect(html).not.toContain('fill="#16181d"');
     }
+    const letterHtml = buildPrintableHtml(getBoardPreset('letter-8.5x11'));
+    expect(letterHtml).toContain('@page { size: letter landscape; margin: 0; }');
+    expect(letterHtml).toContain('width="279.40mm" height="215.90mm"');
   });
 });
 
 describe('Single-tag anchored Visual Feature SLAM', () => {
   it('locks from 1 anchor tag and tracks accurately via image features after panning completely off-tag', () => {
-    const preset = getBoardPreset('desk-test-1tag-slam');
+    const preset = getBoardPreset('letter-8.5x11');
     const tag = preset.tags[0];
     const W = 320;
     const H = 240;
@@ -441,7 +447,7 @@ describe('Single-tag anchored Visual Feature SLAM', () => {
     const slam = new VisualFeatureSlam();
     slam.setBoardPreset(preset);
 
-    // Helper rendering a perspective view of the textured cutting mat with ONLY Tag #20 in the corner.
+    // Helper rendering a perspective view of the textured mat with ONLY SW corner Tag #0 in view at start.
     const renderSyntheticFrame = (pose: BoardCameraPose): Uint8ClampedArray => {
       const rgba = new Uint8ClampedArray(W * H * 4);
       const cellM = tag.blackSizeM / TAG36H11_BLACK_CELLS;
@@ -489,14 +495,14 @@ describe('Single-tag anchored Visual Feature SLAM', () => {
       return rgba;
     };
 
-    // Pan smoothly from X = 0.06 m (seeing Tag #20) to X = 0.18 m (Tag #20 completely off-screen!).
+    // Pan smoothly from X = 0.068 m (seeing Tag #0 at (2.5", 1.25") = (0.0635, 0.03175)) to 0.208 m (tag off-screen!).
     let sawTagFreeSlamFrames = 0;
     let maxTagFreeErrMm = 0;
 
-    for (let step = 0; step <= 8; step++) {
-      const shiftX = step * 0.015; // 15 mm per frame, 120 mm total pan!
-      const trueEye: [number, number, number] = [0.055 + shiftX, -0.055, 0.145];
-      const target: [number, number, number] = [0.055 + shiftX, 0.045, 0];
+    for (let step = 0; step <= 10; step++) {
+      const shiftX = step * 0.014; // 14 mm per frame, 140 mm total pan into tag-free center!
+      const trueEye: [number, number, number] = [0.068 + shiftX, -0.055, 0.145];
+      const target: [number, number, number] = [0.068 + shiftX, 0.045, 0];
       const truePose = lookAtBoardPose(trueEye, target);
 
       const rgba = renderSyntheticFrame(truePose);
@@ -1018,7 +1024,7 @@ describe('Model library rename, delete, and GLB orphan cleanup', () => {
       siteId: 'site-1',
       siteName: 'Table 1',
       colorHex: '#3b82f6',
-      boardPresetId: 'strike-force-1tag-slam',
+      boardPresetId: 'banner-24x48',
       assets: [
         {
           id: 'a1',
@@ -1178,7 +1184,7 @@ describe('Model library rename, delete, and GLB orphan cleanup', () => {
       siteId: 's1',
       siteName: 'Table',
       colorHex: '#3b82f6',
-      boardPresetId: 'strike-force-1tag-slam',
+      boardPresetId: 'banner-24x48',
       assets: [
         {
           id: 'a-test',
@@ -1585,7 +1591,7 @@ describe('Background scan queue, pure-math support planes, and wake-lock lifecyc
       viewportH: 844,
       devicePixelRatio: 3,
       viewMode: 'ar',
-      boardPresetId: 'strike-force-1tag-slam',
+      boardPresetId: 'banner-24x48',
       verticalFovDeg: 60,
       webGpuSupported: true,
       cameraVideoW: 1280,
@@ -1754,7 +1760,7 @@ describe('Background scan queue, pure-math support planes, and wake-lock lifecyc
       siteId: 's1',
       siteName: 'Site 1',
       colorHex: '#3b82f6',
-      boardPresetId: 'strike-force-1tag-slam',
+      boardPresetId: 'banner-24x48',
       updatedAt: 1,
       assets: [
         {
@@ -1835,8 +1841,8 @@ describe('Background scan queue, pure-math support planes, and wake-lock lifecyc
     expect(state.terrain).toEqual([]);
   });
 
-  it('localizes a miniature placed near Anchor Tag #0 on strike-force-1tag-slam over a light patterned rug without baseline', () => {
-    const preset = getBoardPreset('strike-force-1tag-slam');
+  it('localizes a miniature placed near grid tag #0 on banner-24x48 over a light patterned rug without baseline', () => {
+    const preset = getBoardPreset('banner-24x48');
     const tag0 = preset.tags[0];
     const W = 180;
     const H = 135;
@@ -2093,7 +2099,7 @@ describe('Background scan queue, pure-math support planes, and wake-lock lifecyc
   });
 
   it('localizes a stationary-webcam 105mm miniature to 1 ground cluster without oblique streaking or shadow false positives', () => {
-    const preset = getBoardPreset('strike-force-1tag-slam');
+    const preset = getBoardPreset('banner-24x48');
     const W = 420;
     const H = 240;
     const K = estimateCameraIntrinsics(W, H, 60);
@@ -2332,42 +2338,254 @@ describe('Background scan queue, pure-math support planes, and wake-lock lifecyc
     expect(res.units[1].yM).toBeCloseTo(0.56, 4);
   });
 
-  it('builds a valid 100% scale 60x44 inch vector PDF for banner-44x60 with all 16 tags', () => {
-    const preset = getBoardPreset('banner-44x60');
-    expect(preset.tags.length).toBe(16);
-    const pdfBytes = buildBoardTrueScalePdf(preset);
-    const text = new TextDecoder().decode(pdfBytes);
-    expect(text.startsWith('%PDF-1.4\n')).toBe(true);
-    expect(text).toContain('/MediaBox [0 0 4320.000 3168.000]');
-    expect(text).toContain('%%EOF');
-    for (let id = 0; id < 16; id++) {
-      expect(text).toContain(`TAG #${id} \\(54mm\\)`);
+  it('supports strictly 3 boards (36x24, 4x2 ft, 11x8.5 US Letter) with exact 6-inch grids and unclipped 100% print PDFs', () => {
+    const ids = Object.keys(BOARD_PRESETS).sort();
+    expect(ids).toEqual(['banner-24x36', 'banner-24x48', 'letter-8.5x11']);
+
+    const specs: Array<{
+      id: 'banner-24x36' | 'banner-24x48' | 'letter-8.5x11';
+      cols: number;
+      rows: number;
+      minEdgeClearanceIn: number;
+      expectedMediaBox: string;
+    }> = [
+      { id: 'banner-24x36', cols: 6, rows: 4, minEdgeClearanceIn: 2.0, expectedMediaBox: '/MediaBox [0 0 2592.000 1728.000]' },
+      { id: 'banner-24x48', cols: 8, rows: 4, minEdgeClearanceIn: 2.0, expectedMediaBox: '/MediaBox [0 0 3456.000 1728.000]' },
+      { id: 'letter-8.5x11', cols: 2, rows: 2, minEdgeClearanceIn: 0.55, expectedMediaBox: '/MediaBox [0 0 792.000 612.000]' },
+    ];
+
+    for (const s of specs) {
+      const preset = getBoardPreset(s.id);
+      expect(preset.tags.length).toBe(s.cols * s.rows);
+
+      // Verify exact 6.00" spacing along rows and columns, no Scan Coaster (#30..#33) collisions,
+      // and strictly non-clipping quiet-zone clearances from all 4 margins!
+      for (const tag of preset.tags) {
+        expect(tag.id < 30 || tag.id > 33).toBe(true);
+        const halfTotalM = ((tag.blackSizeM * TAG36H11_TOTAL_CELLS) / TAG36H11_BLACK_CELLS) * 0.5;
+        const leftClearIn = (tag.xM - halfTotalM) / 0.0254;
+        const rightClearIn = (preset.matWidthM - (tag.xM + halfTotalM)) / 0.0254;
+        const bottomClearIn = (tag.yM - halfTotalM) / 0.0254;
+        const topClearIn = (preset.matDepthM - (tag.yM + halfTotalM)) / 0.0254;
+        expect(Math.min(leftClearIn, rightClearIn, bottomClearIn, topClearIn)).toBeGreaterThanOrEqual(
+          s.minEdgeClearanceIn,
+        );
+      }
+
+      const uniqueXs = [...new Set(preset.tags.map((t) => Math.round((t.xM / 0.0254) * 100) / 100))].sort((a, b) => a - b);
+      const uniqueYs = [...new Set(preset.tags.map((t) => Math.round((t.yM / 0.0254) * 100) / 100))].sort((a, b) => a - b);
+      expect(uniqueXs.length).toBe(s.cols);
+      expect(uniqueYs.length).toBe(s.rows);
+      for (let i = 1; i < uniqueXs.length; i++) {
+        expect(uniqueXs[i] - uniqueXs[i - 1]).toBeCloseTo(6.0, 4);
+      }
+      for (let i = 1; i < uniqueYs.length; i++) {
+        expect(uniqueYs[i] - uniqueYs[i - 1]).toBeCloseTo(6.0, 4);
+      }
+
+      const pdfBytes = buildBoardTrueScalePdf(preset);
+      const text = new TextDecoder().decode(pdfBytes);
+      expect(text.startsWith('%PDF-1.4\n')).toBe(true);
+      expect(text).toContain(s.expectedMediaBox);
+      expect(text).toContain('%%EOF');
+      for (const tag of preset.tags) {
+        expect(text).toContain(`TAG #${tag.id} \\(${Math.round(tag.blackSizeM * 1000)}mm\\)`);
+      }
     }
   });
 
-  it('builds a valid 100% scale 36x24 inch vector PDF for banner-24x36 with all 12 tags', () => {
-    const preset = getBoardPreset('banner-24x36');
-    expect(preset.tags.length).toBe(12);
-    const pdfBytes = buildBoardTrueScalePdf(preset);
-    const text = new TextDecoder().decode(pdfBytes);
-    expect(text.startsWith('%PDF-1.4\n')).toBe(true);
-    expect(text).toContain('/MediaBox [0 0 2592.000 1728.000]');
-    expect(text).toContain('%%EOF');
-    for (let id = 0; id < 12; id++) {
-      expect(text).toContain(`TAG #${id} \\(42mm\\)`);
-    }
+  it('centers every board tracking layout at the shared battlefield origin so all 3 boards align camera poses and bounds', () => {
+    const p24x48 = getBoardPreset('banner-24x48');
+    const tags24x48 = getBoardTrackingTags(p24x48);
+    // Col 3 = 21", Col 4 = 27" around center X = 24" -> strictly symmetric +/-3" (+/-0.0762 m).
+    const rowMidTags = tags24x48.filter((t) => Math.abs(t.yM - -3 * 0.0254) < 1e-4);
+    expect(rowMidTags[3].xM).toBeCloseTo(-3 * 0.0254, 6);
+    expect(rowMidTags[4].xM).toBeCloseTo(3 * 0.0254, 6);
+
+    const p24x36 = getBoardPreset('banner-24x36');
+    const tags24x36 = getBoardTrackingTags(p24x36);
+    const pLetter = getBoardPreset('letter-8.5x11');
+    const tagsLetter = getBoardTrackingTags(pLetter);
+    // Letter 4 tags sit cleanly at (+/-3", +/-3") around shared center (0, 0).
+    expect(tagsLetter.map((t) => [Math.round((t.xM / 0.0254) * 100) / 100, Math.round((t.yM / 0.0254) * 100) / 100])).toEqual([
+      [-3, -3],
+      [3, -3],
+      [-3, 3],
+      [3, 3],
+    ]);
+
+    const bounds24x48 = getBattlefieldBoundsM(p24x48);
+    expect(bounds24x48[0]).toBeLessThan(-0.9);
+    expect(bounds24x48[1]).toBeGreaterThan(0.9);
+    expect(bounds24x48[2]).toBeLessThan(-0.6);
+    expect(bounds24x48[3]).toBeGreaterThan(0.6);
+
+    // Three players using DIFFERENT boards (4'x2' vs 36"x24" vs 11"x8.5" printer paper) pointing from the SAME
+    // physical eye in battlefield coordinates solve the EXACT same battlefield camera pose!
+    const trueEye: [number, number, number] = [0.12, -0.45, 0.52];
+    const target: [number, number, number] = [0, 0, 0];
+    const truePose = lookAtBoardPose(trueEye, target);
+    const W = 640;
+    const H = 480;
+    const K = estimateCameraIntrinsics(W, H, 58);
+
+    const projectVisibleTags = (trackingTags: ReturnType<typeof getBoardTrackingTags>): DetectedAprilTag[] => {
+      const visible: DetectedAprilTag[] = [];
+      for (const tag of trackingTags) {
+        const wc = getTagBoardCorners(tag);
+        const corners = wc.map((c) => projectBoardPoint(truePose, K, c));
+        if (corners.every((p) => p.zCam > 0.1 && p.u >= 5 && p.u < W - 5 && p.v >= 5 && p.v < H - 5)) {
+          visible.push({
+            id: tag.id,
+            corners: corners.map((p) => ({ x: p.u, y: p.v })) as DetectedAprilTag['corners'],
+            center: {
+              x: corners.reduce((s, p) => s + p.u, 0) / 4,
+              y: corners.reduce((s, p) => s + p.v, 0) / 4,
+            },
+            hamming: 0,
+            decisionMargin: 90,
+          });
+        }
+      }
+      return visible;
+    };
+
+    const poseA = solveBoardPoseFromTags(projectVisibleTags(tags24x48), tags24x48, K, 100);
+    const poseB = solveBoardPoseFromTags(projectVisibleTags(tags24x36), tags24x36, K, 100);
+    const poseC = solveBoardPoseFromTags(projectVisibleTags(tagsLetter), tagsLetter, K, 100);
+    expect(poseA).not.toBeNull();
+    expect(poseB).not.toBeNull();
+    expect(poseC).not.toBeNull();
+    const eyeA = getCameraCenterInBoard(poseA!);
+    const eyeB = getCameraCenterInBoard(poseB!);
+    const eyeC = getCameraCenterInBoard(poseC!);
+    expect(Math.hypot(eyeA[0] - trueEye[0], eyeA[1] - trueEye[1], eyeA[2] - trueEye[2]) * 1000).toBeLessThan(2.0);
+    expect(Math.hypot(eyeB[0] - trueEye[0], eyeB[1] - trueEye[1], eyeB[2] - trueEye[2]) * 1000).toBeLessThan(2.0);
+    expect(Math.hypot(eyeC[0] - trueEye[0], eyeC[1] - trueEye[1], eyeC[2] - trueEye[2]) * 1000).toBeLessThan(2.0);
+
+    // Sweeps centered around a unit outside the 11"x8.5" sheet or 24" banner (e.g. y = +0.42 m = +16.5" N)
+    // and in negative quadrants still compute valid visible floor bounds.
+    const camNorth = lookAtBoardPose([0.05, 0.05, 0.55], [0, 0.42, 0]);
+    const camSouthWest = lookAtBoardPose([-0.2, -0.5, 0.5], [-0.25, -0.25, 0]);
+    const sweepBounds = computeSweepVisibleFloorBounds(
+      [
+        { width: W, height: H, intrinsics: K, pose: camNorth },
+        { width: W, height: H, intrinsics: K, pose: camSouthWest },
+      ],
+      pLetter,
+    );
+    expect(sweepBounds[0]).toBeLessThan(-0.2);
+    expect(sweepBounds[2]).toBeLessThan(-0.2);
+    expect(sweepBounds[3]).toBeGreaterThan(0.42);
   });
 
-  it('builds a valid 100% scale 48x24 inch sparse-grid vector PDF for banner-24x48 with all 15 tags', () => {
-    const preset = getBoardPreset('banner-24x48');
-    expect(preset.tags.length).toBe(15);
-    const pdfBytes = buildBoardTrueScalePdf(preset);
-    const text = new TextDecoder().decode(pdfBytes);
-    expect(text.startsWith('%PDF-1.4\n')).toBe(true);
-    expect(text).toContain('/MediaBox [0 0 3456.000 1728.000]');
-    expect(text).toContain('%%EOF');
-    for (let id = 0; id < 15; id++) {
-      expect(text).toContain(`TAG #${id} \\(36mm\\)`);
-    }
+  it('normalizes legacy bottom-left SiteStates and merges mixed-board players around the shared battlefield origin', () => {
+    const legacyCenterX = 35 * 0.0254;
+    const legacyCenterY = 23 * 0.0254;
+
+    // Player A uses banner-24x48 in canonical center-origin coordinates.
+    const siteA: SiteState = {
+      siteId: 'site-a',
+      siteName: 'Banner 24x48 Player',
+      colorHex: '#3b82f6',
+      boardPresetId: 'banner-24x48',
+      coordOrigin: 'center',
+      terrain: [],
+      units: [
+        {
+          id: 'u-a',
+          siteId: 'site-a',
+          assetId: 'intercessor-32',
+          label: 'Center Scout',
+          xM: 0,
+          yM: 0,
+          zM: 0,
+          yawRad: 0,
+          baseId: 'round-32',
+          heightM: 0.038,
+          colorHex: '#3b82f6',
+          silhouette: 'marine',
+          confidence: 1,
+        },
+      ],
+      assets: [],
+      updatedAt: 200,
+    };
+
+    // Player B has a legacy untagged SiteState on the retired 70x46" mat where center was at (35", 23").
+    const siteB: SiteState = {
+      siteId: 'site-b',
+      siteName: 'Legacy 70x46 Player',
+      colorHex: '#ef4444',
+      boardPresetId: 'strike-force-1tag-slam' as unknown as SiteState['boardPresetId'],
+      terrain: [
+        {
+          id: 't-b',
+          siteId: 'site-b',
+          name: 'Center Ruin',
+          xM: legacyCenterX,
+          yM: legacyCenterY,
+          zM: 0,
+          yawRad: 0,
+          widthM: 0.15,
+          depthM: 0.15,
+          heightM: 0.12,
+          kind: 'ruin-2story',
+          supportPlanes: [
+            {
+              id: 'sp-1',
+              zM: 0.06,
+              minXM: legacyCenterX - 0.05,
+              maxXM: legacyCenterX + 0.05,
+              minYM: legacyCenterY - 0.05,
+              maxYM: legacyCenterY + 0.05,
+              label: 'Floor 2',
+            },
+          ],
+        },
+      ],
+      units: [
+        {
+          id: 'u-b',
+          siteId: 'site-b',
+          assetId: 'intercessor-32',
+          label: 'Opponent At Origin',
+          xM: legacyCenterX,
+          yM: legacyCenterY,
+          zM: 0,
+          yawRad: Math.PI,
+          baseId: 'round-32',
+          heightM: 0.038,
+          colorHex: '#ef4444',
+          silhouette: 'marine',
+          confidence: 1,
+        },
+      ],
+      assets: [],
+      updatedAt: 300,
+    };
+
+    const normalizedB = normalizeSiteStateToBattlefieldOrigin(siteB);
+    expect(normalizedB.coordOrigin).toBe('center');
+    expect(normalizedB.boardPresetId).toBe('banner-24x48');
+    expect(normalizedB.units[0].xM).toBeCloseTo(0, 6);
+    expect(normalizedB.units[0].yM).toBeCloseTo(0, 6);
+    expect(normalizedB.terrain[0].xM).toBeCloseTo(0, 6);
+    expect(normalizedB.terrain[0].supportPlanes[0].minXM).toBeCloseTo(-0.05, 6);
+    expect(normalizedB.terrain[0].supportPlanes[0].maxXM).toBeCloseTo(0.05, 6);
+
+    const merged = mergeSiteStates(siteA, new Map([['site-b', siteB]]));
+    expect(merged.length).toBe(2);
+    expect(merged[0].units[0].xM).toBeCloseTo(0, 6);
+    expect(merged[1].units[0].xM).toBeCloseTo(0, 6);
+    expect(merged[1].units[0].yM).toBeCloseTo(0, 6);
+
+    // buildSampleSkirmish also seeds terrain & units around shared origin (0, 0) regardless of board preset.
+    const assets = createDefaultArmyCatalog('#3b82f6');
+    const sk24x48 = buildSampleSkirmish(getBoardPreset('banner-24x48'), 's1', '#3b82f6', assets);
+    const sk24x36 = buildSampleSkirmish(getBoardPreset('banner-24x36'), 's1', '#3b82f6', assets);
+    expect(sk24x48.terrain[0].xM).toBeCloseTo(sk24x36.terrain[0].xM, 6);
+    expect(sk24x48.terrain[0].yM).toBeCloseTo(sk24x36.terrain[0].yM, 6);
+    expect(sk24x48.units[0].xM).toBeCloseTo(sk24x36.units[0].xM, 6);
   });
 });

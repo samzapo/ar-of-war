@@ -176,6 +176,8 @@ class ArOfWarApp {
   private newBaseShape: CustomBaseConfig['shape'] = 'none';
   private viewerBaseShape: CustomBaseConfig['shape'] = 'none';
   private indexingAsset = false;
+  private readonly autoIndexQueue: string[] = [];
+  private autoIndexPumping = false;
   private cameraWasActiveBeforeHide = false;
   private resumeArAfterViewer = false;
   private resumeArAfterDrawer = false;
@@ -349,6 +351,9 @@ class ArOfWarApp {
     if (window.location.hash.includes('room=')) {
       void this.joinCurrentRoom();
     }
+
+    // Automatically index any unindexed custom or placed units for DINOv2 orientation matching.
+    this.scheduleAutoIndexMissingUnits();
   }
 
   private populateControls(): void {
@@ -607,10 +612,6 @@ class ArOfWarApp {
     });
     el<HTMLButtonElement>('btn-scan-cancel').addEventListener('click', () => void this.closeOrbitScanner());
 
-    el<HTMLButtonElement>('btn-index-templates').addEventListener('click', () => {
-      const id = el<HTMLSelectElement>('select-active-asset').value;
-      if (id) void this.indexAssetTemplates(id);
-    });
     el<HTMLButtonElement>('btn-view-active-asset').addEventListener('click', () => {
       const id = el<HTMLSelectElement>('select-active-asset').value;
       if (id) this.openModelViewer({ kind: 'unit', id });
@@ -664,11 +665,6 @@ class ArOfWarApp {
       this.previewViewerBaseEdits();
     });
     el<HTMLButtonElement>('btn-viewer-save').addEventListener('click', () => void this.handleViewerSave());
-    el<HTMLButtonElement>('btn-viewer-index').addEventListener('click', () => {
-      if (this.viewerTarget?.kind === 'unit') {
-        void this.indexAssetTemplates(this.viewerTarget.id);
-      }
-    });
     el<HTMLButtonElement>('btn-viewer-download').addEventListener('click', () => void this.handleViewerDownload());
     el<HTMLButtonElement>('btn-viewer-delete').addEventListener('click', () => void this.handleViewerDelete());
 
@@ -706,6 +702,11 @@ class ArOfWarApp {
       this.toast('Cleared empty-terrain baseline frames.');
     });
     el<HTMLButtonElement>('btn-preload-dinov2').addEventListener('click', () => void this.preloadDinov2());
+    el<HTMLInputElement>('chk-use-dinov2').addEventListener('change', (ev) => {
+      if ((ev.target as HTMLInputElement).checked) {
+        this.scheduleAutoIndexMissingUnits();
+      }
+    });
 
     // Canvas pointer/click interaction for Select/Remove, Measure/LoS, Place Unit, Place Terrain.
     this.renderer.domElement.addEventListener('pointerdown', (ev) => {
@@ -1252,25 +1253,84 @@ class ArOfWarApp {
     }
   }
 
-  private async indexAssetTemplates(assetId: string): Promise<void> {
+  private scheduleAutoIndexMissingUnits(): void {
+    const ids = this.localState.assets
+      .filter(
+        (a) =>
+          (!a.templates || a.templates.length === 0) &&
+          (Boolean(a.glbHash) || this.localState.units.some((u) => u.assetId === a.id)),
+      )
+      .map((a) => a.id);
+    this.scheduleAutoIndex(ids);
+  }
+
+  private scheduleAutoIndex(assetIds: string[], force = false): void {
+    if (!el<HTMLInputElement>('chk-use-dinov2').checked) return;
+    let added = false;
+    for (const id of assetIds) {
+      const asset = this.localState.assets.find((a) => a.id === id);
+      if (!asset) continue;
+      if (asset.glbHash && !this.renderer.getRegisteredGlb(asset.glbHash)) continue;
+      if (force) {
+        asset.templates = undefined;
+      } else if (asset.templates && asset.templates.length > 0) {
+        continue;
+      }
+      if (!this.autoIndexQueue.includes(id)) {
+        this.autoIndexQueue.push(id);
+        added = true;
+      }
+    }
+    if (added && !this.autoIndexPumping) {
+      void this.pumpAutoIndexQueue();
+    }
+  }
+
+  private async pumpAutoIndexQueue(): Promise<void> {
+    if (this.autoIndexPumping) return;
+    this.autoIndexPumping = true;
+    try {
+      while (this.autoIndexQueue.length > 0) {
+        if (!el<HTMLInputElement>('chk-use-dinov2').checked) {
+          this.autoIndexQueue.length = 0;
+          break;
+        }
+        if (this.indexingAsset) {
+          await new Promise((r) => setTimeout(r, 150));
+          continue;
+        }
+        const nextId = this.autoIndexQueue.shift()!;
+        const asset = this.localState.assets.find((a) => a.id === nextId);
+        if (!asset || (asset.templates && asset.templates.length > 0)) continue;
+        if (asset.glbHash && !this.renderer.getRegisteredGlb(asset.glbHash)) continue;
+        await this.indexAssetTemplates(nextId, { silent: true });
+      }
+    } finally {
+      this.autoIndexPumping = false;
+    }
+  }
+
+  private async indexAssetTemplates(assetId: string, options: { silent?: boolean } = {}): Promise<void> {
     if (this.indexingAsset) {
-      this.toast('DINOv2 indexing already in progress...');
+      if (!options.silent) this.toast('DINOv2 indexing already in progress...');
       return;
     }
     const asset = this.localState.assets.find((a) => a.id === assetId);
     if (!asset) {
-      this.toast('No unit asset selected to index.');
+      if (!options.silent) this.toast('No unit asset selected to index.');
+      return;
+    }
+    if (asset.glbHash && !this.renderer.getRegisteredGlb(asset.glbHash)) {
+      if (!options.silent) this.toast('Waiting for 3D .GLB mesh to finish loading before indexing.');
       return;
     }
 
     this.indexingAsset = true;
-    const activeBtn = el<HTMLButtonElement>('btn-index-templates');
-    const viewerBtn = el<HTMLButtonElement>('btn-viewer-index');
     const inlineStatus = el<HTMLParagraphElement>('index-inline-status');
     const viewerProg = el<HTMLDivElement>('viewer-progress');
 
-    const reportProgress = (msg: string) => {
-      this.toast(msg);
+    const reportProgress = (msg: string, notifyToast = !options.silent) => {
+      if (notifyToast) this.toast(msg);
       inlineStatus.textContent = msg;
       if (this.viewerTarget?.kind === 'unit' && this.viewerTarget.id === assetId) {
         viewerProg.textContent = msg;
@@ -1278,14 +1338,11 @@ class ArOfWarApp {
       }
     };
 
-    activeBtn.disabled = true;
-    viewerBtn.disabled = true;
-    activeBtn.textContent = 'Indexing...';
-    reportProgress(`Starting DINOv2-ViT-S indexing for "${asset.name}"...`);
+    reportProgress(`Auto-indexing DINOv2 views for "${asset.name}"...`, !options.silent);
 
     try {
       await this.dinoMatcher.ensureLoaded((m) => {
-        reportProgress(m);
+        reportProgress(m, false);
         this.log(m);
       });
 
@@ -1309,12 +1366,12 @@ class ArOfWarApp {
         confidence: 1,
       };
 
-      reportProgress(`Rendering 16 canonical angles for "${asset.name}"...`);
+      reportProgress(`Rendering 16 canonical angles for "${asset.name}"...`, false);
       await new Promise((r) => setTimeout(r, 20));
       const views = this.renderer.renderAssetTemplateViews(previewUnit, [28, 56], 8, 160);
       const templates = [];
       for (let i = 0; i < views.length; i++) {
-        reportProgress(`Embedding DINOv2 view ${i + 1}/${views.length} for "${asset.name}"...`);
+        reportProgress(`Embedding DINOv2 view ${i + 1}/${views.length} for "${asset.name}"...`, false);
         await new Promise((r) => setTimeout(r, 0));
         const embedding = await this.dinoMatcher.embedCanvas(views[i].canvas);
         templates.push({
@@ -1332,17 +1389,14 @@ class ArOfWarApp {
       }
 
       const doneMsg = `Indexed ${templates.length} DINOv2 views for "${asset.name}" (${this.dinoMatcher.activeBackend.toUpperCase()})!`;
-      reportProgress(doneMsg);
+      reportProgress(doneMsg, true);
       this.log(doneMsg);
     } catch (err) {
       const errMsg = `DINOv2 indexing failed: ${err instanceof Error ? err.message : String(err)}`;
-      reportProgress(errMsg);
+      reportProgress(errMsg, !options.silent);
       this.log(errMsg);
     } finally {
       this.indexingAsset = false;
-      activeBtn.disabled = false;
-      viewerBtn.disabled = false;
-      activeBtn.textContent = 'Index Active Unit (DINOv2)';
     }
   }
 
@@ -1360,7 +1414,6 @@ class ArOfWarApp {
     const metaEl = el<HTMLDivElement>('viewer-meta');
     const nameInput = el<HTMLInputElement>('input-viewer-name');
     const baseEditor = el<HTMLDivElement>('viewer-base-editor');
-    const indexBtn = el<HTMLButtonElement>('btn-viewer-index');
     const dlBtn = el<HTMLButtonElement>('btn-viewer-download');
     const progEl = el<HTMLDivElement>('viewer-progress');
     progEl.classList.add('hidden');
@@ -1386,8 +1439,7 @@ class ArOfWarApp {
       nameInput.value = asset.name;
       metaEl.textContent =
         `${formatBaseSummary(asset.baseId, asset.baseRotationDeg)} · ${(dims[0] * 1000).toFixed(0)}×${(dims[1] * 1000).toFixed(0)}×${(dims[2] * 1000).toFixed(0)} mm · ` +
-        (asset.templates?.length ? `${asset.templates.length} DINOv2 views` : 'Not DINOv2 indexed');
-      indexBtn.classList.remove('hidden');
+        (asset.templates?.length ? `${asset.templates.length} DINOv2 views` : 'Auto-indexing...');
       dlBtn.classList.toggle('hidden', !asset.glbHash);
     } else {
       const piece = this.localState.terrain.find((t) => t.id === target.id);
@@ -1402,7 +1454,6 @@ class ArOfWarApp {
       metaEl.textContent =
         `${(dims[0] * 1000).toFixed(0)}×${(dims[1] * 1000).toFixed(0)}×${(dims[2] * 1000).toFixed(0)} mm · ` +
         `${piece.supportPlanes.length} elevated support floor${piece.supportPlanes.length === 1 ? '' : 's'}`;
-      indexBtn.classList.add('hidden');
       dlBtn.classList.toggle('hidden', !piece.glbHash);
     }
   }
@@ -1435,6 +1486,9 @@ class ArOfWarApp {
     const newName = el<HTMLInputElement>('input-viewer-name').value.trim();
 
     if (this.viewerTarget.kind === 'unit') {
+      const prev = this.localState.assets.find((a) => a.id === this.viewerTarget!.id);
+      const prevBaseId = prev?.baseId;
+      const prevBaseRot = prev?.baseRotationDeg ?? 0;
       const { baseId, baseRotationDeg } = this.readViewerBaseConfig();
       updateUnitAsset(this.localState, this.viewerTarget.id, {
         name: newName || undefined,
@@ -1448,6 +1502,9 @@ class ArOfWarApp {
         el<HTMLElement>('viewer-title').textContent = `Edit Unit · ${updated.name}`;
         this.previewViewerBaseEdits();
         this.toast(`Saved "${updated.name}" (${formatBaseSummary(updated.baseId, updated.baseRotationDeg)}).`);
+        if (updated.baseId !== prevBaseId || (updated.baseRotationDeg ?? 0) !== prevBaseRot) {
+          this.scheduleAutoIndex([updated.id], true);
+        }
       }
     } else {
       if (!newName) return;
@@ -1560,6 +1617,7 @@ class ArOfWarApp {
     await this.commitLocalState();
     this.syncUiFromState();
     el<HTMLSelectElement>('select-active-asset').value = newAsset.id;
+    this.scheduleAutoIndex([newAsset.id]);
     this.log(`Imported mini GLB "${file.name}" (${formatBaseSummary(baseId, baseRotationDeg)}, height ${(heightM * 1000).toFixed(0)} mm).`);
     this.toast(`Imported ${cleanName}! Tap "Edit" to tweak base, "Place Unit" in Table view, or "2. Locate / Sync" in Live AR.`);
   }
@@ -2084,6 +2142,7 @@ class ArOfWarApp {
       await this.commitLocalState();
       this.syncUiFromState();
       el<HTMLSelectElement>('select-active-asset').value = newAsset.id;
+      this.scheduleAutoIndex([newAsset.id]);
 
       this.log(
         `Built mini "${result.name}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, ${result.triangleCount} tris, ${(result.sizeM[0] * 1000).toFixed(0)}x${(result.sizeM[1] * 1000).toFixed(0)}x${(heightM * 1000).toFixed(0)} mm).`,
@@ -2364,6 +2423,7 @@ class ArOfWarApp {
       };
       this.localState.units.push(unit);
       void this.commitLocalState();
+      this.scheduleAutoIndex([asset.id]);
       this.toast(
         `Placed ${asset.name} at (${(pt[0] / INCH_TO_M).toFixed(1)}", ${(pt[1] / INCH_TO_M).toFixed(1)}", z=${(pt[2] * 1000).toFixed(0)}mm)`,
       );
@@ -2545,6 +2605,7 @@ class ArOfWarApp {
     await this.commitLocalState();
     this.syncUiFromState();
     el<HTMLSelectElement>('select-active-asset').value = copy.id;
+    this.scheduleAutoIndex([copy.id]);
     this.toast(`Added copy of "${copy.name}" from ${fromSiteName} to your local library.`);
   }
 
@@ -2558,6 +2619,12 @@ class ArOfWarApp {
       return;
     }
     this.renderModelLibrary();
+    const unindexedUsingHash = this.localState.assets
+      .filter((a) => a.glbHash === hash && (!a.templates || a.templates.length === 0))
+      .map((a) => a.id);
+    if (unindexedUsingHash.length > 0) {
+      this.scheduleAutoIndex(unindexedUsingHash);
+    }
     if (this.viewerTarget) {
       const activeHash =
         this.viewerTarget.kind === 'unit'
@@ -2791,17 +2858,12 @@ class ArOfWarApp {
         editBtn.textContent = 'Edit';
         editBtn.addEventListener('click', () => this.openModelViewer({ kind: 'unit', id: a.id }));
 
-        const idxBtn = document.createElement('button');
-        idxBtn.className = 'btn btn-secondary';
-        idxBtn.textContent = a.templates?.length ? 'Re-Index' : 'Index';
-        idxBtn.addEventListener('click', () => void this.indexAssetTemplates(a.id));
-
         const delBtn = document.createElement('button');
         delBtn.className = 'btn btn-danger';
         delBtn.textContent = 'Delete';
         delBtn.addEventListener('click', () => void this.deleteUnitModel(a.id));
 
-        actions.append(editBtn, idxBtn, delBtn);
+        actions.append(editBtn, delBtn);
         li.append(head, meta, actions);
         assetList.appendChild(li);
       }

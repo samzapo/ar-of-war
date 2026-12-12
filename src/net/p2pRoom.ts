@@ -5,7 +5,10 @@ import {
   LocalizationRequest,
   LocalizationResult,
   LocalizedFrameSnapshot,
+  PlacedUnit,
   SiteState,
+  TerrainPiece,
+  UnitAssetMeta,
 } from '../types/game';
 
 export type PeerRole = 'player' | 'compute-peer';
@@ -14,6 +17,8 @@ export interface PeerPresence {
   peerId: string;
   siteId: string;
   siteName: string;
+  playerId?: string;
+  playerName?: string;
   role: PeerRole;
   colorHex: string;
   webgpu: boolean;
@@ -31,27 +36,206 @@ export interface RoomCallbacks {
 
 const APP_ID = 'ar-of-war-tabletop-v1';
 
+/** Returns the logical player/side key for a site (allowing >1 devices to share one player side). */
+export function getEffectivePlayerId(entity: { siteId: string; playerId?: string | null }): string {
+  const pid = entity.playerId?.trim();
+  return pid && pid.length > 0 ? pid : entity.siteId;
+}
+
+function mergeTombstoneMaps(sites: readonly SiteState[]): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const s of sites) {
+    if (!s.tombstones) continue;
+    for (const [id, ts] of Object.entries(s.tombstones)) {
+      if (Number.isFinite(ts) && ts > (out[id] ?? 0)) {
+        out[id] = ts;
+      }
+    }
+  }
+  return out;
+}
+
+function mergeEntitiesLww<T extends { id: string; updatedAt?: number }>(
+  sites: readonly SiteState[],
+  pick: (s: SiteState) => readonly T[],
+  tombstones: Readonly<Record<string, number>>,
+  transform?: (item: T, site: SiteState) => T,
+): T[] {
+  const byId = new Map<string, { item: T; ts: number }>();
+  for (const site of sites) {
+    for (const raw of pick(site)) {
+      const ts = raw.updatedAt ?? site.updatedAt ?? 0;
+      const deadAt = tombstones[raw.id];
+      if (deadAt !== undefined && deadAt >= ts) continue;
+      const prev = byId.get(raw.id);
+      if (!prev || ts > prev.ts) {
+        const nextItem = transform ? transform(raw, site) : { ...raw };
+        if (nextItem.updatedAt === undefined) {
+          nextItem.updatedAt = ts;
+        }
+        byId.set(raw.id, { item: nextItem, ts });
+      }
+    }
+  }
+  return Array.from(byId.values()).map((entry) => entry.item);
+}
+
+function collapseSamePlayerSites(primary: SiteState, siblings: readonly SiteState[]): SiteState {
+  if (siblings.length === 1) return primary;
+  const tombstones = mergeTombstoneMaps(siblings);
+  const newestByMeta = siblings.reduce((best, s) => (s.updatedAt > best.updatedAt ? s : best), primary);
+  const primaryColor = newestByMeta.colorHex || primary.colorHex;
+  const primaryPlayerName = newestByMeta.playerName ?? primary.playerName;
+  const mergedUnits = mergeEntitiesLww<PlacedUnit>(
+    siblings,
+    (s) => s.units,
+    tombstones,
+    (u) => ({ ...u, siteId: primary.siteId, colorHex: u.colorHex || primaryColor }),
+  );
+  const mergedTerrain = mergeEntitiesLww<TerrainPiece>(
+    siblings,
+    (s) => s.terrain,
+    tombstones,
+    (t) => ({ ...t, siteId: primary.siteId }),
+  );
+  const mergedAssets = mergeEntitiesLww<UnitAssetMeta>(siblings, (s) => s.assets, tombstones);
+  const pendingScans = siblings.flatMap((s) => s.pendingScans ?? []);
+  const latestUpdatedAt = siblings.reduce((mx, s) => Math.max(mx, s.updatedAt), primary.updatedAt);
+
+  return {
+    ...primary,
+    playerName: primaryPlayerName,
+    colorHex: primaryColor,
+    terrain: mergedTerrain,
+    units: mergedUnits,
+    assets: mergedAssets,
+    tombstones: Object.keys(tombstones).length > 0 ? tombstones : undefined,
+    pendingScans: pendingScans.length > 0 ? pendingScans : undefined,
+    updatedAt: latestUpdatedAt,
+  };
+}
+
 /**
- * Merges per-site authoritative states into a deterministic sorted list (local site first).
- * Because each physical table owns only its own `siteId`, merges are conflict-free.
+ * Merges incoming updates from a sibling device belonging to the same logical `playerId`
+ * directly into `localState` using conflict-free LWW timestamps and tombstones.
+ */
+export function syncPlayerSideInventory(
+  localState: SiteState,
+  remoteState: SiteState,
+): { changed: boolean; adoptedAssets: UnitAssetMeta[] } {
+  if (getEffectivePlayerId(localState) !== getEffectivePlayerId(remoteState)) {
+    return { changed: false, adoptedAssets: [] };
+  }
+  const normalizedRemote = normalizeSiteStateToBattlefieldOrigin(remoteState);
+  const prevAssetIds = new Set(localState.assets.map((a) => a.id));
+  const prevUnitJson = JSON.stringify(localState.units);
+  const prevTerrainJson = JSON.stringify(localState.terrain);
+  const prevAssetsJson = JSON.stringify(localState.assets);
+  const prevTombJson = JSON.stringify(localState.tombstones ?? {});
+
+  const tombstones = mergeTombstoneMaps([localState, normalizedRemote]);
+  const newerRemoteMeta = normalizedRemote.updatedAt > localState.updatedAt;
+  const nextUnits = mergeEntitiesLww<PlacedUnit>(
+    [localState, normalizedRemote],
+    (s) => s.units,
+    tombstones,
+    (u) => ({ ...u, siteId: localState.siteId }),
+  );
+  const nextTerrain = mergeEntitiesLww<TerrainPiece>(
+    [localState, normalizedRemote],
+    (s) => s.terrain,
+    tombstones,
+    (t) => ({ ...t, siteId: localState.siteId }),
+  );
+  const nextAssets = mergeEntitiesLww<UnitAssetMeta>(
+    [localState, normalizedRemote],
+    (s) => s.assets,
+    tombstones,
+  );
+
+  let changed = false;
+  if (JSON.stringify(nextUnits) !== prevUnitJson) {
+    localState.units = nextUnits;
+    changed = true;
+  }
+  if (JSON.stringify(nextTerrain) !== prevTerrainJson) {
+    localState.terrain = nextTerrain;
+    changed = true;
+  }
+  if (JSON.stringify(nextAssets) !== prevAssetsJson) {
+    localState.assets = nextAssets;
+    changed = true;
+  }
+  const nextTombJson = JSON.stringify(tombstones);
+  if (nextTombJson !== prevTombJson && Object.keys(tombstones).length > 0) {
+    localState.tombstones = tombstones;
+    changed = true;
+  }
+  if (newerRemoteMeta) {
+    if (normalizedRemote.playerName && normalizedRemote.playerName !== localState.playerName) {
+      localState.playerName = normalizedRemote.playerName;
+      changed = true;
+    }
+    if (normalizedRemote.colorHex && normalizedRemote.colorHex !== localState.colorHex) {
+      localState.colorHex = normalizedRemote.colorHex;
+      changed = true;
+    }
+  }
+  if (changed) {
+    localState.updatedAt = Math.max(localState.updatedAt, normalizedRemote.updatedAt);
+  }
+  const adoptedAssets = nextAssets.filter((a) => !prevAssetIds.has(a.id));
+  return { changed, adoptedAssets };
+}
+
+/**
+ * Merges per-site authoritative states into a deterministic sorted list (local player first).
+ * Independent sites produce separate sides, while multiple signed-in sites sharing the same
+ * `playerId` merge conflict-free into one shared army side.
  */
 export function mergeSiteStates(
   localState: SiteState,
   remoteStates: ReadonlyMap<string, SiteState>,
 ): SiteState[] {
-  const merged = new Map<string, SiteState>();
-  merged.set(localState.siteId, normalizeSiteStateToBattlefieldOrigin(localState));
+  const bySite = new Map<string, SiteState>();
+  const normLocal = normalizeSiteStateToBattlefieldOrigin(localState);
+  bySite.set(normLocal.siteId, normLocal);
   for (const [siteId, state] of remoteStates.entries()) {
-    if (siteId === localState.siteId) continue;
-    const prev = merged.get(siteId);
+    if (siteId === normLocal.siteId) continue;
+    const prev = bySite.get(siteId);
     if (!prev || state.updatedAt >= prev.updatedAt) {
-      merged.set(siteId, normalizeSiteStateToBattlefieldOrigin(state));
+      bySite.set(siteId, normalizeSiteStateToBattlefieldOrigin(state));
     }
   }
-  return Array.from(merged.values()).sort((a, b) => {
-    if (a.siteId === localState.siteId) return -1;
-    if (b.siteId === localState.siteId) return 1;
-    return a.siteName.localeCompare(b.siteName);
+
+  // Group all connected devices/sites by effective playerId so >1 sites can share 1 player side.
+  const localPlayerKey = getEffectivePlayerId(normLocal);
+  const byPlayer = new Map<string, SiteState[]>();
+  for (const s of bySite.values()) {
+    const pKey = getEffectivePlayerId(s);
+    const arr = byPlayer.get(pKey) ?? [];
+    arr.push(s);
+    byPlayer.set(pKey, arr);
+  }
+
+  const collapsed: SiteState[] = [];
+  for (const [pKey, group] of byPlayer.entries()) {
+    const primary =
+      pKey === localPlayerKey
+        ? normLocal
+        : group.reduce((best, s) => (s.updatedAt > best.updatedAt ? s : best), group[0]);
+    const ordered = [primary, ...group.filter((s) => s.siteId !== primary.siteId)];
+    collapsed.push(collapseSamePlayerSites(primary, ordered));
+  }
+
+  return collapsed.sort((a, b) => {
+    const aLocal = getEffectivePlayerId(a) === localPlayerKey;
+    const bLocal = getEffectivePlayerId(b) === localPlayerKey;
+    if (aLocal && !bLocal) return -1;
+    if (!aLocal && bLocal) return 1;
+    const labelA = a.playerName || a.siteName;
+    const labelB = b.playerName || b.siteName;
+    return labelA.localeCompare(labelB);
   });
 }
 

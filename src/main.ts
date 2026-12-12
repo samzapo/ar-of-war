@@ -19,7 +19,15 @@ import {
 } from './data/modelLibrary';
 import { DebugRuntimeMeta, DebugSessionRecorder } from './debug/debugRecorder';
 import { AppPowerLifecycle } from './device/powerManager';
-import { mergeSiteStates, P2pBattleRoom, parseTurnConfigJson, PeerPresence, PeerRole } from './net/p2pRoom';
+import {
+  getEffectivePlayerId,
+  mergeSiteStates,
+  P2pBattleRoom,
+  parseTurnConfigJson,
+  PeerPresence,
+  PeerRole,
+  syncPlayerSideInventory,
+} from './net/p2pRoom';
 import { DinoV2Matcher } from './pose/dinov2Matcher';
 import { executeLocalizationJob } from './pose/miniLocalizer';
 import {
@@ -88,7 +96,13 @@ import {
   solveBoardPoseFromTags,
 } from './vision/pnpSolver';
 import { PoseTrackerFilter } from './vision/poseFilter';
-import { assessPoseLocalizationQuality, isValidLocalizedSnapshot } from './vision/poseQuality';
+import {
+  assessPoseLocalizationQuality,
+  computeDetectedTagConfidencePct,
+  isValidLocalizedSnapshot,
+  LocalizationQualityResult,
+  LOCKED_FRAME_CONFIDENCE_THRESHOLD,
+} from './vision/poseQuality';
 import { SlamFeatureViz, VisualFeatureSlam } from './vision/visualSlam';
 
 type ActiveTool = 'none' | 'place-unit' | 'place-terrain';
@@ -135,6 +149,21 @@ function generateSiteId(): string {
   const fresh = `site-${Math.random().toString(36).slice(2, 8)}`;
   localStorage.setItem('ar-of-war:site-id', fresh);
   return fresh;
+}
+
+function loadOrCreatePlayerProfile(fallbackSiteId: string): { playerId: string; playerName: string } {
+  let playerId = localStorage.getItem('ar-of-war:player-id')?.trim();
+  if (!playerId) {
+    playerId = `side-${fallbackSiteId.slice(-4).toLowerCase()}`;
+    localStorage.setItem('ar-of-war:player-id', playerId);
+  }
+  const playerName = localStorage.getItem('ar-of-war:player-name')?.trim() || 'Player 1';
+  return { playerId, playerName };
+}
+
+function savePlayerProfile(playerId: string, playerName: string): void {
+  localStorage.setItem('ar-of-war:player-id', playerId);
+  localStorage.setItem('ar-of-war:player-name', playerName);
 }
 
 function getRoomFromHash(): string {
@@ -253,6 +282,10 @@ class ArOfWarApp {
   private localWellLocalizedFrame: LocalizedFrameSnapshot | null = null;
   private readonly remoteLocalizedFrames = new Map<string, LocalizedFrameSnapshot>();
   private prevProcessLuma: Uint8Array | null = null;
+  private prevProcessAtMs = 0;
+  private seekValidStreak = 0;
+  private latestLocQuality: LocalizationQualityResult | null = null;
+  private hasLocalBoardEdits = false;
   private lastLocFrameBroadcastMs = 0;
   private lastValidLivePose: { pose: BoardCameraPose; intrinsics: CameraIntrinsics; atMs: number } | null = null;
   private lastAutoFovCalMs = 0;
@@ -267,10 +300,13 @@ class ArOfWarApp {
     const initialColor = randomFactionColor();
     const initialPreset: BoardPresetId = 'banner-24x48';
     const defaultAssets = createDefaultArmyCatalog(initialColor);
+    const profile = loadOrCreatePlayerProfile(this.siteId);
 
     this.localState = {
       siteId: this.siteId,
       siteName: `Table-${this.siteId.slice(-4).toUpperCase()}`,
+      playerId: profile.playerId,
+      playerName: profile.playerName,
       colorHex: initialColor,
       boardPresetId: initialPreset,
       coordOrigin: 'center',
@@ -384,7 +420,15 @@ class ArOfWarApp {
 
     const saved = await loadLocalSiteState(roomCode);
     if (saved) {
-      this.localState = normalizeSiteStateToBattlefieldOrigin({ ...saved, siteId: this.siteId });
+      const profile = loadOrCreatePlayerProfile(this.siteId);
+      this.localState = normalizeSiteStateToBattlefieldOrigin({
+        ...saved,
+        siteId: this.siteId,
+        playerId: saved.playerId || profile.playerId,
+        playerName: saved.playerName || profile.playerName,
+      });
+      savePlayerProfile(this.localState.playerId || profile.playerId, this.localState.playerName || profile.playerName);
+      this.hasLocalBoardEdits = true;
       const restoredPreset = getBoardPreset(this.localState.boardPresetId);
       this.renderer.setBoardPreset(restoredPreset);
       this.visualSlam.setBoardPreset(restoredPreset);
@@ -392,6 +436,7 @@ class ArOfWarApp {
     } else {
       // Seed an immediate sample skirmish on first visit so the 3D board is rich right away.
       this.loadSampleSkirmish(false);
+      this.hasLocalBoardEdits = false;
     }
 
     this.syncUiFromState();
@@ -596,8 +641,22 @@ class ArOfWarApp {
       }
     });
     el<HTMLButtonElement>('btn-ar-locked').addEventListener('click', () => {
+      if (
+        this.arDisplayMode === 'locked' &&
+        this.activeArViewSource === 'local' &&
+        !this.awaitingFreshLocalFrame &&
+        this.localWellLocalizedFrame
+      ) {
+        this.beginSeekLockedFrame();
+        return;
+      }
       this.arDisplayMode = 'locked';
-      if (!this.localWellLocalizedFrame) this.awaitingFreshLocalFrame = true;
+      this.activeArViewSource = 'local';
+      if (!this.localWellLocalizedFrame) {
+        this.awaitingFreshLocalFrame = true;
+        this.seekValidStreak = 0;
+        void this.ensureLocalCameraForAr();
+      }
       this.updateArViewportDisplay();
     });
     el<HTMLButtonElement>('btn-ar-live').addEventListener('click', () => {
@@ -607,11 +666,20 @@ class ArOfWarApp {
       this.updateArViewportDisplay();
     });
     el<HTMLButtonElement>('btn-ar-recapture').addEventListener('click', () => {
-      this.activeArViewSource = 'local';
-      this.awaitingFreshLocalFrame = true;
-      void this.ensureLocalCameraForAr();
-      this.updateArViewportDisplay();
-      this.toast('Point calmly at AprilTags to capture a fresh well-localized angle.');
+      this.beginSeekLockedFrame();
+    });
+    el<HTMLButtonElement>('btn-ar-lock-action').addEventListener('click', () => {
+      if (this.activeArViewSource !== 'local') {
+        this.activeArViewSource = 'local';
+        void this.ensureLocalCameraForAr();
+        this.updateArViewportDisplay();
+        return;
+      }
+      if (this.arDisplayMode === 'locked' && !this.awaitingFreshLocalFrame && this.localWellLocalizedFrame) {
+        this.beginSeekLockedFrame();
+      } else {
+        this.snapCurrentValidLockedFrame();
+      }
     });
     el<HTMLElement>('badge-build-queue').addEventListener('click', () => this.openModelsTab());
     el<HTMLButtonElement>('badge-update-app').addEventListener('click', () => this.reloadLatestBuild());
@@ -621,6 +689,51 @@ class ArOfWarApp {
     el<HTMLButtonElement>('btn-leave-room').addEventListener('click', () => void this.leaveRoom());
     el<HTMLButtonElement>('btn-copy-link').addEventListener('click', () => void this.copyInviteLink());
 
+    el<HTMLInputElement>('input-player-name').addEventListener('change', (ev) => {
+      const nextName = (ev.target as HTMLInputElement).value.trim() || this.localState.playerName || 'Player 1';
+      this.localState.playerName = nextName;
+      const pid = getEffectivePlayerId(this.localState);
+      savePlayerProfile(pid, nextName);
+      this.hasLocalBoardEdits = true;
+      void this.p2p.updateLocalPresence({ playerId: pid, playerName: nextName });
+      void this.commitLocalState();
+      this.renderPeerList(this.p2p.getPeers());
+    });
+
+    el<HTMLInputElement>('input-player-id').addEventListener('change', (ev) => {
+      const cleanId = (ev.target as HTMLInputElement).value
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9-_]/g, '-')
+        .slice(0, 32);
+      if (!cleanId) {
+        el<HTMLInputElement>('input-player-id').value = getEffectivePlayerId(this.localState);
+        return;
+      }
+      this.localState.playerId = cleanId;
+      savePlayerProfile(cleanId, this.localState.playerName || 'Player 1');
+      this.hasLocalBoardEdits = true;
+      this.adoptMatchingRemoteSiblingStates(cleanId);
+      void this.p2p.updateLocalPresence({ playerId: cleanId, playerName: this.localState.playerName });
+      void this.commitLocalState();
+      this.syncUiFromState();
+      this.renderPeerList(this.p2p.getPeers());
+    });
+
+    el<HTMLButtonElement>('btn-split-player-side').addEventListener('click', () => {
+      const freshSide = `side-${Math.random().toString(36).slice(2, 7)}`;
+      const freshName = `Player ${freshSide.slice(-3).toUpperCase()}`;
+      this.localState.playerId = freshSide;
+      this.localState.playerName = freshName;
+      savePlayerProfile(freshSide, freshName);
+      this.hasLocalBoardEdits = true;
+      void this.p2p.updateLocalPresence({ playerId: freshSide, playerName: freshName });
+      void this.commitLocalState();
+      this.syncUiFromState();
+      this.renderPeerList(this.p2p.getPeers());
+      this.toast(`Created independent player side "${freshName}" (${freshSide}).`);
+    });
+
     el<HTMLInputElement>('input-site-name').addEventListener('change', (ev) => {
       this.localState.siteName = (ev.target as HTMLInputElement).value.trim() || this.localState.siteName;
       void this.p2p.updateLocalPresence({ siteName: this.localState.siteName });
@@ -629,11 +742,13 @@ class ArOfWarApp {
 
     el<HTMLInputElement>('input-site-color').addEventListener('change', (ev) => {
       const color = (ev.target as HTMLInputElement).value;
+      const now = Date.now();
       this.localState.colorHex = color;
-      this.localState.units = this.localState.units.map((u) => ({ ...u, colorHex: color }));
+      this.localState.units = this.localState.units.map((u) => ({ ...u, colorHex: color, updatedAt: now }));
       this.localState.assets = this.localState.assets.map((a) =>
-        a.faction === 'Astartes' ? { ...a, colorHex: color } : a,
+        a.faction === 'Astartes' ? { ...a, colorHex: color, updatedAt: now } : a,
       );
+      this.hasLocalBoardEdits = true;
       void this.p2p.updateLocalPresence({ colorHex: color });
       void this.commitLocalState();
     });
@@ -747,8 +862,13 @@ class ArOfWarApp {
     // Army & Terrain tools.
     el<HTMLButtonElement>('btn-load-sample').addEventListener('click', () => this.loadSampleSkirmish(true));
     el<HTMLButtonElement>('btn-clear-local').addEventListener('click', () => {
+      const now = Date.now();
+      if (!this.localState.tombstones) this.localState.tombstones = {};
+      for (const u of this.localState.units) this.localState.tombstones[u.id] = now;
+      for (const t of this.localState.terrain) this.localState.tombstones[t.id] = now;
       this.localState.units = [];
       this.localState.terrain = [];
+      this.hasLocalBoardEdits = true;
       this.clearSelectedPieces();
       void this.commitLocalState();
       this.syncUiFromState();
@@ -935,6 +1055,52 @@ class ArOfWarApp {
     btn.title = nextLabel;
   }
 
+  private beginSeekLockedFrame(): void {
+    this.arDisplayMode = 'locked';
+    this.activeArViewSource = 'local';
+    this.awaitingFreshLocalFrame = true;
+    this.seekValidStreak = 0;
+    this.prevProcessLuma = null;
+    this.prevProcessAtMs = 0;
+    void this.ensureLocalCameraForAr();
+    this.updateArViewportDisplay();
+  }
+
+  private snapCurrentValidLockedFrame(): void {
+    if (!this.latestInstantPose || !this.latestDetIntrinsics || !this.latestLocQuality) {
+      this.toast('Point at an AprilTag or board features to lock this angle.');
+      return;
+    }
+    if (!this.latestLocQuality.valid && this.latestLocQuality.confidencePct < 30) {
+      this.toast(`Confidence too low (${this.latestLocQuality.confidencePct}%) — steady on AprilTag.`);
+      return;
+    }
+    const snap = this.captureWellLocalizedSnapshot(
+      this.latestInstantPose,
+      this.latestDetIntrinsics,
+      this.latestLocQuality,
+    );
+    this.localWellLocalizedFrame = snap;
+    this.awaitingFreshLocalFrame = false;
+    this.arDisplayMode = 'locked';
+    this.activeArViewSource = 'local';
+    this.seekValidStreak = 0;
+    this.publishLocalizedFrame(snap, true);
+    this.updateArViewportDisplay();
+  }
+
+  private getSnapshotViewportFit(
+    snap: LocalizedFrameSnapshot,
+    vpW: number,
+    vpH: number,
+    isLocal: boolean,
+  ): 'cover' | 'contain' {
+    if (isLocal) return 'cover';
+    const snapPortrait = snap.height > snap.width;
+    const vpPortrait = vpH > vpW;
+    return snapPortrait === vpPortrait ? 'cover' : 'contain';
+  }
+
   private getRecentLocalizedCameraView(nowMs = performance.now()): {
     pose: BoardCameraPose;
     intrinsics: CameraIntrinsics;
@@ -947,13 +1113,15 @@ class ArOfWarApp {
     if (this.activeArViewSource !== 'local') {
       const remoteSnap = this.remoteLocalizedFrames.get(this.activeArViewSource);
       if (remoteSnap) {
-        const mapped = mapVideoIntrinsicsToCoverViewport(remoteSnap.intrinsics, vpW, vpH, 'contain');
+        const fit = this.getSnapshotViewportFit(remoteSnap, vpW, vpH, false);
+        const mapped = mapVideoIntrinsicsToCoverViewport(remoteSnap.intrinsics, vpW, vpH, fit);
         return { pose: remoteSnap.pose, intrinsics: mapped.intrinsics };
       }
     }
 
     if (this.arDisplayMode === 'locked' && !this.awaitingFreshLocalFrame && this.localWellLocalizedFrame) {
-      const mapped = mapVideoIntrinsicsToCoverViewport(this.localWellLocalizedFrame.intrinsics, vpW, vpH, 'contain');
+      const fit = this.getSnapshotViewportFit(this.localWellLocalizedFrame, vpW, vpH, true);
+      const mapped = mapVideoIntrinsicsToCoverViewport(this.localWellLocalizedFrame.intrinsics, vpW, vpH, fit);
       return { pose: this.localWellLocalizedFrame.pose, intrinsics: mapped.intrinsics };
     }
 
@@ -962,7 +1130,8 @@ class ArOfWarApp {
     }
 
     if (this.localWellLocalizedFrame && Date.now() - this.localWellLocalizedFrame.capturedAtMs <= RECENT_MS) {
-      const mapped = mapVideoIntrinsicsToCoverViewport(this.localWellLocalizedFrame.intrinsics, vpW, vpH, 'contain');
+      const fit = this.getSnapshotViewportFit(this.localWellLocalizedFrame, vpW, vpH, true);
+      const mapped = mapVideoIntrinsicsToCoverViewport(this.localWellLocalizedFrame.intrinsics, vpW, vpH, fit);
       return { pose: this.localWellLocalizedFrame.pose, intrinsics: mapped.intrinsics };
     }
 
@@ -1002,7 +1171,7 @@ class ArOfWarApp {
       this.videoEl.classList.remove('active');
       this.locFrameImgEl.classList.remove('active');
       el<HTMLElement>('ar-source-bar').classList.add('hidden');
-      el<HTMLElement>('ar-unlocalized-hint').classList.add('hidden');
+      el<HTMLElement>('ar-lock-hud').classList.add('hidden');
       this.syncArScanCrosshair();
       this.clearTagOverlay();
       this.renderer.setArPerspectiveOwner(null);
@@ -1067,6 +1236,10 @@ class ArOfWarApp {
       this.restoreOrientationFov(this.videoEl.videoWidth, this.videoEl.videoHeight);
       this.syncCameraOpticsUi();
       this.cameraStartedAtMs = performance.now();
+      this.prevProcessLuma = null;
+      this.prevProcessAtMs = 0;
+      this.seekValidStreak = 0;
+      this.latestLocQuality = null;
       this.trackerFilter.reset();
       this.visualSlam.reset();
       this.startDetectionLoop();
@@ -1151,9 +1324,11 @@ class ArOfWarApp {
       const vh = this.videoEl.videoHeight;
       if (vw === 0 || vh === 0) return;
 
-      // Capture at crisp tabletop resolution (896px scan / 800px AR tracking) for reliable tag & SLAM accuracy.
-      const targetW = Math.min(this.scanSession ? 896 : 800, vw);
-      const targetH = Math.round((vh * targetW) / vw);
+      // Cap the long image edge so portrait phones keep high frame rate without slowing AprilTag + KLT.
+      const maxLongEdge = this.scanSession ? 960 : 880;
+      const detScale = Math.min(1, maxLongEdge / Math.max(vw, vh));
+      const targetW = Math.max(240, Math.round(vw * detScale));
+      const targetH = Math.max(180, Math.round(vh * detScale));
       if (this.detCanvas.width !== targetW || this.detCanvas.height !== targetH) {
         this.detCanvas.width = targetW;
         this.detCanvas.height = targetH;
@@ -1162,7 +1337,9 @@ class ArOfWarApp {
       this.detCtx.drawImage(this.videoEl, 0, 0, targetW, targetH);
       const imgData = this.detCtx.getImageData(0, 0, targetW, targetH);
 
-      // Measure frame-to-frame luma change to guard against blurry whip-pan snapshots.
+      const nowMs = performance.now();
+
+      // Measure frame-to-frame luma change normalized by elapsed frame interval so slower mobile CPUs aren't penalized.
       const sampleStride = 16;
       const sampleLen = Math.floor((targetW * targetH) / sampleStride);
       const curLuma = new Uint8Array(sampleLen);
@@ -1171,19 +1348,19 @@ class ArOfWarApp {
         curLuma[i] = (77 * imgData.data[p] + 150 * imgData.data[p + 1] + 29 * imgData.data[p + 2]) >> 8;
       }
       let motionDelta = 0;
-      if (this.prevProcessLuma && this.prevProcessLuma.length === sampleLen) {
+      if (this.prevProcessLuma && this.prevProcessLuma.length === sampleLen && this.prevProcessAtMs > 0) {
         let diff = 0;
         for (let i = 0; i < sampleLen; i++) diff += Math.abs(curLuma[i] - this.prevProcessLuma[i]);
-        motionDelta = diff / sampleLen;
-      } else {
-        motionDelta = 20;
+        const rawDelta = diff / sampleLen;
+        const dtMs = Math.max(30, nowMs - this.prevProcessAtMs);
+        motionDelta = rawDelta * Math.min(1.0, Math.sqrt(110 / dtMs));
       }
       this.prevProcessLuma = curLuma;
+      this.prevProcessAtMs = nowMs;
 
       const tags = detectAprilTags36h11(imgData.data, targetW, targetH);
 
       const preset = getBoardPreset(this.localState.boardPresetId);
-      const nowMs = performance.now();
 
       // If scanning on a 360-degree Scan Coaster (tags #30..#33), automatically switch anchor tags to the coaster!
       let activeTagSpecs = getBoardTrackingTags(preset);
@@ -1268,6 +1445,7 @@ class ArOfWarApp {
         slam.inlierCount,
         motionDelta,
       );
+      this.latestLocQuality = locQuality;
 
       const vp = el<HTMLDivElement>('viewport');
       const mapped = mapVideoIntrinsicsToCoverViewport(detK, vp.clientWidth, vp.clientHeight, 'cover');
@@ -1276,52 +1454,58 @@ class ArOfWarApp {
 
       if (activelyRecordingOp) {
         this.renderer.setArCameraPose(locQuality.valid ? (smoothed ?? instantPose) : smoothed, mapped.intrinsics);
-        el<HTMLElement>('ar-unlocalized-hint').classList.add('hidden');
         if (this.showTagOverlay) {
-          this.drawTagOverlay(tags, slam.trackedFeatures, mapped.scale, mapped.offsetX, mapped.offsetY);
+          this.drawTagOverlay(tags, slam.trackedFeatures, mapped.scale, mapped.offsetX, mapped.offsetY, locQuality);
         }
       } else if (this.activeArViewSource === 'local') {
+        const seekingLock = this.arDisplayMode === 'locked' && (this.awaitingFreshLocalFrame || !this.localWellLocalizedFrame);
         if (locQuality.valid && instantPose) {
           const validPose = smoothed ?? instantPose;
           this.lastValidLivePose = { pose: validPose, intrinsics: mapped.intrinsics, atMs: nowMs };
-          const settleReady = nowMs - this.cameraStartedAtMs >= 400 && motionDelta <= 7.5;
+          this.renderer.setArCameraPose(validPose, mapped.intrinsics);
+          if (this.showTagOverlay) {
+            this.drawTagOverlay(tags, slam.trackedFeatures, mapped.scale, mapped.offsetX, mapped.offsetY, locQuality);
+          }
 
-          if (this.arDisplayMode === 'locked' && (this.awaitingFreshLocalFrame || !this.localWellLocalizedFrame) && settleReady) {
-            const snap = this.captureWellLocalizedSnapshot(instantPose, detK, locQuality);
-            this.localWellLocalizedFrame = snap;
-            this.awaitingFreshLocalFrame = false;
-            this.publishLocalizedFrame(snap, true);
-            this.updateArViewportDisplay();
-          } else if (this.arDisplayMode === 'live') {
-            this.renderer.setArCameraPose(validPose, mapped.intrinsics);
-            el<HTMLElement>('ar-unlocalized-hint').classList.add('hidden');
-            if (this.showTagOverlay) {
-              this.drawTagOverlay(tags, slam.trackedFeatures, mapped.scale, mapped.offsetX, mapped.offsetY);
+          if (seekingLock) {
+            this.seekValidStreak++;
+            const warmReady = nowMs - this.cameraStartedAtMs >= 150;
+            const autoLockReady =
+              locQuality.confidencePct >= LOCKED_FRAME_CONFIDENCE_THRESHOLD ||
+              (locQuality.confidencePct >= 42 && this.seekValidStreak >= 3);
+            if (warmReady && autoLockReady) {
+              const snap = this.captureWellLocalizedSnapshot(instantPose, detK, locQuality);
+              this.localWellLocalizedFrame = snap;
+              this.awaitingFreshLocalFrame = false;
+              this.seekValidStreak = 0;
+              this.publishLocalizedFrame(snap, true);
+              this.updateArViewportDisplay();
             }
-            if (settleReady && nowMs - this.lastLocFrameBroadcastMs >= 2600) {
+          } else if (this.arDisplayMode === 'live') {
+            if (
+              locQuality.confidencePct >= LOCKED_FRAME_CONFIDENCE_THRESHOLD &&
+              nowMs - this.lastLocFrameBroadcastMs >= 2200
+            ) {
               const snap = this.captureWellLocalizedSnapshot(instantPose, detK, locQuality);
               this.localWellLocalizedFrame = snap;
               this.publishLocalizedFrame(snap, false);
             }
           }
         } else {
-          // Only show overlays/live AR when localization is valid — never show disorienting unlocalized frames!
-          if (this.arDisplayMode === 'live') {
-            if (this.lastValidLivePose && nowMs - this.lastValidLivePose.atMs < 450) {
-              this.renderer.setArCameraPose(this.lastValidLivePose.pose, this.lastValidLivePose.intrinsics);
-            } else {
-              this.renderer.setArCameraPose(null, null);
-              el<HTMLElement>('ar-unlocalized-hint').classList.remove('hidden');
-            }
-            this.clearTagOverlay();
-          } else if (this.awaitingFreshLocalFrame || !this.localWellLocalizedFrame) {
+          this.seekValidStreak = 0;
+          if (this.lastValidLivePose && nowMs - this.lastValidLivePose.atMs < 650) {
+            this.renderer.setArCameraPose(this.lastValidLivePose.pose, this.lastValidLivePose.intrinsics);
+          } else {
             this.renderer.setArCameraPose(null, null);
-            el<HTMLElement>('ar-unlocalized-hint').classList.remove('hidden');
-            if (this.showTagOverlay) {
-              this.drawTagOverlay(tags, slam.trackedFeatures, mapped.scale, mapped.offsetX, mapped.offsetY);
-            }
+          }
+          // Always show detected AprilTags & SLAM features while hunting/live so player sees live confidence feedback.
+          if (this.showTagOverlay) {
+            this.drawTagOverlay(tags, slam.trackedFeatures, mapped.scale, mapped.offsetX, mapped.offsetY, locQuality);
+          } else {
+            this.clearTagOverlay();
           }
         }
+        this.updateArLockHud(tags, locQuality, instantPose);
       }
 
       if (this.holdSyncSession?.recording) {
@@ -1521,15 +1705,102 @@ class ArOfWarApp {
     );
   }
 
+  private updateArLockHud(
+    tags: DetectedAprilTag[],
+    locQuality: LocalizationQualityResult | null,
+    instantPose: BoardCameraPose | null,
+  ): void {
+    const hud = el<HTMLElement>('ar-lock-hud');
+    const activelyRecordingOp =
+      this.scanSession !== null || this.holdSyncSession !== null || this.baselineCapturing;
+    if (this.viewMode !== 'ar' || activelyRecordingOp) {
+      hud.classList.add('hidden');
+      return;
+    }
+
+    hud.classList.remove('hidden');
+    const labelEl = el<HTMLElement>('ar-lock-label');
+    const fillEl = el<HTMLElement>('ar-lock-fill');
+    const threshEl = el<HTMLElement>('ar-lock-threshold');
+    const pctEl = el<HTMLElement>('ar-lock-pct');
+    const actionBtn = el<HTMLButtonElement>('btn-ar-lock-action');
+    threshEl.style.left = `${LOCKED_FRAME_CONFIDENCE_THRESHOLD}%`;
+
+    if (this.activeArViewSource !== 'local') {
+      const remoteSnap = this.remoteLocalizedFrames.get(this.activeArViewSource);
+      if (remoteSnap) {
+        const remoteMode =
+          remoteSnap.tagCount > 0 && remoteSnap.slamInliers > 0
+            ? 'tag+slam'
+            : remoteSnap.tagCount > 0
+              ? 'tag-lock'
+              : 'slam';
+        const rq = assessPoseLocalizationQuality(remoteSnap.pose, remoteMode, remoteSnap.slamInliers, 0);
+        hud.dataset.state = 'locked';
+        labelEl.textContent = `${remoteSnap.siteName} · ${remoteSnap.tagCount > 0 ? `${remoteSnap.tagCount} tag${remoteSnap.tagCount === 1 ? '' : 's'}` : 'SLAM'}`;
+        fillEl.style.width = `${rq.confidencePct}%`;
+        pctEl.textContent = `${rq.confidencePct}%`;
+        actionBtn.textContent = 'My View';
+        actionBtn.disabled = false;
+        return;
+      }
+    }
+
+    if (this.arDisplayMode === 'locked' && !this.awaitingFreshLocalFrame && this.localWellLocalizedFrame) {
+      const snap = this.localWellLocalizedFrame;
+      const snapMode =
+        snap.tagCount > 0 && snap.slamInliers > 0
+          ? 'tag+slam'
+          : snap.tagCount > 0
+            ? 'tag-lock'
+            : 'slam';
+      const sq = assessPoseLocalizationQuality(snap.pose, snapMode, snap.slamInliers, 0);
+      hud.dataset.state = 'locked';
+      labelEl.textContent = `Locked · ${snap.tagCount > 0 ? `${snap.tagCount} tag${snap.tagCount === 1 ? '' : 's'}` : 'SLAM'}`;
+      fillEl.style.width = `${sq.confidencePct}%`;
+      pctEl.textContent = `${sq.confidencePct}%`;
+      actionBtn.textContent = 'Relocalize';
+      actionBtn.disabled = false;
+      return;
+    }
+
+    const bestTagMargin = tags.reduce((mx, t) => Math.max(mx, t.decisionMargin), 0);
+    const pct =
+      locQuality && locQuality.confidencePct > 0
+        ? locQuality.confidencePct
+        : tags.length > 0
+          ? Math.min(45, computeDetectedTagConfidencePct(bestTagMargin, 0, false))
+          : 0;
+    const ready = Boolean(locQuality?.valid && pct >= LOCKED_FRAME_CONFIDENCE_THRESHOLD);
+    const building = Boolean(locQuality?.valid || (tags.length > 0 && pct >= 30));
+
+    hud.dataset.state = ready ? 'ready' : building ? 'building' : 'seeking';
+    if (tags.length > 1) {
+      labelEl.textContent = `${tags.length} Tags`;
+    } else if (tags.length === 1) {
+      labelEl.textContent = `Tag #${tags[0].id}`;
+    } else if (locQuality && locQuality.slamInliers > 0) {
+      labelEl.textContent = `SLAM · ${locQuality.slamInliers} pts`;
+    } else {
+      labelEl.textContent = 'Searching Tags';
+    }
+
+    fillEl.style.width = `${pct}%`;
+    pctEl.textContent =
+      pct >= LOCKED_FRAME_CONFIDENCE_THRESHOLD ? `${pct}%` : `${pct}% / ${LOCKED_FRAME_CONFIDENCE_THRESHOLD}%`;
+    actionBtn.textContent = this.arDisplayMode === 'locked' ? 'Lock Now' : 'Lock Frame';
+    actionBtn.disabled = !instantPose || (!locQuality?.valid && pct < 30);
+  }
+
   private updateArViewportDisplay(): void {
     try {
       const sourceBar = el<HTMLElement>('ar-source-bar');
-      const unlocHint = el<HTMLElement>('ar-unlocalized-hint');
+      const lockHud = el<HTMLElement>('ar-lock-hud');
 
       if (this.viewMode !== 'ar') {
         sourceBar.classList.add('hidden');
-        unlocHint.classList.add('hidden');
-        this.locFrameImgEl.classList.remove('active');
+        lockHud.classList.add('hidden');
+        this.locFrameImgEl.classList.remove('active', 'localized-frame-img-contain');
         this.videoEl.classList.remove('active');
         return;
       }
@@ -1546,9 +1817,9 @@ class ArOfWarApp {
       const vpH = Math.max(1, vp.clientHeight);
 
       if (activelyRecordingOp) {
-        this.locFrameImgEl.classList.remove('active');
+        lockHud.classList.add('hidden');
+        this.locFrameImgEl.classList.remove('active', 'localized-frame-img-contain');
         if (this.cameraStream) this.videoEl.classList.add('active');
-        unlocHint.classList.add('hidden');
         this.renderer.setArPerspectiveOwner(null);
         return;
       }
@@ -1556,17 +1827,19 @@ class ArOfWarApp {
       if (this.activeArViewSource !== 'local') {
         const remoteSnap = this.remoteLocalizedFrames.get(this.activeArViewSource);
         if (remoteSnap) {
+          const fit = this.getSnapshotViewportFit(remoteSnap, vpW, vpH, false);
           this.videoEl.classList.remove('active');
           if (this.locFrameImgEl.src !== remoteSnap.jpegDataUrl) {
             this.locFrameImgEl.src = remoteSnap.jpegDataUrl;
           }
+          this.locFrameImgEl.classList.toggle('localized-frame-img-contain', fit === 'contain');
           this.locFrameImgEl.classList.add('active');
-          unlocHint.classList.add('hidden');
           this.clearTagOverlay();
           this.renderer.setArPerspectiveOwner(remoteSnap.siteId);
-          const mapped = mapVideoIntrinsicsToCoverViewport(remoteSnap.intrinsics, vpW, vpH, 'contain');
+          const mapped = mapVideoIntrinsicsToCoverViewport(remoteSnap.intrinsics, vpW, vpH, fit);
           this.renderer.setArCameraPose(remoteSnap.pose, mapped.intrinsics);
           this.setTagBadge(`${remoteSnap.siteName} · ${remoteSnap.qualityLabel}`, 'pill-ok');
+          this.updateArLockHud([], this.latestLocQuality, this.latestInstantPose);
           return;
         }
         this.activeArViewSource = 'local';
@@ -1575,27 +1848,29 @@ class ArOfWarApp {
       this.renderer.setArPerspectiveOwner(null);
       if (this.arDisplayMode === 'locked' && !this.awaitingFreshLocalFrame && this.localWellLocalizedFrame) {
         const snap = this.localWellLocalizedFrame;
+        const fit = this.getSnapshotViewportFit(snap, vpW, vpH, true);
         this.videoEl.classList.remove('active');
         if (this.locFrameImgEl.src !== snap.jpegDataUrl) {
           this.locFrameImgEl.src = snap.jpegDataUrl;
         }
+        this.locFrameImgEl.classList.toggle('localized-frame-img-contain', fit === 'contain');
         this.locFrameImgEl.classList.add('active');
-        unlocHint.classList.add('hidden');
         this.clearTagOverlay();
-        const mapped = mapVideoIntrinsicsToCoverViewport(snap.intrinsics, vpW, vpH, 'contain');
+        const mapped = mapVideoIntrinsicsToCoverViewport(snap.intrinsics, vpW, vpH, fit);
         this.renderer.setArCameraPose(snap.pose, mapped.intrinsics);
         this.setTagBadge(`Locked · ${snap.qualityLabel}`, 'pill-ok');
+        this.updateArLockHud([], this.latestLocQuality, this.latestInstantPose);
         return;
       }
 
-      this.locFrameImgEl.classList.remove('active');
+      this.locFrameImgEl.classList.remove('active', 'localized-frame-img-contain');
       if (this.cameraStream) {
         this.videoEl.classList.add('active');
       }
-      if (!this.lastValidLivePose || performance.now() - this.lastValidLivePose.atMs >= 450) {
+      if (!this.lastValidLivePose || performance.now() - this.lastValidLivePose.atMs >= 650) {
         this.renderer.setArCameraPose(null, null);
-        unlocHint.classList.remove('hidden');
       }
+      this.updateArLockHud([], this.latestLocQuality, this.latestInstantPose);
     } finally {
       this.syncArScanCrosshair();
     }
@@ -1633,58 +1908,120 @@ class ArOfWarApp {
     scale: number,
     offsetX: number,
     offsetY: number,
+    locQuality?: LocalizationQualityResult | null,
   ): void {
-    if (!this.tagCtx) return;
-    this.tagCtx.clearRect(0, 0, this.tagCanvas.width, this.tagCanvas.height);
+    const ctx = this.tagCtx;
+    if (!ctx) return;
+    ctx.clearRect(0, 0, this.tagCanvas.width, this.tagCanvas.height);
 
     // 1. Draw live SLAM visual features (green = 3D triangulated terrain, cyan = board plane).
     for (const f of slamFeatures) {
       if (!f.inlier) continue;
       const x = f.x * scale - offsetX;
       const y = f.y * scale - offsetY;
-      this.tagCtx.fillStyle = f.kind === 'triangulated-3d' ? '#4ade80' : '#38bdf8';
-      this.tagCtx.beginPath();
-      this.tagCtx.arc(x, y, f.kind === 'triangulated-3d' ? 3.2 : 2.3, 0, Math.PI * 2);
-      this.tagCtx.fill();
+      ctx.fillStyle = f.kind === 'triangulated-3d' ? '#4ade80' : '#38bdf8';
+      ctx.beginPath();
+      ctx.arc(x, y, f.kind === 'triangulated-3d' ? 3.2 : 2.3, 0, Math.PI * 2);
+      ctx.fill();
     }
 
-    // 2. Draw oriented tag number + TOP arrow over detected fiducials.
-    this.tagCtx.lineWidth = 2;
-    this.tagCtx.font = 'bold 13px monospace';
+    // 2. Highlight each detected AprilTag with readiness color, confidence arc, threshold notch, and ID badge.
+    const overallPct = locQuality?.confidencePct ?? 0;
+    const thresholdPct = locQuality?.lockThresholdPct ?? LOCKED_FRAME_CONFIDENCE_THRESHOLD;
+    const poseValid = locQuality?.valid ?? false;
+    const tagReproj = locQuality?.reprojErrorPx;
+
+    ctx.font = 'bold 12px monospace';
     for (const tag of tags) {
       const pts = tag.corners.map((pt) => ({
         x: pt.x * scale - offsetX,
         y: pt.y * scale - offsetY,
       }));
-      this.tagCtx.strokeStyle = '#f5b441';
-      this.tagCtx.beginPath();
-      pts.forEach((p, idx) => (idx === 0 ? this.tagCtx!.moveTo(p.x, p.y) : this.tagCtx!.lineTo(p.x, p.y)));
-      this.tagCtx.closePath();
-      this.tagCtx.stroke();
+      const tagPct = computeDetectedTagConfidencePct(tag.decisionMargin, overallPct, poseValid, tagReproj);
+      const ready = poseValid && tagPct >= thresholdPct;
+      const strokeColor = ready ? '#4ade80' : tagPct >= 35 ? '#38bdf8' : '#f5b441';
 
-      // Orientation angle from top edge (corner 0 -> corner 1).
+      // Soft highlight fill inside detected tag polygon.
+      ctx.fillStyle = ready ? 'rgba(74, 222, 128, 0.14)' : 'rgba(56, 189, 248, 0.10)';
+      ctx.beginPath();
+      pts.forEach((p, idx) => (idx === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.lineWidth = ready ? 2.6 : 2;
+      ctx.strokeStyle = strokeColor;
+      ctx.stroke();
+
+      // Bold corner brackets at the 4 corners so detection state reads clearly at a glance.
+      ctx.lineWidth = 3;
+      for (let i = 0; i < 4; i++) {
+        const p = pts[i];
+        const next = pts[(i + 1) % 4];
+        const prev = pts[(i + 3) % 4];
+        ctx.beginPath();
+        ctx.moveTo(p.x + (prev.x - p.x) * 0.24, p.y + (prev.y - p.y) * 0.24);
+        ctx.lineTo(p.x, p.y);
+        ctx.lineTo(p.x + (next.x - p.x) * 0.24, p.y + (next.y - p.y) * 0.24);
+        ctx.stroke();
+      }
+
       const cx = tag.center.x * scale - offsetX;
       const cy = tag.center.y * scale - offsetY;
-      const angle = Math.atan2(pts[1].y - pts[0].y, pts[1].x - pts[0].x);
+      const spanPx = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       const topMidX = (pts[0].x + pts[1].x) * 0.5;
       const topMidY = (pts[0].y + pts[1].y) * 0.5;
 
-      // Highlight top edge arrow.
-      this.tagCtx.strokeStyle = '#4ade80';
-      this.tagCtx.beginPath();
-      this.tagCtx.moveTo(cx, cy);
-      this.tagCtx.lineTo(topMidX, topMidY);
-      this.tagCtx.stroke();
+      // Highlight TOP orientation vector.
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#4ade80';
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(topMidX, topMidY);
+      ctx.stroke();
 
-      this.tagCtx.save();
-      this.tagCtx.translate(cx, cy);
-      this.tagCtx.rotate(angle);
-      this.tagCtx.fillStyle = 'rgba(11, 15, 23, 0.85)';
-      this.tagCtx.fillRect(-24, -12, 48, 22);
-      this.tagCtx.fillStyle = '#f5b441';
-      this.tagCtx.textAlign = 'center';
-      this.tagCtx.fillText(`▲ #${tag.id}`, 0, 3);
-      this.tagCtx.restore();
+      // Confidence ring around tag center with threshold notch at `thresholdPct`.
+      const ringR = Math.max(18, Math.min(34, spanPx * 0.42));
+      const startAngle = -Math.PI * 0.5;
+      const endAngle = startAngle + Math.PI * 2 * (tagPct / 100);
+      const threshAngle = startAngle + Math.PI * 2 * (thresholdPct / 100);
+
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = 'rgba(11, 15, 23, 0.72)';
+      ctx.beginPath();
+      ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = strokeColor;
+      ctx.beginPath();
+      ctx.arc(cx, cy, ringR, startAngle, endAngle);
+      ctx.stroke();
+
+      // White threshold tick mark on ring.
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(threshAngle) * (ringR - 4), cy + Math.sin(threshAngle) * (ringR - 4));
+      ctx.lineTo(cx + Math.cos(threshAngle) * (ringR + 4), cy + Math.sin(threshAngle) * (ringR + 4));
+      ctx.stroke();
+
+      // Crisp upright pill displaying tag ID + confidence %.
+      const badgeLabel = `#${tag.id} · ${tagPct}%`;
+      const minY = Math.min(...pts.map((p) => p.y));
+      const bx = cx;
+      const by = Math.max(18, minY - 12);
+      const bw = Math.max(58, badgeLabel.length * 7.5 + 14);
+      ctx.fillStyle = 'rgba(11, 15, 23, 0.88)';
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.roundRect(bx - bw * 0.5, by - 11, bw, 20, 6);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = strokeColor;
+      ctx.textAlign = 'center';
+      ctx.fillText(badgeLabel, bx, by + 3);
     }
   }
 
@@ -2024,6 +2361,7 @@ class ArOfWarApp {
 
       // Strictly preserve board inventory: never allow localization to add, remove, or swap model types.
       const updatesById = new Map(result.units.map((u) => [u.id, u]));
+      const syncNow = Date.now();
       let relocatedCount = 0;
       this.localState.units = this.localState.units.map((existing) => {
         const updated = updatesById.get(existing.id);
@@ -2040,8 +2378,10 @@ class ArOfWarApp {
           zM: updated.zM,
           yawRad: updated.yawRad,
           confidence: updated.confidence,
+          updatedAt: syncNow,
         };
       });
+      this.hasLocalBoardEdits = true;
 
       const reportedMatched = result.diagnostics.matchedUnits ?? relocatedCount;
       this.debugRecorder.recordEvent(
@@ -2494,6 +2834,7 @@ class ArOfWarApp {
     const target = this.localState.assets.find((a) => a.id === assetId);
     const { removed, orphanedGlbHash } = deleteUnitAsset(this.localState, assetId);
     if (!removed) return;
+    this.hasLocalBoardEdits = true;
     if (this.activePlaceAssetId === assetId) {
       this.activePlaceAssetId = null;
       if (this.activeTool === 'place-unit') this.setTool('none');
@@ -2513,6 +2854,7 @@ class ArOfWarApp {
     const target = this.localState.terrain.find((t) => t.id === terrainId);
     const { removed, orphanedGlbHash } = deleteTerrainPiece(this.localState, terrainId);
     if (!removed) return;
+    this.hasLocalBoardEdits = true;
     this.pruneSelectedPieces();
     if (orphanedGlbHash) {
       await deleteGlbBlob(orphanedGlbHash);
@@ -2550,8 +2892,10 @@ class ArOfWarApp {
       silhouette: 'custom-glb',
       glbHash: hash,
       colorSignature: this.renderer.getGlbColorSignature(hash),
+      updatedAt: Date.now(),
     };
 
+    this.hasLocalBoardEdits = true;
     this.localState.assets.push(newAsset);
     await this.commitLocalState();
     this.syncUiFromState();
@@ -3059,7 +3403,9 @@ class ArOfWarApp {
         silhouette: 'custom-glb',
         glbHash: hash,
         colorSignature: this.renderer.getGlbColorSignature(hash),
+        updatedAt: Date.now(),
       };
+      this.hasLocalBoardEdits = true;
       this.localState.assets.push(newAsset);
       this.localState.units.push({
         id: `${this.siteId}-scanned-${Date.now()}`,
@@ -3079,6 +3425,7 @@ class ArOfWarApp {
         silhouette: 'custom-glb',
         glbHash: hash,
         confidence: 1,
+        updatedAt: Date.now(),
       });
       await this.commitLocalState();
       this.syncUiFromState();
@@ -3118,7 +3465,9 @@ class ArOfWarApp {
         glbHash: hash,
         kind: 'custom-glb',
         supportPlanes: shiftedPlanes,
+        updatedAt: Date.now(),
       };
+      this.hasLocalBoardEdits = true;
       this.localState.terrain.push(piece);
       await this.commitLocalState();
       this.syncUiFromState();
@@ -3352,8 +3701,14 @@ class ArOfWarApp {
         return;
       }
       if (picked.siteId !== this.siteId) {
-        this.toast('Remote peer piece — only pieces placed on this device can be selected or moved.');
-        return;
+        const ownerState = this.remoteStates.get(picked.siteId);
+        const samePlayer =
+          ownerState &&
+          getEffectivePlayerId(ownerState) === getEffectivePlayerId(this.localState);
+        if (!samePlayer) {
+          this.toast('Opponent piece — switch to or join their Side in P2P Room to control shared devices.');
+          return;
+        }
       }
       if (picked.kind === 'unit') {
         const unit = this.localState.units.find((u) => u.id === picked.id);
@@ -3388,8 +3743,9 @@ class ArOfWarApp {
         this.setTool('none');
         return;
       }
+      const placedNow = Date.now();
       const unit: PlacedUnit = {
-        id: `${this.siteId}-u-${Date.now()}`,
+        id: `${this.siteId}-u-${placedNow}`,
         siteId: this.siteId,
         assetId: asset.id,
         label: asset.name,
@@ -3406,7 +3762,9 @@ class ArOfWarApp {
         silhouette: asset.silhouette,
         glbHash: asset.glbHash,
         confidence: 1,
+        updatedAt: placedNow,
       };
+      this.hasLocalBoardEdits = true;
       this.localState.units.push(unit);
       void this.commitLocalState();
       this.scheduleAutoIndex([asset.id]);
@@ -3452,7 +3810,9 @@ class ArOfWarApp {
       const piece: TerrainPiece = {
         ...basePiece,
         supportPlanes: computeProceduralSupportPlanes(basePiece),
+        updatedAt: Date.now(),
       };
+      this.hasLocalBoardEdits = true;
       this.localState.terrain.push(piece);
       void this.commitLocalState();
       this.syncUiFromState();
@@ -3466,9 +3826,62 @@ class ArOfWarApp {
     const sample = buildSampleSkirmish(preset, this.siteId, this.localState.colorHex, this.localState.assets);
     this.localState.terrain = sample.terrain;
     this.localState.units = sample.units;
+    this.hasLocalBoardEdits = notify;
     void this.commitLocalState();
     this.syncUiFromState();
     if (notify) this.toast('Loaded sample Warhammer 40k ruins & squad.');
+  }
+
+  private adoptMatchingRemoteSiblingStates(playerId: string): boolean {
+    let anyChanged = false;
+    for (const remote of this.remoteStates.values()) {
+      if (getEffectivePlayerId(remote) !== playerId) continue;
+      const res = syncPlayerSideInventory(this.localState, remote);
+      if (res.changed) anyChanged = true;
+    }
+    if (anyChanged) {
+      this.hasLocalBoardEdits = true;
+    }
+    return anyChanged;
+  }
+
+  private async linkToPeerPlayerSide(peer: PeerPresence): Promise<void> {
+    const targetPid = peer.playerId?.trim() || peer.siteId;
+    const remoteState = this.remoteStates.get(peer.siteId);
+    const targetPlayerName =
+      peer.playerName?.trim() ||
+      remoteState?.playerName?.trim() ||
+      peer.siteName ||
+      'Player 1';
+    const targetColor = remoteState?.colorHex || peer.colorHex || this.localState.colorHex;
+
+    // If this device never left the initial auto-seeded skirmish, clear starter placeholders so they don't clutter the linked side.
+    if (!this.hasLocalBoardEdits) {
+      this.localState.units = [];
+      this.localState.terrain = [];
+      this.localState.assets = this.localState.assets.filter((a) => Boolean(a.glbHash));
+    }
+
+    this.localState.playerId = targetPid;
+    this.localState.playerName = targetPlayerName;
+    this.localState.colorHex = targetColor;
+    savePlayerProfile(targetPid, targetPlayerName);
+
+    this.adoptMatchingRemoteSiblingStates(targetPid);
+    if (this.localState.assets.length === 0) {
+      this.localState.assets = createDefaultArmyCatalog(targetColor);
+    }
+
+    this.hasLocalBoardEdits = true;
+    await this.p2p.updateLocalPresence({
+      playerId: targetPid,
+      playerName: targetPlayerName,
+      colorHex: targetColor,
+    });
+    await this.commitLocalState();
+    this.syncUiFromState();
+    this.renderPeerList(this.p2p.getPeers());
+    this.toast(`Linked this device to "${targetPlayerName}" (${peer.siteName}'s side)!`);
   }
 
   private async joinCurrentRoom(): Promise<void> {
@@ -3490,6 +3903,8 @@ class ArOfWarApp {
       {
         siteId: this.siteId,
         siteName: this.localState.siteName,
+        playerId: getEffectivePlayerId(this.localState),
+        playerName: this.localState.playerName,
         role: this.peerRole,
         colorHex: this.localState.colorHex,
         webgpu: this.renderer.isWebGpuSupported,
@@ -3533,6 +3948,25 @@ class ArOfWarApp {
   private async handleRemoteSiteState(state: SiteState, peerId: string): Promise<void> {
     const normalized = normalizeSiteStateToBattlefieldOrigin(state);
     this.remoteStates.set(normalized.siteId, normalized);
+
+    const sameSide = getEffectivePlayerId(normalized) === getEffectivePlayerId(this.localState);
+    if (sameSide) {
+      if (!this.hasLocalBoardEdits && (normalized.units.length > 0 || normalized.assets.some((a) => Boolean(a.glbHash)))) {
+        this.localState.units = [];
+        this.localState.terrain = [];
+        this.localState.assets = this.localState.assets.filter((a) => Boolean(a.glbHash));
+      }
+      const syncRes = syncPlayerSideInventory(this.localState, normalized);
+      if (syncRes.changed) {
+        this.hasLocalBoardEdits = true;
+        savePlayerProfile(getEffectivePlayerId(this.localState), this.localState.playerName || 'Player 1');
+        const roomCode = el<HTMLInputElement>('input-room-code').value.trim() || 'sector-40k';
+        await saveLocalSiteState(roomCode, this.localState);
+        this.syncUiFromState();
+        this.scheduleAutoIndex(syncRes.adoptedAssets.map((a) => a.id));
+      }
+    }
+
     this.refreshMergedScene();
     this.renderPeerList(this.p2p.getPeers());
     this.renderModelLibrary();
@@ -3669,6 +4103,8 @@ class ArOfWarApp {
   }
 
   private syncUiFromState(): void {
+    el<HTMLInputElement>('input-player-name').value = this.localState.playerName || 'Player 1';
+    el<HTMLInputElement>('input-player-id').value = getEffectivePlayerId(this.localState);
     el<HTMLInputElement>('input-site-name').value = this.localState.siteName;
     el<HTMLInputElement>('input-site-color').value = this.localState.colorHex;
     el<HTMLSelectElement>('select-board-preset').value = this.localState.boardPresetId;
@@ -3691,12 +4127,15 @@ class ArOfWarApp {
     const remoteCustomAssets: Array<{ siteName: string; colorHex: string; asset: UnitAssetMeta }> = [];
     const remoteTerrains: Array<{ siteName: string; colorHex: string; piece: TerrainPiece }> = [];
     const localGlbHashes = new Set(this.localState.assets.map((a) => a.glbHash).filter(Boolean));
+    const localPlayerId = getEffectivePlayerId(this.localState);
     for (const remote of this.remoteStates.values()) {
       for (const scan of remote.pendingScans ?? []) {
         const entry = { siteName: remote.siteName, colorHex: remote.colorHex, scan };
         if (scan.kind === 'mini') remotePendingMinis.push(entry);
         else remotePendingTerrain.push(entry);
       }
+      // Sibling devices on our own player side sync directly into `localState` above.
+      if (getEffectivePlayerId(remote) === localPlayerId) continue;
       for (const a of remote.assets) {
         if (a.glbHash && !localGlbHashes.has(a.glbHash)) {
           remoteCustomAssets.push({ siteName: remote.siteName, colorHex: remote.colorHex, asset: a });
@@ -3957,8 +4396,10 @@ class ArOfWarApp {
 
   private renderUnitList(): void {
     const list = el<HTMLUListElement>('unit-list');
+    const localPlayerId = getEffectivePlayerId(this.localState);
     const remoteUnits: Array<{ siteName: string; colorHex: string; unit: PlacedUnit }> = [];
     for (const remote of this.remoteStates.values()) {
+      if (getEffectivePlayerId(remote) === localPlayerId) continue;
       for (const u of remote.units) {
         remoteUnits.push({ siteName: remote.siteName, colorHex: remote.colorHex, unit: u });
       }
@@ -4020,12 +4461,16 @@ class ArOfWarApp {
       return;
     }
 
+    const localPlayerId = getEffectivePlayerId(this.localState);
     for (const p of peers) {
       const st = this.remoteStates.get(p.siteId);
-      const roleTag = p.role === 'compute-peer' ? 'GPU Peer' : `${st?.units.length ?? 0} minis`;
+      const peerPlayerId = st ? getEffectivePlayerId(st) : p.playerId?.trim() || p.siteId;
+      const isSamePlayer = peerPlayerId === localPlayerId;
+      const sideLabel = p.playerName || st?.playerName;
+      const roleTag = p.role === 'compute-peer' ? 'GPU Peer' : isSamePlayer ? 'Same Side' : `${st?.units.length ?? 0} minis`;
       const li = document.createElement('li');
       const left = document.createElement('span');
-      left.innerHTML = `<span class="swatch" style="background:${p.colorHex}"></span><strong>${escapeHtml(p.siteName)}</strong>`;
+      left.innerHTML = `<span class="swatch" style="background:${p.colorHex}"></span><strong>${escapeHtml(p.siteName)}</strong>${sideLabel ? ` <small style="color:#94a3b8">(${escapeHtml(sideLabel)})</small>` : ''}`;
       li.appendChild(left);
 
       const right = document.createElement('span');
@@ -4042,8 +4487,17 @@ class ArOfWarApp {
         viewBtn.addEventListener('click', () => void this.viewRemoteLocalizedFrame(p.siteId));
         right.appendChild(viewBtn);
       }
+      if (!isSamePlayer) {
+        const linkBtn = document.createElement('button');
+        linkBtn.className = 'btn btn-secondary';
+        linkBtn.style.padding = '3px 8px';
+        linkBtn.textContent = 'Join Side';
+        linkBtn.title = `Link this device to share ${p.siteName}'s player side and army (>1 sites, 1 player)`;
+        linkBtn.addEventListener('click', () => void this.linkToPeerPlayerSide(p));
+        right.appendChild(linkBtn);
+      }
       const badge = document.createElement('span');
-      badge.className = `pill ${p.role === 'compute-peer' ? 'pill-ok' : 'pill-muted'}`;
+      badge.className = `pill ${isSamePlayer || p.role === 'compute-peer' ? 'pill-ok' : 'pill-muted'}`;
       badge.textContent = roleTag;
       right.appendChild(badge);
       li.appendChild(right);
@@ -4059,8 +4513,19 @@ class ArOfWarApp {
       return;
     }
     const peers = this.p2p.getPeers();
+    const totalSites = peers.length + 1;
+    const playerIds = new Set<string>([getEffectivePlayerId(this.localState)]);
+    for (const p of peers) {
+      const st = this.remoteStates.get(p.siteId);
+      playerIds.add(st ? getEffectivePlayerId(st) : p.playerId?.trim() || p.siteId);
+    }
+    const totalPlayers = playerIds.size;
     const gpuCount = this.p2p.getComputePeers().length;
-    badge.textContent = `${peers.length + 1} Sites${gpuCount > 0 ? ' + GPU' : ''}`;
+    const siteText =
+      totalPlayers < totalSites
+        ? `${totalPlayers}P · ${totalSites} Sites`
+        : `${totalSites} ${totalSites === 1 ? 'Site' : 'Sites'}`;
+    badge.textContent = `${siteText}${gpuCount > 0 ? ' + GPU' : ''}`;
     badge.className = peers.length > 0 ? 'pill pill-ok' : 'pill pill-warn';
   }
 

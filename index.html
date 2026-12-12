@@ -32,38 +32,48 @@
           </svg>
         </div>
 
-        <!-- Top floating HUD -->
-        <header id="top-hud">
-          <div class="hud-left">
-            <span class="brand">AR OF WAR</span>
-            <span id="badge-gpu" class="pill pill-muted">GPU</span>
-            <span id="badge-peers" class="pill pill-muted">Offline</span>
-            <span id="badge-tags" class="pill pill-muted">Orbit View</span>
-            <span id="badge-build-queue" class="pill pill-warn pill-clickable hidden" role="button" title="Tap to view in-progress builds in Models tab">Building...</span>
-            <button id="badge-update-app" class="pill pill-ok pill-clickable hidden" title="A newer build is live — tap to load latest version">Update Live</button>
-            <span id="badge-wake" class="pill pill-muted hidden">Awake</span>
-          </div>
-          <div class="hud-right">
-            <button id="btn-toggle-debug" class="chip" title="Record scan frames, foreground masks, tag corners, poses &amp; GLB for debugging">Debug</button>
-            <button id="btn-export-debug" class="chip chip-debug-export hidden" title="Download captured debug log (.json) to upload for analysis">Export Log</button>
-            <button id="btn-toggle-drawer" class="chip chip-accent" title="Open Controls">Menu</button>
-          </div>
-        </header>
+        <!-- Stacked top HUD (wraps cleanly on narrow screens without overlapping controls) -->
+        <div class="top-overlay-stack">
+          <header id="top-hud">
+            <div class="hud-left">
+              <span class="brand">AR OF WAR</span>
+              <span id="badge-gpu" class="pill pill-muted">GPU</span>
+              <span id="badge-peers" class="pill pill-muted">Offline</span>
+              <span id="badge-tags" class="pill pill-muted">Orbit View</span>
+              <span id="badge-build-queue" class="pill pill-warn pill-clickable hidden" role="button" title="Tap to view in-progress builds in Models tab">Building...</span>
+              <button id="badge-update-app" class="pill pill-ok pill-clickable hidden" title="A newer build is live — tap to load latest version">Update Live</button>
+              <span id="badge-wake" class="pill pill-muted hidden">Awake</span>
+            </div>
+            <div class="hud-right">
+              <button id="btn-toggle-debug" class="chip" title="Record scan frames, foreground masks, tag corners, poses &amp; GLB for debugging">Debug</button>
+              <button id="btn-export-debug" class="chip chip-debug-export hidden" title="Download captured debug log (.json) to upload for analysis">Export Log</button>
+              <button id="btn-toggle-drawer" class="chip chip-accent" title="Open Controls">Menu</button>
+            </div>
+          </header>
 
-        <!-- AR View Mode & Shared Localized Viewpoints bar -->
-        <div id="ar-source-bar" class="ar-source-bar hidden">
-          <div class="ar-source-controls">
-            <button id="btn-ar-locked" class="chip chip-active" title="Show steady still well-localized frame (no realign jitter)">Locked Frame</button>
-            <button id="btn-ar-live" class="chip" title="Show continuous live camera when localization is valid">Live Validated</button>
-            <button id="btn-ar-recapture" class="chip chip-accent" title="Capture a fresh well-localized angle from your camera">New Angle</button>
+          <!-- AR View Mode & Shared Localized Viewpoints bar -->
+          <div id="ar-source-bar" class="ar-source-bar hidden">
+            <div class="ar-source-controls">
+              <button id="btn-ar-locked" class="chip chip-active" title="Show steady still well-localized frame (tap again to relocalize)">Locked Frame</button>
+              <button id="btn-ar-live" class="chip" title="Show continuous live camera when localization is valid">Live Validated</button>
+              <button id="btn-ar-recapture" class="chip chip-accent" title="Capture a fresh well-localized angle from your camera">New Angle</button>
+            </div>
+            <div id="ar-view-sources" class="ar-view-sources"></div>
           </div>
-          <div id="ar-view-sources" class="ar-view-sources"></div>
-        </div>
 
-        <!-- Calm status overlay shown only when no valid localized frame is available yet -->
-        <div id="ar-unlocalized-hint" class="ar-unlocalized-hint hidden">
-          <strong>Waiting for valid localization...</strong>
-          <span>Hold steady facing AprilTags on your board (or select another player's view above).</span>
+          <!-- Compact interactive lock confidence bar (never obstructs the board center) -->
+          <div id="ar-lock-hud" class="ar-lock-hud hidden">
+            <div class="ar-lock-status">
+              <span id="ar-lock-dot" class="ar-lock-dot"></span>
+              <span id="ar-lock-label" class="ar-lock-label">No Tag</span>
+              <div class="ar-lock-meter" title="Confidence vs threshold tick needed to lock frame">
+                <div id="ar-lock-fill" class="ar-lock-fill" style="width: 0%"></div>
+                <div id="ar-lock-threshold" class="ar-lock-threshold" style="left: 55%"></div>
+              </div>
+              <span id="ar-lock-pct" class="ar-lock-pct">0%</span>
+            </div>
+            <button id="btn-ar-lock-action" class="chip chip-accent ar-lock-action">Relocalize</button>
+          </div>
         </div>
 
         <!-- Measurement / Toast banner -->
@@ -250,15 +260,28 @@
             </div>
 
             <div class="card">
-              <h3>This Location / Device Role</h3>
+              <h3>This Device &amp; Player Side</h3>
               <div class="grid-2">
                 <label class="field">
-                  <span>Site Name</span>
-                  <input id="input-site-name" type="text" />
+                  <span>Player / Side Name</span>
+                  <input id="input-player-name" type="text" placeholder="Player 1" />
                 </label>
                 <label class="field">
                   <span>Faction Color</span>
                   <input id="input-site-color" type="color" value="#3b82f6" />
+                </label>
+              </div>
+              <div class="grid-2">
+                <label class="field">
+                  <span>This Device Name</span>
+                  <input id="input-site-name" type="text" />
+                </label>
+                <label class="field">
+                  <span>Side Key (Shared Army)</span>
+                  <div class="row">
+                    <input id="input-player-id" type="text" placeholder="side-id" />
+                    <button id="btn-split-player-side" class="btn btn-secondary" title="Detach into a new separate player side" style="flex:0 0 auto;">New</button>
+                  </div>
                 </label>
               </div>
               <label class="field">

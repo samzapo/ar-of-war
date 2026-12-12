@@ -28,7 +28,7 @@ import {
   encodeBinaryMaskRle,
 } from '../src/debug/debugRecorder';
 import { AppPowerLifecycle } from '../src/device/powerManager';
-import { mergeSiteStates } from '../src/net/p2pRoom';
+import { getEffectivePlayerId, mergeSiteStates, syncPlayerSideInventory } from '../src/net/p2pRoom';
 import {
   BinaryMaskFrame,
   clearTagQuadsFromMask,
@@ -80,8 +80,10 @@ import {
 } from '../src/vision/cameraTuning';
 import {
   assessPoseLocalizationQuality,
+  computeDetectedTagConfidencePct,
   computeOrbitViewFromArPose,
   isValidLocalizedSnapshot,
+  LOCKED_FRAME_CONFIDENCE_THRESHOLD,
 } from '../src/vision/poseQuality';
 import {
   calibrateFovFromMultiTagFrame,
@@ -2915,5 +2917,146 @@ describe('Background scan queue, pure-math support planes, and wake-lock lifecyc
     const cal = calibrateFovFromMultiTagFrame(dets, multiTags, portraitW, portraitH);
     expect(cal).not.toBeNull();
     expect(Math.abs(cal!.fovDeg - 73)).toBeLessThan(1.5);
+  });
+
+  it('computes permissive handheld lock confidence and merges multiple signed-in sites for one player side', () => {
+    const camPose: BoardCameraPose = {
+      ...lookAtBoardPose([0.1, -0.45, 0.5], [0, 0, 0]),
+      reprojErrorPx: 0.45,
+      visibleTagIds: [0],
+    };
+    const phoneHandheld = assessPoseLocalizationQuality(camPose, 'tag+slam', 42, 4.5);
+    expect(phoneHandheld.valid).toBe(true);
+    expect(phoneHandheld.confidencePct).toBeGreaterThanOrEqual(LOCKED_FRAME_CONFIDENCE_THRESHOLD);
+    const tagPct = computeDetectedTagConfidencePct(85, phoneHandheld.confidencePct, phoneHandheld.valid, 0.45);
+    expect(tagPct).toBeGreaterThanOrEqual(LOCKED_FRAME_CONFIDENCE_THRESHOLD);
+
+    // Off-tag moderate SLAM support remains valid when cleanly tracked.
+    const slamOffTag = assessPoseLocalizationQuality({ ...camPose, visibleTagIds: [], reprojErrorPx: 0.9 }, 'slam', 18, 2.0);
+    expect(slamOffTag.valid).toBe(true);
+    expect(slamOffTag.confidencePct).toBeGreaterThan(30);
+
+    // Multi-site single-player: desktop + phone share `playerId` without duplicating units or losing deletions.
+    const preset = getBoardPreset('banner-24x36');
+    const desktop: SiteState = {
+      siteId: 'site-desktop',
+      siteName: 'Desktop Webcam',
+      playerId: 'player-sam',
+      playerName: 'Sam',
+      colorHex: '#a855f7',
+      boardPresetId: preset.id,
+      coordOrigin: 'center',
+      terrain: [],
+      assets: [
+        {
+          id: 'asset-armiger',
+          name: 'Armiger',
+          faction: 'Knights',
+          baseId: 'circle-100',
+          baseRotationDeg: 0,
+          heightM: 0.105,
+          colorHex: '#a855f7',
+          silhouette: 'custom-glb',
+          glbHash: 'hash-armiger',
+          updatedAt: 1000,
+        },
+      ],
+      units: [
+        {
+          id: 'u-armiger-1',
+          siteId: 'site-desktop',
+          assetId: 'asset-armiger',
+          label: 'Armiger',
+          xM: 0.1,
+          yM: 0.1,
+          zM: 0,
+          yawRad: 0,
+          baseId: 'circle-100',
+          heightM: 0.105,
+          colorHex: '#a855f7',
+          silhouette: 'custom-glb',
+          glbHash: 'hash-armiger',
+          confidence: 1,
+          updatedAt: 1000,
+        },
+        {
+          id: 'u-old-marine',
+          siteId: 'site-desktop',
+          assetId: 'asset-armiger',
+          label: 'Removed Marine',
+          xM: -0.1,
+          yM: 0,
+          zM: 0,
+          yawRad: 0,
+          baseId: 'circle-32',
+          heightM: 0.04,
+          colorHex: '#a855f7',
+          silhouette: 'marine',
+          confidence: 1,
+          updatedAt: 900,
+        },
+      ],
+      updatedAt: 1000,
+    };
+
+    const phone: SiteState = {
+      siteId: 'site-phone',
+      siteName: 'Pixel Phone',
+      playerId: 'player-sam',
+      playerName: 'Sam',
+      colorHex: '#a855f7',
+      boardPresetId: 'letter-8.5x11',
+      coordOrigin: 'center',
+      terrain: [],
+      assets: [],
+      units: [
+        {
+          id: 'u-armiger-1',
+          siteId: 'site-phone',
+          assetId: 'asset-armiger',
+          label: 'Armiger',
+          xM: 0.24,
+          yM: 0.18,
+          zM: 0,
+          yawRad: 0.8,
+          baseId: 'circle-100',
+          heightM: 0.105,
+          colorHex: '#a855f7',
+          silhouette: 'custom-glb',
+          glbHash: 'hash-armiger',
+          confidence: 0.94,
+          updatedAt: 2000,
+        },
+      ],
+      tombstones: { 'u-old-marine': 1500 },
+      updatedAt: 2000,
+    };
+
+    const opponent: SiteState = {
+      siteId: 'site-opp',
+      siteName: 'Opponent',
+      colorHex: '#ef4444',
+      boardPresetId: 'banner-24x48',
+      coordOrigin: 'center',
+      terrain: [],
+      assets: [],
+      units: [],
+      updatedAt: 1500,
+    };
+
+    expect(getEffectivePlayerId(desktop)).toBe('player-sam');
+    const merged = mergeSiteStates(desktop, new Map([['site-phone', phone], ['site-opp', opponent]]));
+    // Two sides total (Sam across 2 devices + Opponent), zero duplicate `u-armiger-1`!
+    expect(merged).toHaveLength(2);
+    expect(merged[0].units).toHaveLength(1);
+    expect(merged[0].units[0].id).toBe('u-armiger-1');
+    expect(merged[0].units[0].xM).toBeCloseTo(0.24, 4);
+    expect(merged[0].assets).toHaveLength(1);
+
+    // Syncing remote phone update directly into desktop state adopts newer position & respects tombstone.
+    const syncRes = syncPlayerSideInventory(desktop, phone);
+    expect(syncRes.changed).toBe(true);
+    expect(desktop.units).toHaveLength(1);
+    expect(desktop.units[0].xM).toBeCloseTo(0.24, 4);
   });
 });

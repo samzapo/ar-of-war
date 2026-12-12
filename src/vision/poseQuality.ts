@@ -2,13 +2,63 @@ import { BoardCameraPose, CameraIntrinsics, LocalizedFrameSnapshot } from '../ty
 import { getCameraCenterInBoard } from './pnpSolver';
 import type { SlamTrackingMode } from './visualSlam';
 
+export const LOCKED_FRAME_CONFIDENCE_THRESHOLD = 55;
+
 export interface LocalizationQualityResult {
   valid: boolean;
   reason: string;
   score: number;
+  confidencePct: number;
+  lockThresholdPct: number;
   reprojErrorPx: number;
   tagCount: number;
   slamInliers: number;
+}
+
+/**
+ * Computes a normalized 0..100 localization confidence percentage for live interactive gauges
+ * and tag overlays relative to `LOCKED_FRAME_CONFIDENCE_THRESHOLD`.
+ */
+function computeConfidencePct(
+  tagCount: number,
+  slamMode: SlamTrackingMode,
+  slamInliers: number,
+  reprojErrorPx: number,
+  motionDelta: number,
+  valid: boolean,
+): number {
+  const tagBase =
+    tagCount >= 2 ? 48 : tagCount === 1 ? 36 : slamMode === 'slam' ? 16 : 0;
+  const slamSupport = Math.min(32, Math.max(0, slamInliers) * 0.8);
+  const sharpness = Math.max(0, 20 - Math.max(0, motionDelta) * 1.4);
+  const reprojPenalty = Math.min(30, Math.max(0, reprojErrorPx) * 6.5);
+  let pct = Math.round(Math.max(0, Math.min(100, tagBase + slamSupport + sharpness - reprojPenalty)));
+  if (!valid) {
+    pct = Math.min(pct, LOCKED_FRAME_CONFIDENCE_THRESHOLD - 12);
+  }
+  return pct;
+}
+
+/**
+ * Estimates per-tag visual confidence (0..100%) from detector margin and overall board lock quality
+ * so canvas highlights clearly communicate when a detected AprilTag is ready to trigger a lock.
+ */
+export function computeDetectedTagConfidencePct(
+  decisionMargin: number,
+  overallConfidencePct: number,
+  poseValid: boolean,
+  tagReprojPx?: number,
+): number {
+  const marginScore = Math.max(15, Math.min(92, (Math.max(0, decisionMargin) / 95) * 90));
+  const reprojPenalty =
+    tagReprojPx !== undefined && Number.isFinite(tagReprojPx)
+      ? Math.min(35, Math.max(0, tagReprojPx) * 12)
+      : 0;
+  const blended =
+    poseValid || overallConfidencePct > 0
+      ? 0.65 * overallConfidencePct + 0.35 * marginScore - reprojPenalty * 0.4
+      : marginScore - reprojPenalty;
+  return Math.round(Math.max(8, Math.min(100, blended)));
 }
 
 /**
@@ -21,51 +71,115 @@ export function assessPoseLocalizationQuality(
   slamInliers: number,
   motionDelta = 0,
 ): LocalizationQualityResult {
+  const lockThresholdPct = LOCKED_FRAME_CONFIDENCE_THRESHOLD;
   if (!pose) {
-    return { valid: false, reason: 'no_pose', score: -Infinity, reprojErrorPx: 999, tagCount: 0, slamInliers };
+    return {
+      valid: false,
+      reason: 'no_pose',
+      score: -Infinity,
+      confidencePct: 0,
+      lockThresholdPct,
+      reprojErrorPx: 999,
+      tagCount: 0,
+      slamInliers,
+    };
   }
   const tagCount = pose.visibleTagIds.length;
   const reproj = pose.reprojErrorPx;
   if (!Number.isFinite(reproj)) {
-    return { valid: false, reason: 'invalid_reproj', score: -Infinity, reprojErrorPx: 999, tagCount, slamInliers };
+    return {
+      valid: false,
+      reason: 'invalid_reproj',
+      score: -Infinity,
+      confidencePct: 0,
+      lockThresholdPct,
+      reprojErrorPx: 999,
+      tagCount,
+      slamInliers,
+    };
   }
 
   const camCenter = getCameraCenterInBoard(pose);
   if (!camCenter.every((v) => Number.isFinite(v))) {
-    return { valid: false, reason: 'non_finite_pose', score: -Infinity, reprojErrorPx: reproj, tagCount, slamInliers };
+    return {
+      valid: false,
+      reason: 'non_finite_pose',
+      score: -Infinity,
+      confidencePct: 0,
+      lockThresholdPct,
+      reprojErrorPx: reproj,
+      tagCount,
+      slamInliers,
+    };
   }
 
   // Reject inverted/underground cameras and unphysically distant horizon PnP explosions.
   if (camCenter[2] < 0.12) {
-    return { valid: false, reason: 'camera_too_low', score: -Infinity, reprojErrorPx: reproj, tagCount, slamInliers };
+    return {
+      valid: false,
+      reason: 'camera_too_low',
+      score: -Infinity,
+      confidencePct: 0,
+      lockThresholdPct,
+      reprojErrorPx: reproj,
+      tagCount,
+      slamInliers,
+    };
   }
   const distFromOrigin = Math.hypot(camCenter[0], camCenter[1], camCenter[2]);
   if (distFromOrigin > 4.5) {
-    return { valid: false, reason: 'camera_too_far', score: -Infinity, reprojErrorPx: reproj, tagCount, slamInliers };
+    return {
+      valid: false,
+      reason: 'camera_too_far',
+      score: -Infinity,
+      confidencePct: 0,
+      lockThresholdPct,
+      reprojErrorPx: reproj,
+      tagCount,
+      slamInliers,
+    };
   }
 
   // Camera +Z in board coordinates (R[8]) must point noticeably downward toward the board.
   if (pose.R.length !== 9 || pose.R[8] >= -0.1) {
-    return { valid: false, reason: 'invalid_view_angle', score: -Infinity, reprojErrorPx: reproj, tagCount, slamInliers };
+    return {
+      valid: false,
+      reason: 'invalid_view_angle',
+      score: -Infinity,
+      confidencePct: 0,
+      lockThresholdPct,
+      reprojErrorPx: reproj,
+      tagCount,
+      slamInliers,
+    };
   }
 
   // Skip blurry frames captured mid whip-pan.
   if (motionDelta > 10.5) {
-    return { valid: false, reason: 'motion_blur', score: -Infinity, reprojErrorPx: reproj, tagCount, slamInliers };
+    return {
+      valid: false,
+      reason: 'motion_blur',
+      score: -Infinity,
+      confidencePct: computeConfidencePct(tagCount, slamMode, slamInliers, reproj, motionDelta, false),
+      lockThresholdPct,
+      reprojErrorPx: reproj,
+      tagCount,
+      slamInliers,
+    };
   }
 
   let valid = false;
   let reason = 'ok';
   if (tagCount >= 2) {
-    valid = reproj <= 2.4;
+    valid = reproj <= 2.6;
     if (!valid) reason = 'high_reproj_multitag';
   } else if (tagCount === 1) {
-    const strongSlamSupport = slamMode === 'tag+slam' && slamInliers >= 10 && reproj <= 1.75;
-    const tightSingleTag = reproj <= 1.3;
+    const strongSlamSupport = slamMode === 'tag+slam' && slamInliers >= 6 && reproj <= 2.2;
+    const tightSingleTag = reproj <= 1.65;
     valid = strongSlamSupport || tightSingleTag;
     if (!valid) reason = 'weak_single_tag';
   } else if (slamMode === 'slam') {
-    valid = slamInliers >= 22 && reproj <= 2.0;
+    valid = slamInliers >= 14 && reproj <= 2.4;
     if (!valid) reason = 'weak_slam';
   } else {
     valid = false;
@@ -77,11 +191,14 @@ export function assessPoseLocalizationQuality(
     Math.min(40, slamInliers * 0.5) -
     reproj * 10 -
     motionDelta * 0.5;
+  const confidencePct = computeConfidencePct(tagCount, slamMode, slamInliers, reproj, motionDelta, valid);
 
   return {
     valid,
     reason,
     score,
+    confidencePct,
+    lockThresholdPct,
     reprojErrorPx: reproj,
     tagCount,
     slamInliers,

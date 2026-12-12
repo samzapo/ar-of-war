@@ -282,6 +282,8 @@ export interface TerrainPiece {
   kind: 'ruin-2story' | 'ruin-1story' | 'crater' | 'crate-stack' | 'custom-glb';
   /** Walkable horizontal support surfaces in board frame. */
   supportPlanes: SupportPlane[];
+  /** Optional LWW timestamp for syncing shared-player multi-device edits. */
+  updatedAt?: number;
 }
 
 export interface TemplateViewEmbedding {
@@ -319,6 +321,8 @@ export interface UnitAssetMeta {
   colorSignature?: ColorSignature;
   /** Optional precomputed DINOv2-ViT-S multi-view embeddings for local/desktop pose matching. */
   templates?: TemplateViewEmbedding[];
+  /** Optional LWW timestamp for syncing shared-player multi-device edits. */
+  updatedAt?: number;
 }
 
 export interface PlacedUnit {
@@ -344,6 +348,8 @@ export interface PlacedUnit {
   colorSignature?: ColorSignature;
   /** Localization confidence in [0, 1]. */
   confidence: number;
+  /** Optional LWW timestamp for syncing shared-player multi-device edits. */
+  updatedAt?: number;
 }
 
 export interface PendingScanInfo {
@@ -361,6 +367,10 @@ export interface PendingScanInfo {
 export interface SiteState {
   siteId: string;
   siteName: string;
+  /** Optional logical player/side ID allowing >1 physical devices/sites to share one army side. */
+  playerId?: string;
+  /** Display name for this logical player/side when linked across devices. */
+  playerName?: string;
   colorHex: string;
   boardPresetId: BoardPresetId;
   /**
@@ -374,6 +384,8 @@ export interface SiteState {
   units: PlacedUnit[];
   /** Asset catalog metadata owned by this site (binary .glb blobs transferred on demand). */
   assets: UnitAssetMeta[];
+  /** LWW deletion timestamps (`entityId -> deletedAtMs`) for sibling devices on the same player side. */
+  tombstones?: Record<string, number>;
   /** Optional summary of background 3D scan builds currently queued/computing on this site. */
   pendingScans?: PendingScanInfo[];
   updatedAt: number;

@@ -1,16 +1,24 @@
 import { normalizeBaseRotationDeg, SiteState } from '../types/game';
 
+function recordTombstone(state: SiteState, id: string, atMs: number): void {
+  if (!state.tombstones) state.tombstones = {};
+  state.tombstones[id] = Math.max(state.tombstones[id] ?? 0, atMs);
+}
+
 /** Renames a unit asset in the library and propagates the new label to placed instances of that asset. */
 export function renameUnitAsset(state: SiteState, assetId: string, newName: string): boolean {
   const trimmed = newName.trim();
   if (!trimmed) return false;
   const asset = state.assets.find((a) => a.id === assetId);
   if (!asset) return false;
+  const now = Date.now();
   const oldName = asset.name;
   asset.name = trimmed;
+  asset.updatedAt = now;
   for (const unit of state.units) {
     if (unit.assetId === assetId && (unit.label === oldName || unit.label.startsWith(oldName))) {
       unit.label = trimmed;
+      unit.updatedAt = now;
     }
   }
   return true;
@@ -28,6 +36,7 @@ export function updateUnitAsset(
   const asset = state.assets.find((a) => a.id === assetId);
   if (!asset) return false;
 
+  const now = Date.now();
   const oldName = asset.name;
   if (patch.name !== undefined) {
     const trimmed = patch.name.trim();
@@ -41,6 +50,7 @@ export function updateUnitAsset(
   } else if (asset.baseId === 'none') {
     asset.baseRotationDeg = 0;
   }
+  asset.updatedAt = now;
 
   for (const unit of state.units) {
     if (unit.assetId !== assetId) continue;
@@ -53,6 +63,7 @@ export function updateUnitAsset(
     if (patch.baseRotationDeg !== undefined || asset.baseId === 'none') {
       unit.baseRotationDeg = asset.baseRotationDeg ?? 0;
     }
+    unit.updatedAt = now;
   }
   return true;
 }
@@ -65,8 +76,18 @@ export function deleteUnitAsset(state: SiteState, assetId: string): { removed: b
   const idx = state.assets.findIndex((a) => a.id === assetId);
   if (idx === -1) return { removed: false };
 
+  const now = Date.now();
   const [removed] = state.assets.splice(idx, 1);
-  state.units = state.units.filter((u) => u.assetId !== assetId);
+  recordTombstone(state, removed.id, now);
+  const remainingUnits = [];
+  for (const u of state.units) {
+    if (u.assetId === assetId) {
+      recordTombstone(state, u.id, now);
+    } else {
+      remainingUnits.push(u);
+    }
+  }
+  state.units = remainingUnits;
 
   const hash = removed.glbHash;
   if (hash && !isGlbHashReferenced(state, hash)) {
@@ -82,6 +103,7 @@ export function renameTerrainPiece(state: SiteState, terrainId: string, newName:
   const piece = state.terrain.find((t) => t.id === terrainId);
   if (!piece) return false;
   piece.name = trimmed;
+  piece.updatedAt = Date.now();
   return true;
 }
 
@@ -90,7 +112,14 @@ export function renameTerrainPiece(state: SiteState, terrainId: string, newName:
  */
 export function removePlacedUnit(state: SiteState, unitId: string): boolean {
   const before = state.units.length;
-  state.units = state.units.filter((u) => u.id !== unitId);
+  const now = Date.now();
+  state.units = state.units.filter((u) => {
+    if (u.id === unitId) {
+      recordTombstone(state, u.id, now);
+      return false;
+    }
+    return true;
+  });
   return state.units.length !== before;
 }
 
@@ -114,7 +143,9 @@ export function deleteTerrainPiece(state: SiteState, terrainId: string): { remov
   const idx = state.terrain.findIndex((t) => t.id === terrainId);
   if (idx === -1) return { removed: false };
 
+  const now = Date.now();
   const [removed] = state.terrain.splice(idx, 1);
+  recordTombstone(state, removed.id, now);
   const hash = removed.glbHash;
   if (hash && !isGlbHashReferenced(state, hash)) {
     return { removed: true, orphanedGlbHash: hash };

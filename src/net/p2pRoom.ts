@@ -1,4 +1,5 @@
 import { joinRoom, Room, TurnServerConfig } from 'trystero';
+import { normalizeGlbArrayBuffer } from '../storage/localStore';
 import {
   LocalizationRequest,
   LocalizationResult,
@@ -142,20 +143,21 @@ export class P2pBattleRoom {
     });
 
     // 3. Binary GLB asset request/response over WebRTC DataChannels.
-    const glbAct = room.makeAction<string, ArrayBuffer>('glb-fetch', { kind: 'request' });
+    const glbAct = room.makeAction<string, ArrayBuffer | Uint8Array>('glb-fetch', { kind: 'request' });
     this.requestGlbAction = async (hash, targetPeerId) => {
       try {
-        const buf = await glbAct.request(hash, { target: targetPeerId, timeoutMs: 30000 });
-        if (buf.byteLength === 0) return null;
-        this.callbacks.onGlbReceived(hash, buf, targetPeerId);
-        return buf;
+        const raw = await glbAct.request(hash, { target: targetPeerId, timeoutMs: 30000 });
+        if (!raw || raw.byteLength === 0) return null;
+        const cleanBuf = normalizeGlbArrayBuffer(raw);
+        this.callbacks.onGlbReceived(hash, cleanBuf, targetPeerId);
+        return cleanBuf;
       } catch {
         return null;
       }
     };
     glbAct.onRequest(async (hash) => {
       const blob = await this.callbacks.onGlbRequested(hash);
-      return blob ?? new ArrayBuffer(0);
+      return blob ? normalizeGlbArrayBuffer(blob) : new ArrayBuffer(0);
     });
 
     // 4. Desktop Compute Peer localization RPC (phone sends sweep frames, desktop returns poses).

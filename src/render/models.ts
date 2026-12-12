@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { TAG36H11_BLACK_CELLS, TAG36H11_TOTAL_CELLS } from '../board/apriltag36h11';
 import { computeTagDimensionSegments } from '../board/boardConfig';
+import { normalizeGlbArrayBuffer } from '../storage/localStore';
 import {
   BoardPreset,
   getBaseSpec,
@@ -634,11 +635,12 @@ function addProceduralSilhouette(
  * - Optionally scales to match `targetHeightM` if provided.
  */
 export async function parseGlbToBoardObject(
-  buffer: ArrayBuffer,
+  buffer: ArrayBuffer | ArrayBufferView,
   targetHeightM?: number,
 ): Promise<{ object: THREE.Group; sizeM: [number, number, number]; supportPlanes: SupportPlane[] }> {
+  const cleanBuffer = normalizeGlbArrayBuffer(buffer);
   const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
-    gltfLoader.parse(buffer, '', (res) => resolve(res), reject);
+    gltfLoader.parse(cleanBuffer, '', (res) => resolve(res), reject);
   });
 
   const wrapper = new THREE.Group();

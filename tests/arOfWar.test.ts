@@ -40,6 +40,7 @@ import {
 } from '../src/scan/orbitScanner';
 import { BackgroundScanQueue } from '../src/scan/scanQueue';
 import type { ScanWorkerSuccess } from '../src/scan/scanWorker';
+import { normalizeGlbArrayBuffer } from '../src/storage/localStore';
 import {
   BoardCameraPose,
   buildBaseIdFromConfig,
@@ -2055,5 +2056,34 @@ describe('Background scan queue, pure-math support planes, and wake-lock lifecyc
     expect(resTwo.units[0].xM).toBeCloseTo(0.092, 4);
     expect(resTwo.units[1].xM).toBeCloseTo(1.1, 4);
     expect(resTwo.units[1].yM).toBeCloseTo(0.7, 4);
+  });
+
+  it('normalizes and parses P2P Uint8Array GLB blobs (even with non-zero byteOffset) instead of falling back to placeholders', async () => {
+    const { glbBuffer } = await exportScanToGlb(
+      {
+        positions: new Float32Array([0, 0, 0, 0.03, 0, 0, 0, 0, 0.04]),
+        normals: new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0]),
+        colors: new Float32Array([255, 0, 0, 0, 255, 0, 0, 0, 255]),
+        indices: new Uint32Array([0, 1, 2]),
+        vertexCount: 3,
+        triangleCount: 1,
+        occupiedVoxels: 1,
+        sizeM: [0.03, 0.01, 0.04],
+      },
+      'peer-test-mini',
+    );
+    const srcBytes = new Uint8Array(glbBuffer);
+    // Simulate Trystero returning a Uint8Array view inside a larger backing buffer.
+    const wrapped = new Uint8Array(srcBytes.length + 17);
+    wrapped.set(srcBytes, 17);
+    const peerUint8View = wrapped.subarray(17);
+
+    const normalized = normalizeGlbArrayBuffer(peerUint8View);
+    expect(normalized).toBeInstanceOf(ArrayBuffer);
+    expect(normalized.byteLength).toBe(glbBuffer.byteLength);
+
+    const parsed = await parseGlbToBoardObject(peerUint8View);
+    expect(parsed.sizeM[2]).toBeGreaterThan(0.03);
+    expect(parsed.object.children.length).toBeGreaterThan(0);
   });
 });

@@ -309,13 +309,13 @@ class ArOfWarApp {
 
     const hashes = await listGlbHashes();
     for (const h of hashes) {
-      this.knownGlbHashes.add(h);
       const buf = await loadGlbBlob(h);
       if (buf) {
         try {
           await this.renderer.registerGlbBlob(h, buf);
-        } catch {
-          // Ignore corrupt local blob.
+          this.knownGlbHashes.add(h);
+        } catch (err) {
+          this.log(`Ignoring unreadable local GLB ${h}: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
     }
@@ -2493,7 +2493,7 @@ class ArOfWarApp {
     for (const u of state.units) if (u.glbHash) neededHashes.add(u.glbHash);
 
     for (const hash of neededHashes) {
-      if (!this.knownGlbHashes.has(hash)) {
+      if (!this.knownGlbHashes.has(hash) || !this.renderer.getRegisteredGlb(hash)) {
         this.log(`Fetching missing 3D scan ${hash} P2P from ${state.siteName}...`);
         await this.p2p.fetchGlbFromPeer(hash, peerId);
       }
@@ -2501,6 +2501,33 @@ class ArOfWarApp {
   }
 
   private async importRemoteAssetCopy(remoteAsset: UnitAssetMeta, fromSiteName: string): Promise<void> {
+    if (remoteAsset.glbHash && !this.renderer.getRegisteredGlb(remoteAsset.glbHash)) {
+      const cached = await loadGlbBlob(remoteAsset.glbHash);
+      if (cached) {
+        try {
+          await this.renderer.registerGlbBlob(remoteAsset.glbHash, cached);
+          this.knownGlbHashes.add(remoteAsset.glbHash);
+        } catch {
+          // Re-fetch from peer if cached copy was unreadable.
+        }
+      }
+      if (!this.renderer.getRegisteredGlb(remoteAsset.glbHash)) {
+        const owner = this.p2p.getPeers().find((p) => {
+          const st = this.remoteStates.get(p.siteId);
+          return (
+            st &&
+            (st.assets.some((a) => a.glbHash === remoteAsset.glbHash) ||
+              st.units.some((u) => u.glbHash === remoteAsset.glbHash) ||
+              st.terrain.some((t) => t.glbHash === remoteAsset.glbHash))
+          );
+        });
+        if (owner) {
+          this.toast(`Downloading 3D mesh for "${remoteAsset.name}" from ${fromSiteName}...`);
+          await this.p2p.fetchGlbFromPeer(remoteAsset.glbHash, owner.peerId);
+        }
+      }
+    }
+
     const existing = this.localState.assets.find(
       (a) => (remoteAsset.glbHash && a.glbHash === remoteAsset.glbHash) || a.id === remoteAsset.id,
     );
@@ -2522,10 +2549,24 @@ class ArOfWarApp {
   }
 
   private async handleGlbReceived(hash: string, buf: ArrayBuffer, peerId: string): Promise<void> {
-    this.knownGlbHashes.add(hash);
-    await saveGlbBlob(hash, buf);
-    await this.renderer.registerGlbBlob(hash, buf);
+    try {
+      await saveGlbBlob(hash, buf);
+      await this.renderer.registerGlbBlob(hash, buf);
+      this.knownGlbHashes.add(hash);
+    } catch (err) {
+      this.log(`Failed to register P2P 3D scan ${hash}: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
     this.renderModelLibrary();
+    if (this.viewerTarget) {
+      const activeHash =
+        this.viewerTarget.kind === 'unit'
+          ? this.localState.assets.find((a) => a.id === this.viewerTarget?.id)?.glbHash
+          : this.localState.terrain.find((t) => t.id === this.viewerTarget?.id)?.glbHash;
+      if (activeHash === hash) {
+        this.openModelViewer(this.viewerTarget);
+      }
+    }
     this.log(`Received 3D scan ${hash} (${(buf.byteLength / 1024).toFixed(0)} KB) from ${peerId.slice(0, 8)}.`);
     this.toast(`Synced 3D scan (${(buf.byteLength / 1024).toFixed(0)} KB) from peer!`, 2600);
   }

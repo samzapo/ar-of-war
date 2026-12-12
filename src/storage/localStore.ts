@@ -47,12 +47,21 @@ export async function loadLocalSiteState(roomKey: string): Promise<SiteState | n
   return value;
 }
 
-export async function saveGlbBlob(hash: string, buffer: ArrayBuffer): Promise<void> {
+export function normalizeGlbArrayBuffer(data: ArrayBuffer | ArrayBufferView): ArrayBuffer {
+  if (data instanceof ArrayBuffer) return data;
+  const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
+export async function saveGlbBlob(hash: string, buffer: ArrayBuffer | ArrayBufferView): Promise<void> {
   if (typeof indexedDB === 'undefined') return;
+  const cleanBuf = normalizeGlbArrayBuffer(buffer);
   const db = await openDb();
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction(STORE_BLOBS, 'readwrite');
-    tx.objectStore(STORE_BLOBS).put(buffer, hash);
+    tx.objectStore(STORE_BLOBS).put(cleanBuf, hash);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
@@ -62,14 +71,14 @@ export async function saveGlbBlob(hash: string, buffer: ArrayBuffer): Promise<vo
 export async function loadGlbBlob(hash: string): Promise<ArrayBuffer | null> {
   if (typeof indexedDB === 'undefined') return null;
   const db = await openDb();
-  const value = await new Promise<ArrayBuffer | null>((resolve, reject) => {
+  const value = await new Promise<ArrayBuffer | ArrayBufferView | null>((resolve, reject) => {
     const tx = db.transaction(STORE_BLOBS, 'readonly');
     const req = tx.objectStore(STORE_BLOBS).get(hash);
-    req.onsuccess = () => resolve((req.result as ArrayBuffer | undefined) ?? null);
+    req.onsuccess = () => resolve((req.result as ArrayBuffer | ArrayBufferView | undefined) ?? null);
     req.onerror = () => reject(req.error);
   });
   db.close();
-  return value;
+  return value ? normalizeGlbArrayBuffer(value) : null;
 }
 
 export async function deleteGlbBlob(hash: string): Promise<void> {

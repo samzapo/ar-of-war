@@ -1404,6 +1404,7 @@ export async function executeLocalizationJob(
       assetById,
       dinov2Used ? { matcher, detObs } : undefined,
       [0, preset.matWidthM, 0, preset.matDepthM],
+      req.selectedUnitIds,
     );
 
     return {
@@ -1509,6 +1510,10 @@ export async function executeLocalizationJob(
 /**
  * Matches detected 3D physical clusters 1-to-1 onto already-placed board units and returns
  * relocated copies without ever adding new units, removing existing units, or changing assets.
+ *
+ * When `selectedUnitIds` is non-empty, only those selected units may move; unselected units keep
+ * their positions and reserve any physical cluster detected near their expected footprint so
+ * stationary minis are not stolen by moved/selected units.
  */
 export function relocatePlacedUnits(
   existingUnits: PlacedUnit[],
@@ -1519,10 +1524,41 @@ export function relocatePlacedUnits(
     detObs: ({ cameraAzimuthRad: number; cameraElevationDeg: number; embedding: number[] }[] | null)[];
   },
   boardBoundsM?: [number, number, number, number],
+  selectedUnitIds?: string[],
 ): { units: PlacedUnit[]; matchedCount: number } {
   const out = existingUnits.map((u) => ({ ...u }));
   if (out.length === 0 || detections.length === 0) {
     return { units: out, matchedCount: 0 };
+  }
+
+  const targetFilter = selectedUnitIds && selectedUnitIds.length > 0 ? new Set(selectedUnitIds) : null;
+  const usedUnits = new Set<number>();
+  const usedDets = new Set<number>();
+
+  // Reserve clusters near unselected units first so they act as stationary physical anchors.
+  if (targetFilter) {
+    for (let ui = 0; ui < out.length; ui++) {
+      if (targetFilter.has(out[ui].id)) continue;
+      usedUnits.add(ui);
+      const u = out[ui];
+      const footprint = getEffectiveFootprintM(u);
+      const claimRadiusM = Math.max(0.055, footprint.nominalDiamM * 0.75 + 0.03);
+      let bestDi = -1;
+      let bestDist = Infinity;
+      for (let di = 0; di < detections.length; di++) {
+        if (usedDets.has(di)) continue;
+        const det = detections[di];
+        if (Math.abs(det.zM - u.zM) > 0.04) continue;
+        const d = Math.hypot(det.xM - u.xM, det.yM - u.yM);
+        if (d <= claimRadiusM && d < bestDist) {
+          bestDist = d;
+          bestDi = di;
+        }
+      }
+      if (bestDi >= 0) {
+        usedDets.add(bestDi);
+      }
+    }
   }
 
   const pairs: Array<{
@@ -1534,12 +1570,14 @@ export function relocatePlacedUnits(
     confidence: number;
   }> = [];
   for (let ui = 0; ui < out.length; ui++) {
+    if (usedUnits.has(ui)) continue;
     const unit = out[ui];
     const footprint = getEffectiveFootprintM(unit);
     const asset = assetById.get(unit.assetId);
     const modelColorSig = asset?.colorSignature ?? unit.colorSignature;
 
     for (let di = 0; di < detections.length; di++) {
+      if (usedDets.has(di)) continue;
       const det = detections[di];
       const sizeErr =
         Math.abs(footprint.nominalDiamM - det.estimatedDiameterM) * 1.8 +
@@ -1588,8 +1626,6 @@ export function relocatePlacedUnits(
   }
 
   pairs.sort((a, b) => b.score - a.score);
-  const usedUnits = new Set<number>();
-  const usedDets = new Set<number>();
   let matchedCount = 0;
 
   for (const pair of pairs) {

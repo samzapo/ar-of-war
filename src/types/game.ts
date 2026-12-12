@@ -422,6 +422,8 @@ export interface LocalizationRequest {
   candidateAssets: UnitAssetMeta[];
   /** Existing placed units on the board whose poses should be updated in-place (no add/remove). */
   existingUnits?: PlacedUnit[];
+  /** When non-empty, only relocate these unit IDs while treating other existingUnits as stationary anchors. */
+  selectedUnitIds?: string[];
   /** Whether to run DINOv2-ViT-S WebGPU feature matching on detected crops. */
   useDinov2: boolean;
 }

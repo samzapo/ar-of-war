@@ -68,7 +68,7 @@ import {
 import { PoseTrackerFilter } from './vision/poseFilter';
 import { SlamFeatureViz, VisualFeatureSlam } from './vision/visualSlam';
 
-type ActiveTool = 'none' | 'select' | 'measure' | 'place-unit' | 'place-terrain';
+type ActiveTool = 'none' | 'place-unit' | 'place-terrain';
 type OrbitScanPhase = 'ready' | 'capturing' | 'awaiting-swap';
 
 const APP_BUILD_ID = typeof __APP_BUILD_ID__ !== 'undefined' ? __APP_BUILD_ID__ : 'dev';
@@ -169,7 +169,8 @@ class ArOfWarApp {
   private p2p: P2pBattleRoom;
 
   private viewerTarget: { kind: 'unit'; id: string } | { kind: 'terrain'; id: string } | null = null;
-  private selectedPiece: { kind: 'unit' | 'terrain'; id: string; siteId: string; label: string; assetId?: string } | null = null;
+  private selectedPieces: Array<{ kind: 'unit' | 'terrain'; id: string; siteId: string; label: string; assetId?: string }> = [];
+  private activePlaceAssetId: string | null = null;
   private pointerDownPt: { x: number; y: number } | null = null;
   private readonly failedScanNotices: Array<{ jobId: string; name: string; kind: ScanTargetKind; message: string; timestampMs: number }> = [];
   private readonly scanJobKindById = new Map<string, ScanTargetKind>();
@@ -187,7 +188,6 @@ class ArOfWarApp {
   private viewMode: ViewMode = 'orbit';
   private peerRole: PeerRole = 'player';
   private activeTool: ActiveTool = 'none';
-  private measurePointA: [number, number, number] | null = null;
   private verticalFovDeg = 60;
   private showTagOverlay = true;
   private cameraStream: MediaStream | null = null;
@@ -539,9 +539,9 @@ class ArOfWarApp {
       this.toast(`Switched board layout to ${preset.name}`);
     });
 
-    const openPrint = () => openPrintableCalibrationSheet(getBoardPreset(this.localState.boardPresetId));
-    el<HTMLButtonElement>('btn-print-sheet').addEventListener('click', openPrint);
-    el<HTMLButtonElement>('btn-quick-print').addEventListener('click', openPrint);
+    el<HTMLButtonElement>('btn-print-sheet').addEventListener('click', () => {
+      openPrintableCalibrationSheet(getBoardPreset(this.localState.boardPresetId));
+    });
 
     // AR camera & occlusion settings.
     el<HTMLSelectElement>('select-local-style').addEventListener('change', (ev) => {
@@ -580,7 +580,7 @@ class ArOfWarApp {
     el<HTMLButtonElement>('btn-clear-local').addEventListener('click', () => {
       this.localState.units = [];
       this.localState.terrain = [];
-      this.clearSelectedPiece();
+      this.clearSelectedPieces();
       void this.commitLocalState();
       this.syncUiFromState();
       this.toast('Cleared board units and terrain.');
@@ -611,11 +611,6 @@ class ArOfWarApp {
       openPrintableScanCoaster(this.scanSession?.kind ?? 'mini');
     });
     el<HTMLButtonElement>('btn-scan-cancel').addEventListener('click', () => void this.closeOrbitScanner());
-
-    el<HTMLButtonElement>('btn-view-active-asset').addEventListener('click', () => {
-      const id = el<HTMLSelectElement>('select-active-asset').value;
-      if (id) this.openModelViewer({ kind: 'unit', id });
-    });
 
     // New-model optional base configuration (None / Circle radius mm / Ellipse L x W mm).
     document.querySelectorAll<HTMLButtonElement>('#new-base-shape-group .seg-btn').forEach((btn) => {
@@ -668,28 +663,27 @@ class ArOfWarApp {
     el<HTMLButtonElement>('btn-viewer-download').addEventListener('click', () => void this.handleViewerDownload());
     el<HTMLButtonElement>('btn-viewer-delete').addEventListener('click', () => void this.handleViewerDelete());
 
-    // Bottom quick tools.
-    el<HTMLButtonElement>('btn-tool-measure').addEventListener('click', () => this.toggleTool('measure'));
-    el<HTMLButtonElement>('btn-tool-place').addEventListener('click', () => this.toggleTool('place-unit'));
-    el<HTMLButtonElement>('btn-tool-select').addEventListener('click', () => this.toggleTool('select'));
+    // Placement banner & Terrain placement control.
     el<HTMLButtonElement>('btn-tool-terrain').addEventListener('click', () => {
-      this.toggleTool('place-terrain');
+      this.setTool('place-terrain');
       drawer.classList.remove('drawer-open');
+      this.syncDrawerCameraPause(false);
     });
+    el<HTMLButtonElement>('btn-tool-done').addEventListener('click', () => this.setTool('none'));
 
-    // Selected board piece action bar + desktop Delete/Escape shortcuts.
+    // Selected board piece(s) action bar + desktop Delete/Escape shortcuts.
     el<HTMLButtonElement>('btn-selected-edit').addEventListener('click', () => this.editSelectedPiece());
-    el<HTMLButtonElement>('btn-selected-remove').addEventListener('click', () => void this.removeSelectedPiece());
-    el<HTMLButtonElement>('btn-selected-clear').addEventListener('click', () => this.clearSelectedPiece());
+    el<HTMLButtonElement>('btn-selected-remove').addEventListener('click', () => void this.removeSelectedPieces());
+    el<HTMLButtonElement>('btn-selected-clear').addEventListener('click', () => this.clearSelectedPieces());
     window.addEventListener('keydown', (ev) => {
       const tag = (document.activeElement?.tagName ?? '').toUpperCase();
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if ((ev.key === 'Delete' || ev.key === 'Backspace') && this.selectedPiece) {
+      if ((ev.key === 'Delete' || ev.key === 'Backspace') && this.selectedPieces.length > 0) {
         ev.preventDefault();
-        void this.removeSelectedPiece();
-      } else if (ev.key === 'Escape' && (this.selectedPiece || this.activeTool !== 'none')) {
-        this.clearSelectedPiece();
-        if (this.activeTool !== 'none') this.toggleTool('none');
+        void this.removeSelectedPieces();
+      } else if (ev.key === 'Escape' && (this.selectedPieces.length > 0 || this.activeTool !== 'none')) {
+        this.clearSelectedPieces();
+        if (this.activeTool !== 'none') this.setTool('none');
       }
     });
 
@@ -1049,12 +1043,17 @@ class ArOfWarApp {
 
   private async captureBaselineFrames(): Promise<void> {
     if (this.viewMode !== 'ar') {
-      this.toast('Switch to Live AR and point at your empty terrain first.');
-      return;
+      const ok = await this.setViewMode('ar');
+      if (!ok) return;
+      el<HTMLElement>('drawer').classList.remove('drawer-open');
+      this.syncDrawerCameraPause(false);
+      await new Promise((r) => setTimeout(r, 400));
+    } else {
+      el<HTMLElement>('drawer').classList.remove('drawer-open');
     }
     const frames = await this.recordCalibratedSweep(6, 1500, 'Capturing static terrain baseline');
     if (frames.length === 0) {
-      this.toast('No locked AprilTag frames captured — keep at least 1 mat tag in view.');
+      this.toast('Point at empty table + Tag #0, then tap Capture Baseline again.');
       return;
     }
     this.baselineFrames.push(...frames);
@@ -1064,28 +1063,31 @@ class ArOfWarApp {
       totalBaseline: this.baselineFrames.length,
     });
     this.log(`Stored ${frames.length} empty-terrain baseline keyframes (total: ${this.baselineFrames.length}).`);
-    this.toast(`Baseline saved (${this.baselineFrames.length} views). Deploy minis, then tap 2. Locate / Sync!`);
+    this.toast(`Baseline saved (${this.baselineFrames.length} views). Deploy minis and tap Sync!`);
   }
 
   private async runSyncSweep(): Promise<void> {
     if (this.sweeping) return;
     if (this.viewMode !== 'ar') {
-      this.toast('Switch to Live AR to sweep physical minis, or use Place Unit in Table View.');
+      this.toast('Switch to Live AR to locate & sync physical minis.');
       return;
     }
     if (this.localState.units.length === 0) {
-      this.toast('No models placed on the board yet — scan or place a model first (Locate / Sync does not add/remove models).', 4800);
+      this.toast('No models placed on the board yet — open Models and tap Place first.', 4200);
       return;
     }
 
+    const syncBtn = el<HTMLButtonElement>('btn-sync-sweep');
+    syncBtn.classList.add('is-syncing');
+    syncBtn.disabled = true;
     this.sweeping = true;
     try {
-      const sweepFrames = await this.recordCalibratedSweep(7, 1900, 'Scanning tabletop minis');
+      const sweepFrames = await this.recordCalibratedSweep(7, 1900);
       if (sweepFrames.length < 2) {
         this.debugRecorder.recordEvent('sync_sweep_failed', `Insufficient locked sweep frames (${sweepFrames.length})`, {
           capturedFrames: sweepFrames.length,
         });
-        this.toast('Need at least 2 tag/SLAM-locked frames during sweep. Keep Tag #0 in view and pan gently.');
+        this.toast('Need at least 2 tag/SLAM-locked frames — keep Tag #0 in view.');
         return;
       }
 
@@ -1105,6 +1107,7 @@ class ArOfWarApp {
         const sig = this.renderer.getGlbColorSignature(u.glbHash);
         return sig ? { ...u, colorSignature: sig } : { ...u };
       });
+      const selectedUnitIds = this.selectedPieces.filter((p) => p.kind === 'unit').map((p) => p.id);
       const req: LocalizationRequest = {
         jobId: `job-${Date.now()}`,
         siteId: this.siteId,
@@ -1114,6 +1117,7 @@ class ArOfWarApp {
         sweepFrames,
         candidateAssets,
         existingUnits: existingSnapshot,
+        selectedUnitIds: selectedUnitIds.length > 0 ? selectedUnitIds : undefined,
         useDinov2: el<HTMLInputElement>('chk-use-dinov2').checked,
       };
 
@@ -1123,11 +1127,9 @@ class ArOfWarApp {
 
       if (targetPref === 'auto' && computePeers.length > 0) {
         const peer = computePeers[0];
-        this.toast(`Offloading ${sweepFrames.length} frames to Desktop Compute Peer (${peer.siteName})...`);
         this.log(`Sending localization job ${req.jobId} -> Desktop Compute Peer ${peer.siteName}`);
         result = await this.p2p.runRemoteCompute(req, peer.peerId);
       } else {
-        this.toast(`Locating ${existingSnapshot.length} placed model${existingSnapshot.length === 1 ? '' : 's'} across ${sweepFrames.length} views...`);
         result = await executeLocalizationJob(
           req,
           this.dinoMatcher,
@@ -1168,6 +1170,7 @@ class ArOfWarApp {
           foregroundPixelsAvg: result.diagnostics.foregroundPixelsAvg,
           clustersFound: result.diagnostics.clustersFound,
           matchedUnits: reportedMatched,
+          selectedUnitCount: selectedUnitIds.length,
           dinov2Used: result.diagnostics.dinov2Used,
           searchBoundsM: result.diagnostics.searchBoundsM,
           baselineMatchedFrames: result.diagnostics.baselineMatchedFrames,
@@ -1183,31 +1186,31 @@ class ArOfWarApp {
         );
         const hint =
           result.diagnostics.foregroundPixelsAvg < 80
-            ? 'Low foreground pixels — tap 1. Baseline over empty table first or move closer.'
-            : 'Pan slightly around the minis (~15-30 deg) while keeping them in view.';
-        this.toast(`0 placed models relocated (avg ${result.diagnostics.foregroundPixelsAvg} fg px). ${hint}`, 5200);
+            ? 'Low foreground pixels — capture Baseline in Terrain menu or move closer.'
+            : 'Pan slightly around the minis while keeping them in view.';
+        this.toast(`0 models matched (avg ${result.diagnostics.foregroundPixelsAvg} fg px). ${hint}`, 4600);
         return;
       }
 
-      this.clearSelectedPiece();
       await this.commitLocalState();
       this.syncUiFromState();
       this.log(
         `Relocated ${reportedMatched}/${this.localState.units.length} placed unit(s) via ${result.computeBackend} in ${result.elapsedMs}ms (DINOv2: ${result.diagnostics.dinov2Used}).`,
       );
-      this.toast(`Updated position for ${reportedMatched} placed model${reportedMatched === 1 ? '' : 's'} in ${result.elapsedMs}ms!`);
     } catch (err) {
       this.log(`[Sync Error] ${err instanceof Error ? err.message : String(err)}`);
       this.toast(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       this.sweeping = false;
+      syncBtn.classList.remove('is-syncing');
+      syncBtn.disabled = false;
     }
   }
 
   private async recordCalibratedSweep(
     targetCount: number,
     durationMs: number,
-    label: string,
+    label?: string,
   ): Promise<SweepKeyframe[]> {
     const frames: SweepKeyframe[] = [];
     const minSpacingMs = Math.max(150, Math.floor(durationMs / targetCount));
@@ -1232,7 +1235,9 @@ class ArOfWarApp {
           },
           jpegDataUrl: this.detCanvas.toDataURL('image/jpeg', 0.8),
         });
-        this.toast(`${label} (${frames.length}/${targetCount}) — pan phone gently around minis...`);
+        if (label) {
+          this.toast(`${label} (${frames.length}/${targetCount})...`);
+        }
       }
       await new Promise((r) => setTimeout(r, 75));
     }
@@ -1576,9 +1581,11 @@ class ArOfWarApp {
     const target = this.localState.assets.find((a) => a.id === assetId);
     const { removed, orphanedGlbHash } = deleteUnitAsset(this.localState, assetId);
     if (!removed) return;
-    if (this.selectedPiece?.kind === 'unit' && !this.localState.units.some((u) => u.id === this.selectedPiece?.id)) {
-      this.clearSelectedPiece();
+    if (this.activePlaceAssetId === assetId) {
+      this.activePlaceAssetId = null;
+      if (this.activeTool === 'place-unit') this.setTool('none');
     }
+    this.pruneSelectedPieces();
     if (orphanedGlbHash) {
       await deleteGlbBlob(orphanedGlbHash);
       this.knownGlbHashes.delete(orphanedGlbHash);
@@ -1593,9 +1600,7 @@ class ArOfWarApp {
     const target = this.localState.terrain.find((t) => t.id === terrainId);
     const { removed, orphanedGlbHash } = deleteTerrainPiece(this.localState, terrainId);
     if (!removed) return;
-    if (this.selectedPiece?.kind === 'terrain' && this.selectedPiece.id === terrainId) {
-      this.clearSelectedPiece();
-    }
+    this.pruneSelectedPieces();
     if (orphanedGlbHash) {
       await deleteGlbBlob(orphanedGlbHash);
       this.knownGlbHashes.delete(orphanedGlbHash);
@@ -1637,10 +1642,10 @@ class ArOfWarApp {
     this.localState.assets.push(newAsset);
     await this.commitLocalState();
     this.syncUiFromState();
-    el<HTMLSelectElement>('select-active-asset').value = newAsset.id;
+    this.activePlaceAssetId = newAsset.id;
     this.scheduleAutoIndex([newAsset.id]);
     this.log(`Imported mini GLB "${file.name}" (${formatBaseSummary(baseId, baseRotationDeg)}, height ${(heightM * 1000).toFixed(0)} mm).`);
-    this.toast(`Imported ${cleanName}! Tap "Edit" to tweak base, "Place Unit" in Table view, or "2. Locate / Sync" in Live AR.`);
+    this.toast(`Imported ${cleanName}! Tap "Place" on it in Models or "Edit" to tweak its base.`);
   }
 
   private async importTerrainGlb(file: File): Promise<void> {
@@ -1689,7 +1694,7 @@ class ArOfWarApp {
 
   private async openOrbitScanner(kind: ScanTargetKind): Promise<void> {
     this.resumeArAfterDrawer = false;
-    this.clearSelectedPiece();
+    this.clearSelectedPieces();
     this.scanQueue.warmup();
     if (this.viewMode !== 'ar') {
       const ok = await this.setViewMode('ar');
@@ -2163,7 +2168,7 @@ class ArOfWarApp {
       });
       await this.commitLocalState();
       this.syncUiFromState();
-      el<HTMLSelectElement>('select-active-asset').value = newAsset.id;
+      this.activePlaceAssetId = newAsset.id;
       this.scheduleAutoIndex([newAsset.id]);
 
       this.log(
@@ -2214,31 +2219,32 @@ class ArOfWarApp {
     }
   }
 
-  private toggleTool(tool: ActiveTool): void {
-    this.activeTool = this.activeTool === tool ? 'none' : tool;
-    this.measurePointA = null;
-    if (this.activeTool !== 'measure') {
-      this.renderer.clearMeasure();
-    }
-    if (this.activeTool === 'measure' || this.activeTool === 'place-unit' || this.activeTool === 'place-terrain') {
-      this.clearSelectedPiece();
+  private setTool(tool: ActiveTool): void {
+    this.activeTool = tool;
+    if (this.activeTool === 'place-unit' || this.activeTool === 'place-terrain') {
+      this.clearSelectedPieces();
     }
 
-    el<HTMLButtonElement>('btn-tool-measure').classList.toggle('action-active', this.activeTool === 'measure');
-    el<HTMLButtonElement>('btn-tool-place').classList.toggle('action-active', this.activeTool === 'place-unit');
-    el<HTMLButtonElement>('btn-tool-select').classList.toggle('action-active', this.activeTool === 'select');
-
-    if (this.activeTool === 'measure') {
-      this.toast('Measure / LoS: Tap start point (unit or board), then tap target.');
-    } else if (this.activeTool === 'place-unit') {
-      this.toast('Place Unit: Tap mat or 2nd-story ruin floor to deploy selected model.');
+    const banner = el<HTMLDivElement>('tool-banner');
+    const bannerLabel = el<HTMLElement>('tool-banner-label');
+    if (this.activeTool === 'place-unit') {
+      const asset = this.localState.assets.find((a) => a.id === this.activePlaceAssetId) ?? this.localState.assets[0];
+      bannerLabel.textContent = `Place: ${asset?.name ?? 'Unit'} · Tap board`;
+      banner.classList.remove('hidden');
     } else if (this.activeTool === 'place-terrain') {
-      this.toast('Place Terrain: Tap anywhere on the mat to drop static terrain.');
-    } else if (this.activeTool === 'select') {
-      this.toast('Select / Remove: Tap any placed unit or terrain piece on the board, then tap Remove.');
+      bannerLabel.textContent = 'Place Terrain · Tap board';
+      banner.classList.remove('hidden');
     } else {
+      banner.classList.add('hidden');
       this.hideToast();
     }
+  }
+
+  private startPlaceUnit(assetId: string): void {
+    this.activePlaceAssetId = assetId;
+    this.setTool('place-unit');
+    el<HTMLElement>('drawer').classList.remove('drawer-open');
+    this.syncDrawerCameraPause(false);
   }
 
   private openModelsTab(): void {
@@ -2282,58 +2288,121 @@ class ArOfWarApp {
     window.location.replace(nextUrl.toString());
   }
 
-  private selectBoardPiece(piece: { kind: 'unit' | 'terrain'; id: string; siteId: string; label: string; assetId?: string }): void {
-    this.selectedPiece = piece;
-    this.renderer.setSelectedPiece({ kind: piece.kind, id: piece.id });
-    el<HTMLElement>('selection-label').textContent =
-      `${piece.kind === 'unit' ? 'Unit' : 'Terrain'}: ${piece.label}`;
-    const editBtn = el<HTMLButtonElement>('btn-selected-edit');
-    editBtn.classList.toggle(
-      'hidden',
-      piece.kind === 'unit' && (!piece.assetId || !this.localState.assets.some((a) => a.id === piece.assetId)),
-    );
-    el<HTMLElement>('selection-bar').classList.remove('hidden');
+  private syncSelectionUi(): void {
+    this.renderer.setSelectedPieces(this.selectedPieces.map((p) => ({ kind: p.kind, id: p.id })));
+    const bar = el<HTMLElement>('selection-bar');
+    const syncBadge = el<HTMLElement>('sync-fab-count');
+    const selectedUnitCount = this.selectedPieces.filter((p) => p.kind === 'unit').length;
+    if (selectedUnitCount > 0) {
+      syncBadge.textContent = String(selectedUnitCount);
+      syncBadge.classList.remove('hidden');
+    } else {
+      syncBadge.classList.add('hidden');
+    }
+
+    if (this.selectedPieces.length === 0) {
+      bar.classList.add('hidden');
+      return;
+    }
+
+    if (this.selectedPieces.length === 1) {
+      const single = this.selectedPieces[0];
+      el<HTMLElement>('selection-label').textContent = `${single.kind === 'unit' ? 'Unit' : 'Terrain'}: ${single.label}`;
+      const editBtn = el<HTMLButtonElement>('btn-selected-edit');
+      editBtn.classList.toggle(
+        'hidden',
+        single.kind === 'unit' && (!single.assetId || !this.localState.assets.some((a) => a.id === single.assetId)),
+      );
+    } else {
+      el<HTMLElement>('selection-label').textContent = `${this.selectedPieces.length} units selected`;
+      el<HTMLButtonElement>('btn-selected-edit').classList.add('hidden');
+    }
+    bar.classList.remove('hidden');
   }
 
-  private clearSelectedPiece(): void {
-    this.selectedPiece = null;
-    this.renderer.setSelectedPiece(null);
-    el<HTMLElement>('selection-bar').classList.add('hidden');
+  private toggleBoardPieceSelection(piece: {
+    kind: 'unit' | 'terrain';
+    id: string;
+    siteId: string;
+    label: string;
+    assetId?: string;
+  }): void {
+    const existingIdx = this.selectedPieces.findIndex((p) => p.kind === piece.kind && p.id === piece.id);
+    if (existingIdx >= 0) {
+      // Second tap on an already-selected piece deselects it.
+      this.selectedPieces.splice(existingIdx, 1);
+    } else if (piece.kind === 'terrain') {
+      // Terrain selects cleanly as a single piece.
+      this.selectedPieces = [piece];
+    } else {
+      // Selecting a unit supports multi-selection while clearing any terrain selection.
+      this.selectedPieces = this.selectedPieces.filter((p) => p.kind === 'unit');
+      this.selectedPieces.push(piece);
+    }
+    this.syncSelectionUi();
+  }
+
+  private pruneSelectedPieces(): void {
+    const before = this.selectedPieces.length;
+    this.selectedPieces = this.selectedPieces.filter((p) =>
+      p.kind === 'unit'
+        ? this.localState.units.some((u) => u.id === p.id)
+        : this.localState.terrain.some((t) => t.id === p.id),
+    );
+    if (this.selectedPieces.length !== before) {
+      this.syncSelectionUi();
+    }
+  }
+
+  private clearSelectedPieces(): void {
+    this.selectedPieces = [];
+    this.syncSelectionUi();
   }
 
   private editSelectedPiece(): void {
-    if (!this.selectedPiece) return;
-    if (this.selectedPiece.kind === 'unit') {
-      if (this.selectedPiece.assetId) {
-        this.openModelViewer({ kind: 'unit', id: this.selectedPiece.assetId });
+    if (this.selectedPieces.length !== 1) return;
+    const single = this.selectedPieces[0];
+    if (single.kind === 'unit') {
+      if (single.assetId) {
+        this.openModelViewer({ kind: 'unit', id: single.assetId });
       }
     } else {
-      this.openModelViewer({ kind: 'terrain', id: this.selectedPiece.id });
+      this.openModelViewer({ kind: 'terrain', id: single.id });
     }
   }
 
-  private async removeSelectedPiece(): Promise<void> {
-    const sel = this.selectedPiece;
-    if (!sel) return;
-    const { removed, orphanedGlbHash } = removeBoardPiece(this.localState, { kind: sel.kind, id: sel.id });
-    this.clearSelectedPiece();
-    if (!removed) return;
-    if (orphanedGlbHash) {
-      await deleteGlbBlob(orphanedGlbHash);
-      this.knownGlbHashes.delete(orphanedGlbHash);
-      this.renderer.unregisterGlbBlob(orphanedGlbHash);
+  private async removeSelectedPieces(): Promise<void> {
+    const targets = this.selectedPieces.slice();
+    if (targets.length === 0) return;
+    this.clearSelectedPieces();
+
+    let removedCount = 0;
+    const removedNames: string[] = [];
+    for (const sel of targets) {
+      const { removed, orphanedGlbHash } = removeBoardPiece(this.localState, { kind: sel.kind, id: sel.id });
+      if (!removed) continue;
+      removedCount++;
+      removedNames.push(sel.label);
+      if (orphanedGlbHash) {
+        await deleteGlbBlob(orphanedGlbHash);
+        this.knownGlbHashes.delete(orphanedGlbHash);
+        this.renderer.unregisterGlbBlob(orphanedGlbHash);
+      }
     }
+    if (removedCount === 0) return;
     await this.commitLocalState();
     this.syncUiFromState();
-    this.toast(`Removed ${sel.kind === 'unit' ? 'unit' : 'terrain'} "${sel.label}" from board.`);
+    this.toast(
+      removedCount === 1
+        ? `Removed "${removedNames[0]}" from board.`
+        : `Removed ${removedCount} models from board.`,
+    );
   }
 
   private async removePlacedUnitFromBoard(unitId: string): Promise<void> {
     const unit = this.localState.units.find((u) => u.id === unitId);
     if (!removePlacedUnit(this.localState, unitId)) return;
-    if (this.selectedPiece?.kind === 'unit' && this.selectedPiece.id === unitId) {
-      this.clearSelectedPiece();
-    }
+    this.pruneSelectedPieces();
     await this.commitLocalState();
     this.syncUiFromState();
     if (unit) {
@@ -2362,24 +2431,20 @@ class ArOfWarApp {
       return;
     }
 
-    if (this.activeTool === 'none' || this.activeTool === 'select') {
+    if (this.activeTool === 'none') {
       const picked = this.renderer.pickBoardPiece(ev.clientX, ev.clientY);
       if (!picked) {
-        this.clearSelectedPiece();
+        if (this.selectedPieces.length > 0) this.clearSelectedPieces();
         return;
       }
       if (picked.siteId !== this.siteId) {
-        this.clearSelectedPiece();
-        this.toast('Remote peer piece — only pieces placed on this device can be removed here.');
+        this.toast('Remote peer piece — only pieces placed on this device can be selected or moved.');
         return;
       }
       if (picked.kind === 'unit') {
         const unit = this.localState.units.find((u) => u.id === picked.id);
-        if (!unit) {
-          this.clearSelectedPiece();
-          return;
-        }
-        this.selectBoardPiece({
+        if (!unit) return;
+        this.toggleBoardPieceSelection({
           kind: 'unit',
           id: unit.id,
           siteId: unit.siteId,
@@ -2388,11 +2453,8 @@ class ArOfWarApp {
         });
       } else {
         const piece = this.localState.terrain.find((t) => t.id === picked.id);
-        if (!piece) {
-          this.clearSelectedPiece();
-          return;
-        }
-        this.selectBoardPiece({
+        if (!piece) return;
+        this.toggleBoardPieceSelection({
           kind: 'terrain',
           id: piece.id,
           siteId: piece.siteId,
@@ -2404,24 +2466,12 @@ class ArOfWarApp {
     const pt = this.renderer.pickBoardPoint(ev.clientX, ev.clientY);
     if (!pt) return;
 
-    if (this.activeTool === 'measure') {
-      if (!this.measurePointA) {
-        this.measurePointA = pt;
-        this.toast('Origin locked — tap destination to measure distance & True LoS.');
-      } else {
-        const res = this.renderer.measureAndCheckLoS(this.measurePointA, pt);
-        const losTag = res.lineOfSightClear ? 'CLEAR LoS' : 'BLOCKED BY TERRAIN';
-        this.toast(`${res.distanceInches.toFixed(1)}" (${Math.round(res.distanceMm)} mm) · ${losTag}`);
-        this.measurePointA = null;
-      }
-      return;
-    }
-
     if (this.activeTool === 'place-unit') {
-      const assetId = el<HTMLSelectElement>('select-active-asset').value;
-      const asset = this.localState.assets.find((a) => a.id === assetId) ?? this.localState.assets[0];
+      const asset =
+        this.localState.assets.find((a) => a.id === this.activePlaceAssetId) ?? this.localState.assets[0];
       if (!asset) {
         this.toast('No unit models in library — Scan or Import a model first.');
+        this.setTool('none');
         return;
       }
       const unit: PlacedUnit = {
@@ -2494,7 +2544,7 @@ class ArOfWarApp {
       this.localState.terrain.push(piece);
       void this.commitLocalState();
       this.syncUiFromState();
-      this.toggleTool('none');
+      this.setTool('none');
       this.toast(`Placed static ${piece.name} (${piece.supportPlanes.length} elevated support surfaces).`);
     }
   }
@@ -2614,7 +2664,7 @@ class ArOfWarApp {
       (a) => (remoteAsset.glbHash && a.glbHash === remoteAsset.glbHash) || a.id === remoteAsset.id,
     );
     if (existing) {
-      el<HTMLSelectElement>('select-active-asset').value = existing.id;
+      this.activePlaceAssetId = existing.id;
       this.toast(`"${existing.name}" is already in your local army library.`);
       return;
     }
@@ -2626,7 +2676,7 @@ class ArOfWarApp {
     this.localState.assets.push(copy);
     await this.commitLocalState();
     this.syncUiFromState();
-    el<HTMLSelectElement>('select-active-asset').value = copy.id;
+    this.activePlaceAssetId = copy.id;
     this.scheduleAutoIndex([copy.id]);
     this.toast(`Added copy of "${copy.name}" from ${fromSiteName} to your local library.`);
   }
@@ -2704,20 +2754,7 @@ class ArOfWarApp {
     el<HTMLSelectElement>('select-board-preset').value = this.localState.boardPresetId;
     el<HTMLParagraphElement>('board-preset-desc').textContent = getBoardPreset(this.localState.boardPresetId).description;
 
-    const assetSel = el<HTMLSelectElement>('select-active-asset');
-    const prevSelected = assetSel.value;
-    assetSel.innerHTML = '';
-    for (const a of this.localState.assets) {
-      const opt = document.createElement('option');
-      opt.value = a.id;
-      const tmplBadge = a.templates?.length ? ` [${a.templates.length} views]` : '';
-      opt.textContent = `${a.name}${tmplBadge}`;
-      assetSel.appendChild(opt);
-    }
-    if (prevSelected && this.localState.assets.some((a) => a.id === prevSelected)) {
-      assetSel.value = prevSelected;
-    }
-
+    this.pruneSelectedPieces();
     this.renderModelLibrary();
     this.renderUnitList();
   }
@@ -2880,6 +2917,11 @@ class ArOfWarApp {
         const actions = document.createElement('div');
         actions.className = 'model-item-actions';
 
+        const placeBtn = document.createElement('button');
+        placeBtn.className = 'btn btn-primary';
+        placeBtn.textContent = 'Place';
+        placeBtn.addEventListener('click', () => this.startPlaceUnit(a.id));
+
         const editBtn = document.createElement('button');
         editBtn.className = 'btn btn-secondary';
         editBtn.textContent = 'Edit';
@@ -2890,7 +2932,7 @@ class ArOfWarApp {
         delBtn.textContent = 'Delete';
         delBtn.addEventListener('click', () => void this.deleteUnitModel(a.id));
 
-        actions.append(editBtn, delBtn);
+        actions.append(placeBtn, editBtn, delBtn);
         li.append(head, meta, actions);
         assetList.appendChild(li);
       }

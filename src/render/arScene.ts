@@ -5,7 +5,6 @@ import {
   BoardPreset,
   CameraIntrinsics,
   ColorSignature,
-  INCH_TO_M,
   PlacedUnit,
   SiteState,
 } from '../types/game';
@@ -22,15 +21,6 @@ import {
 
 export type ViewMode = 'orbit' | 'ar';
 export type LocalRenderStyle = 'occlude' | 'ghost' | 'solid';
-
-export interface MeasureResult {
-  pointA: [number, number, number];
-  pointB: [number, number, number];
-  distanceInches: number;
-  distanceMm: number;
-  lineOfSightClear: boolean;
-  hitTerrainName?: string;
-}
 
 export interface PickedBoardPiece {
   kind: 'unit' | 'terrain';
@@ -50,7 +40,6 @@ export class ArTabletopRenderer {
   private readonly guideGroup = new THREE.Group();
   private readonly terrainGroup = new THREE.Group();
   private readonly unitsGroup = new THREE.Group();
-  private readonly measureGroup = new THREE.Group();
   private readonly scanGuideGroup = new THREE.Group();
   private readonly selectionGroup = new THREE.Group();
 
@@ -64,7 +53,7 @@ export class ArTabletopRenderer {
   private showCoherencyRings = false;
   private localSiteId: string;
   private latestSites: SiteState[] = [];
-  private selectedPiece: { kind: 'unit' | 'terrain'; id: string } | null = null;
+  private selectedPieces: { kind: 'unit' | 'terrain'; id: string }[] = [];
   private activePose: BoardCameraPose | null = null;
   private activeIntrinsics: CameraIntrinsics | null = null;
   private webgpuAvailable = false;
@@ -112,7 +101,6 @@ export class ArTabletopRenderer {
       this.guideGroup,
       this.terrainGroup,
       this.unitsGroup,
-      this.measureGroup,
       this.scanGuideGroup,
       this.selectionGroup,
     );
@@ -385,101 +373,46 @@ export class ArTabletopRenderer {
     return null;
   }
 
-  /** Highlights the currently selected local unit or terrain piece in amber on the tabletop. */
-  setSelectedPiece(selected: { kind: 'unit' | 'terrain'; id: string } | null): void {
-    this.selectedPiece = selected;
+  /** Highlights one or more currently selected local unit or terrain pieces in amber on the tabletop. */
+  setSelectedPieces(selected: { kind: 'unit' | 'terrain'; id: string }[]): void {
+    this.selectedPieces = selected.slice();
     this.updateSelectionHighlight();
   }
 
   private updateSelectionHighlight(): void {
     clearGroup(this.selectionGroup);
-    if (!this.selectedPiece) return;
+    if (this.selectedPieces.length === 0) return;
 
-    const searchGroup = this.selectedPiece.kind === 'unit' ? this.unitsGroup : this.terrainGroup;
-    const idKey = this.selectedPiece.kind === 'unit' ? 'unitId' : 'terrainId';
-    const target = searchGroup.children.find(
-      (c) => c.userData?.siteId === this.localSiteId && c.userData?.[idKey] === this.selectedPiece?.id,
-    );
-    if (!target) return;
+    for (const item of this.selectedPieces) {
+      const searchGroup = item.kind === 'unit' ? this.unitsGroup : this.terrainGroup;
+      const idKey = item.kind === 'unit' ? 'unitId' : 'terrainId';
+      const target = searchGroup.children.find(
+        (c) => c.userData?.siteId === this.localSiteId && c.userData?.[idKey] === item.id,
+      );
+      if (!target) continue;
 
-    const box = new THREE.Box3().setFromObject(target);
-    if (box.isEmpty()) return;
-    const pad = 0.004;
-    box.expandByScalar(pad);
-    const boxHelper = new THREE.Box3Helper(box, 0xf5b441);
-    this.selectionGroup.add(boxHelper);
+      const box = new THREE.Box3().setFromObject(target);
+      if (box.isEmpty()) continue;
+      box.expandByScalar(0.004);
+      this.selectionGroup.add(new THREE.Box3Helper(box, 0xf5b441));
 
-    const size = new THREE.Vector3();
-    const center = new THREE.Vector3();
-    box.getSize(size);
-    box.getCenter(center);
-    const rInner = Math.max(0.012, Math.max(size.x, size.y) * 0.52);
-    const halo = new THREE.Mesh(
-      new THREE.RingGeometry(rInner, rInner + 0.004, 40),
-      new THREE.MeshBasicMaterial({
-        color: 0xf5b441,
-        side: THREE.DoubleSide,
-        transparent: true,
-        opacity: 0.9,
-      }),
-    );
-    halo.position.set(center.x, center.y, Math.max(0.0015, box.min.z + 0.0015));
-    this.selectionGroup.add(halo);
-  }
-
-  /**
-   * Draws a 3D tape-measure & True Line-of-Sight laser between two board points (elevated by eyeHeightM).
-   */
-  measureAndCheckLoS(
-    a: [number, number, number],
-    b: [number, number, number],
-    eyeHeightM = 0.032,
-  ): MeasureResult {
-    clearGroup(this.measureGroup);
-
-    const pA = new THREE.Vector3(a[0], a[1], a[2] + eyeHeightM);
-    const pB = new THREE.Vector3(b[0], b[1], b[2] + eyeHeightM);
-    const dir = new THREE.Vector3().subVectors(pB, pA);
-    const distM = dir.length();
-
-    let blocked = false;
-    let hitTerrainName: string | undefined;
-    if (distM > 1e-4) {
-      this.raycaster.set(pA, dir.clone().normalize());
-      this.raycaster.far = distM;
-      const hits = this.raycaster.intersectObjects(this.terrainGroup.children, true);
-      if (hits.length > 0 && hits[0].distance < distM - 0.004) {
-        blocked = true;
-        hitTerrainName = (hits[0].object.parent?.userData?.terrainId as string | undefined) ?? 'terrain';
-      }
+      const size = new THREE.Vector3();
+      const center = new THREE.Vector3();
+      box.getSize(size);
+      box.getCenter(center);
+      const rInner = Math.max(0.012, Math.max(size.x, size.y) * 0.52);
+      const halo = new THREE.Mesh(
+        new THREE.RingGeometry(rInner, rInner + 0.004, 40),
+        new THREE.MeshBasicMaterial({
+          color: 0xf5b441,
+          side: THREE.DoubleSide,
+          transparent: true,
+          opacity: 0.9,
+        }),
+      );
+      halo.position.set(center.x, center.y, Math.max(0.0015, box.min.z + 0.0015));
+      this.selectionGroup.add(halo);
     }
-
-    const lineColor = blocked ? 0xef4444 : 0x22c55e;
-    const lineGeo = new THREE.BufferGeometry().setFromPoints([pA, pB]);
-    const lineMat = new THREE.LineBasicMaterial({ color: lineColor, linewidth: 2 });
-    this.measureGroup.add(new THREE.Line(lineGeo, lineMat));
-
-    const pinGeo = new THREE.SphereGeometry(0.006, 12, 10);
-    const pinMat = new THREE.MeshBasicMaterial({ color: lineColor });
-    const pinA = new THREE.Mesh(pinGeo, pinMat);
-    pinA.position.copy(pA);
-    const pinB = new THREE.Mesh(pinGeo, pinMat);
-    pinB.position.copy(pB);
-    this.measureGroup.add(pinA, pinB);
-
-    const groundDistM = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
-    return {
-      pointA: a,
-      pointB: b,
-      distanceInches: groundDistM / INCH_TO_M,
-      distanceMm: groundDistM * 1000,
-      lineOfSightClear: !blocked,
-      hitTerrainName,
-    };
-  }
-
-  clearMeasure(): void {
-    clearGroup(this.measureGroup);
   }
 
   /** Renders a live 3D translucent cylinder cage on the board/coaster showing the active orbit scan volume. */

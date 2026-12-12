@@ -748,22 +748,26 @@ textarea {
   }
 }
 
-#selection-bar {
+#selection-bar,
+#tool-banner {
   position: absolute;
-  bottom: max(66px, calc(env(safe-area-inset-bottom) + 58px));
-  left: 50%;
-  transform: translateX(-50%);
-  max-width: calc(100vw - 20px);
+  bottom: max(18px, calc(env(safe-area-inset-bottom) + 14px));
+  left: 14px;
+  max-width: calc(100vw - 98px);
   z-index: 11;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 10px;
+  padding: 8px 11px;
   border-radius: 12px;
   background: var(--panel);
   border: 1px solid rgba(245, 180, 65, 0.65);
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55);
   backdrop-filter: blur(10px);
+}
+
+#tool-banner {
+  border-color: rgba(59, 130, 246, 0.72);
 }
 
 .selection-label {
@@ -774,6 +778,80 @@ textarea {
   overflow: hidden;
   text-overflow: ellipsis;
   max-width: 190px;
+}
+
+.sync-fab {
+  position: absolute;
+  bottom: max(18px, calc(env(safe-area-inset-bottom) + 14px));
+  right: 16px;
+  z-index: 12;
+  width: 58px;
+  height: 58px;
+  border-radius: 999px;
+  border: 1.5px solid rgba(147, 197, 253, 0.75);
+  background: linear-gradient(145deg, #2563eb, #1d4ed8);
+  color: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 8px 26px rgba(37, 99, 235, 0.48), 0 3px 10px rgba(0, 0, 0, 0.5);
+  transition: transform 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
+}
+
+.sync-fab:hover:not(:disabled) {
+  transform: translateY(-1px) scale(1.03);
+}
+
+.sync-fab:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.sync-fab:disabled {
+  cursor: progress;
+  opacity: 0.94;
+}
+
+.sync-fab-spinner {
+  display: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: 3px solid rgba(255, 255, 255, 0.28);
+  border-top-color: #ffffff;
+  animation: spinPinwheel 0.75s linear infinite;
+}
+
+.sync-fab.is-syncing .sync-fab-icon {
+  display: none;
+}
+
+.sync-fab.is-syncing .sync-fab-spinner {
+  display: block;
+}
+
+.sync-fab-badge {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #0b0f17;
+  font-size: 11px;
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+}
+
+@keyframes spinPinwheel {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .model-item-building {

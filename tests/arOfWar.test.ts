@@ -2260,4 +2260,74 @@ describe('Background scan queue, pure-math support planes, and wake-lock lifecyc
     const norm = Math.hypot(...pooled);
     expect(norm).toBeCloseTo(1.0, 5);
   });
+
+  it('syncs only selectedUnitIds while treating unselected units as stationary anchors at their expected positions', () => {
+    const unitA: PlacedUnit = {
+      id: 'unit-A',
+      siteId: 's1',
+      assetId: 'intercessor-32',
+      label: 'Stationary Marine',
+      xM: 0.4,
+      yM: 0.3,
+      zM: 0,
+      yawRad: 0.2,
+      baseId: 'round-32',
+      heightM: 0.038,
+      colorHex: '#3b82f6',
+      silhouette: 'marine',
+      confidence: 1,
+    };
+    const unitB: PlacedUnit = {
+      ...unitA,
+      id: 'unit-B',
+      label: 'Moved Marine',
+      xM: 0.44,
+      yM: 0.32,
+    };
+
+    const assetMap = new Map<string, UnitAssetMeta>([
+      [
+        'intercessor-32',
+        {
+          id: 'intercessor-32',
+          name: 'Intercessor Marine (32mm)',
+          faction: 'Astartes',
+          baseId: 'round-32',
+          heightM: 0.038,
+          colorHex: '#3b82f6',
+          silhouette: 'marine',
+        },
+      ],
+    ]);
+
+    const detections = [
+      // Cluster still sitting near unselected stationary unitA (stronger occupancy, closer to old unitB!)
+      {
+        xM: 0.405,
+        yM: 0.305,
+        zM: 0,
+        estimatedDiameterM: 0.032,
+        estimatedHeightM: 0.038,
+        occupancyScore: 0.99,
+        supportPlaneId: 'floor-0',
+      },
+      // New physical position for moved unitB
+      {
+        xM: 0.78,
+        yM: 0.56,
+        zM: 0,
+        estimatedDiameterM: 0.032,
+        estimatedHeightM: 0.038,
+        occupancyScore: 0.9,
+        supportPlaneId: 'floor-0',
+      },
+    ];
+
+    const res = relocatePlacedUnits([unitA, unitB], detections, assetMap, undefined, [0, 1.778, 0, 1.1684], ['unit-B']);
+    expect(res.matchedCount).toBe(1);
+    expect(res.units[0].xM).toBeCloseTo(0.4, 4);
+    expect(res.units[0].yM).toBeCloseTo(0.3, 4);
+    expect(res.units[1].xM).toBeCloseTo(0.78, 4);
+    expect(res.units[1].yM).toBeCloseTo(0.56, 4);
+  });
 });

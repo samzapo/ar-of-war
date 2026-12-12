@@ -62,35 +62,36 @@
           </div>
         </div>
 
-        <!-- Selected piece action bar -->
+        <!-- Selected piece(s) action bar -->
         <div id="selection-bar" class="hidden">
-          <span id="selection-label" class="selection-label">Selected Piece</span>
+          <span id="selection-label" class="selection-label">Selected</span>
           <button id="btn-selected-edit" class="btn btn-secondary">Edit</button>
           <button id="btn-selected-remove" class="btn btn-danger">Remove</button>
           <button id="btn-selected-clear" class="icon-btn" aria-label="Clear selection">&times;</button>
         </div>
 
-        <!-- Bottom quick-action bar -->
-        <div id="bottom-bar">
-          <button id="btn-capture-baseline" class="action-btn" title="Record empty static terrain frames for change detection">
-            1. Baseline
-          </button>
-          <button id="btn-sync-sweep" class="action-btn action-primary" title="Sweep phone over minis (~2s) to localize models onto the board">
-            2. Locate / Sync
-          </button>
-          <button id="btn-tool-measure" class="action-btn" title="Tap two board points to measure inches & True Line of Sight">
-            Measure / LoS
-          </button>
-          <button id="btn-tool-place" class="action-btn" title="Tap the board to place selected unit">
-            Place Unit
-          </button>
-          <button id="btn-tool-select" class="action-btn" title="Tap any placed unit or terrain piece on the board to select and remove it">
-            Select / Remove
-          </button>
-          <button id="btn-quick-print" class="action-btn" title="Open 100% scale printable AprilTag sheet">
-            Print Tags
-          </button>
+        <!-- Active placement banner -->
+        <div id="tool-banner" class="hidden">
+          <span id="tool-banner-label" class="selection-label">Tap board to place</span>
+          <button id="btn-tool-done" class="btn btn-secondary">Done</button>
         </div>
+
+        <!-- Bottom-right circular Locate / Sync button with pinwheel loading state -->
+        <button
+          id="btn-sync-sweep"
+          class="sync-fab"
+          aria-label="Locate and sync models"
+          title="Locate & sync selected models (or all if none selected)"
+        >
+          <svg class="sync-fab-icon" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+            <path d="M3 3v5h5" />
+            <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+            <path d="M16 16h5v5" />
+          </svg>
+          <span class="sync-fab-spinner" aria-hidden="true"></span>
+          <span id="sync-fab-count" class="sync-fab-badge hidden">0</span>
+        </button>
       </div>
 
       <!-- Interactive 3D Model Viewer / Editor Modal -->
@@ -336,19 +337,17 @@
 
             <div class="card">
               <h3>Unit Model Library (<span id="asset-count">0</span>)</h3>
-              <p id="index-inline-status" class="hint">Models are automatically DINOv2-indexed in the background. Tap Edit to inspect in 3D, rename, adjust base shape/size/rotation, or delete old models.</p>
-              <label class="field">
-                <span>Active Unit for "Place Unit"</span>
-                <div class="row">
-                  <select id="select-active-asset"></select>
-                  <button id="btn-view-active-asset" class="btn btn-secondary" style="flex:0 0 auto;">View / Edit</button>
-                </div>
-              </label>
+              <p id="index-inline-status" class="hint">Models auto-index in the background. Tap Place to deploy on the board, or Edit to adjust name and base.</p>
               <ul id="asset-library-list" class="model-list"></ul>
             </div>
 
             <div class="card">
-              <h3>Terrain Library (<span id="terrain-count">0</span>)</h3>
+              <h3>Terrain &amp; Start-of-Game Baseline (<span id="terrain-count">0</span>)</h3>
+              <p class="hint">Capture an empty-table baseline once at setup so terrain and shadows are ignored when syncing units.</p>
+              <div class="row" style="margin-bottom:8px;">
+                <button id="btn-capture-baseline" class="btn btn-primary">Capture Baseline</button>
+                <button id="btn-clear-baseline" class="btn btn-secondary" style="flex:0 0 auto;">Clear (<span id="baseline-count">0</span>)</button>
+              </div>
               <div class="row">
                 <select id="select-terrain-kind">
                   <option value="ruin-2story">2-Story Gothic Ruin (6x5x5.5")</option>
@@ -356,7 +355,7 @@
                   <option value="crate-stack">Armoured Crates (4.5x2.5x2.2")</option>
                   <option value="crater">Shell Crater (5x5x1")</option>
                 </select>
-                <button id="btn-tool-terrain" class="btn btn-secondary">Tap to Place</button>
+                <button id="btn-tool-terrain" class="btn btn-secondary">Place Terrain</button>
               </div>
               <ul id="terrain-library-list" class="model-list"></ul>
             </div>
@@ -390,10 +389,7 @@
                 <input id="chk-use-dinov2" type="checkbox" checked />
                 <span>Use DINOv2-ViT-S visual asset &amp; yaw matching</span>
               </label>
-              <div class="row">
-                <button id="btn-preload-dinov2" class="btn btn-primary">Preload DINOv2-ViT-S</button>
-                <button id="btn-clear-baseline" class="btn btn-secondary">Clear Baseline (<span id="baseline-count">0</span>)</button>
-              </div>
+              <button id="btn-preload-dinov2" class="btn btn-primary">Preload DINOv2-ViT-S</button>
             </div>
 
             <div class="card">

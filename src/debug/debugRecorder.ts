@@ -79,6 +79,7 @@ export interface DebugEventEntry {
 }
 
 export interface DebugRuntimeMeta {
+  appBuild?: string;
   userAgent: string;
   viewportW: number;
   viewportH: number;

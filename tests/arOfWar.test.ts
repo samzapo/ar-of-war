@@ -5,6 +5,8 @@ import { buildPrintableHtml, buildScanCoasterHtml } from '../src/board/printable
 import {
   deleteTerrainPiece,
   deleteUnitAsset,
+  removeBoardPiece,
+  removePlacedUnit,
   renameTerrainPiece,
   renameUnitAsset,
   updateUnitAsset,
@@ -1599,5 +1601,226 @@ describe('Background scan queue, pure-math support planes, and wake-lock lifecyc
     expect(parsed.scans[1].diagnostics).toBeDefined();
     expect(parsed.scans[1].diagnostics!.views.length).toBe(5);
     expect(parsed.scans[1].diagnostics!.views[0].maskRle.fgPixels).toBe(0);
+  });
+
+  it('exposes in-progress and queued jobs via getJobs() and falls back to main thread on worker.onerror without losing pixels', async () => {
+    const volume: ScanVolume = { centerXM: 0, centerYM: 0, baseZM: 0, radiusM: 0.04, heightM: 0.07 };
+    const W = 96;
+    const H = 96;
+    const K = estimateCameraIntrinsics(W, H, 54);
+    const makeGoodViews = (): OrbitScanView[] => {
+      const views: OrbitScanView[] = [];
+      for (let i = 0; i < 6; i++) {
+        const az = (i * 2 * Math.PI) / 6;
+        const eye: [number, number, number] = [Math.cos(az) * 0.16, Math.sin(az) * 0.16, 0.11];
+        const pose = lookAtBoardPose(eye, [0, 0, 0.02]);
+        const rgba = new Uint8ClampedArray(W * H * 4);
+        for (let p = 0; p < rgba.length; p += 4) {
+          rgba[p] = 240;
+          rgba[p + 1] = 240;
+          rgba[p + 2] = 240;
+          rgba[p + 3] = 255;
+        }
+        for (let z = 0.002; z <= 0.036; z += 0.003) {
+          for (let r = 0; r <= 0.014; r += 0.0035) {
+            for (let a = 0; a < 10; a++) {
+              const th = (2 * Math.PI * a) / 10;
+              const pt = projectBoardPoint(pose, K, [Math.cos(th) * r, Math.sin(th) * r, z]);
+              const px = Math.round(pt.u);
+              const py = Math.round(pt.v);
+              for (let dy = -1; dy <= 1; dy++) {
+                for (let dx = -1; dx <= 1; dx++) {
+                  const nx = px + dx;
+                  const ny = py + dy;
+                  if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+                    const idx = (ny * W + nx) * 4;
+                    rgba[idx] = 210;
+                    rgba[idx + 1] = 45;
+                    rgba[idx + 2] = 45;
+                  }
+                }
+              }
+            }
+          }
+        }
+        views.push({
+          azimuthDeg: i * 60,
+          elevationDeg: 32,
+          width: W,
+          height: H,
+          rgba,
+          intrinsics: K,
+          pose,
+        });
+      }
+      return views;
+    };
+
+    const fallbacks: string[] = [];
+    const errors: string[] = [];
+    const results: ScanWorkerSuccess[] = [];
+    const snapshots: Array<{ name: string; state: 'building' | 'queued'; viewCount: number }[]> = [];
+
+    let terminated = false;
+    let resolveDone!: () => void;
+    const donePromise = new Promise<void>((r) => {
+      resolveDone = r;
+    });
+
+    const queue = new BackgroundScanQueue(
+      {
+        onQueueChanged: () => {
+          snapshots.push(queue.getJobs().map((j) => ({ name: j.name, state: j.state, viewCount: j.viewCount })));
+        },
+        onFallback: (_id, name, reason) => {
+          fallbacks.push(`${name}:${reason}`);
+        },
+        onJobError: (_id, name, msg) => {
+          errors.push(`${name}:${msg}`);
+          resolveDone();
+        },
+        onJobDone: (res) => {
+          results.push(res);
+          if (results.length === 2) resolveDone();
+        },
+      },
+      {
+        createWorker: () => {
+          const fakeWorker = {
+            onmessage: null as ((ev: MessageEvent) => void) | null,
+            onerror: null as ((ev: ErrorEvent) => void) | null,
+            postMessage: () => {
+              // Simulate a stale hashed chunk 404 or worker failure firing asynchronously after transfer.
+              setTimeout(() => {
+                fakeWorker.onerror?.({ message: '' } as ErrorEvent);
+              }, 10);
+            },
+            terminate: () => {
+              terminated = true;
+            },
+          };
+          return fakeWorker as unknown as Worker;
+        },
+      },
+    );
+
+    queue.enqueue({
+      jobId: 'fallback-1',
+      kind: 'mini',
+      name: 'Fallback Marine',
+      baseId: 'round-32',
+      baseRotationDeg: 0,
+      usingCoaster: false,
+      volume,
+      tagSpecs: [],
+      views: makeGoodViews(),
+    });
+    queue.enqueue({
+      jobId: 'fallback-2',
+      kind: 'terrain',
+      name: 'Fallback Ruin',
+      baseId: 'none',
+      baseRotationDeg: 0,
+      usingCoaster: false,
+      volume,
+      tagSpecs: [],
+      views: makeGoodViews(),
+    });
+
+    await donePromise;
+    queue.dispose();
+
+    expect(terminated).toBe(true);
+    expect(errors).toEqual([]);
+    expect(fallbacks.length).toBe(1);
+    expect(results.map((r) => r.name)).toEqual(['Fallback Marine', 'Fallback Ruin']);
+    expect(snapshots.some((s) => s.length === 2 && s[0].state === 'building' && s[1].state === 'queued')).toBe(true);
+    expect(queue.getJobs()).toEqual([]);
+  });
+
+  it('removes a single placed unit without deleting its model template, and removes placed terrain cleanly', () => {
+    const state: SiteState = {
+      siteId: 's1',
+      siteName: 'Site 1',
+      colorHex: '#3b82f6',
+      boardPresetId: 'strike-force-1tag-slam',
+      updatedAt: 1,
+      assets: [
+        {
+          id: 'asset-scan-1',
+          name: 'Intercessor',
+          faction: 'Camera Scan',
+          baseId: 'round-32',
+          baseRotationDeg: 0,
+          heightM: 0.04,
+          colorHex: '#3b82f6',
+          silhouette: 'custom-glb',
+          glbHash: 'hash-u1',
+        },
+      ],
+      units: [
+        {
+          id: 'u1',
+          siteId: 's1',
+          assetId: 'asset-scan-1',
+          label: 'Intercessor',
+          xM: 0.2,
+          yM: 0.2,
+          zM: 0,
+          yawRad: 0,
+          baseId: 'round-32',
+          heightM: 0.04,
+          colorHex: '#3b82f6',
+          silhouette: 'custom-glb',
+          glbHash: 'hash-u1',
+          confidence: 1,
+        },
+        {
+          id: 'u2',
+          siteId: 's1',
+          assetId: 'asset-scan-1',
+          label: 'Intercessor',
+          xM: 0.3,
+          yM: 0.2,
+          zM: 0,
+          yawRad: 0,
+          baseId: 'round-32',
+          heightM: 0.04,
+          colorHex: '#3b82f6',
+          silhouette: 'custom-glb',
+          glbHash: 'hash-u1',
+          confidence: 1,
+        },
+      ],
+      terrain: [
+        {
+          id: 't1',
+          siteId: 's1',
+          name: 'Scanned Ruin',
+          xM: 0.4,
+          yM: 0.4,
+          zM: 0,
+          yawRad: 0,
+          widthM: 0.12,
+          depthM: 0.12,
+          heightM: 0.1,
+          kind: 'custom-glb',
+          glbHash: 'hash-t1',
+          supportPlanes: [],
+        },
+      ],
+    };
+
+    const rmUnit = removeBoardPiece(state, { kind: 'unit', id: 'u1' });
+    expect(rmUnit).toEqual({ removed: true });
+    expect(state.units.map((u) => u.id)).toEqual(['u2']);
+    // Asset template remains available in Models library even if all instances are later removed from the board.
+    expect(removePlacedUnit(state, 'u2')).toBe(true);
+    expect(state.units).toEqual([]);
+    expect(state.assets.length).toBe(1);
+
+    const rmTerrain = removeBoardPiece(state, { kind: 'terrain', id: 't1' });
+    expect(rmTerrain).toEqual({ removed: true, orphanedGlbHash: 'hash-t1' });
+    expect(state.terrain).toEqual([]);
   });
 });

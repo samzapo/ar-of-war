@@ -1,5 +1,5 @@
 import type { ScanReconstructionDiagnostics } from '../debug/debugRecorder';
-import { BoardTagSpec } from '../types/game';
+import { BoardTagSpec, PendingScanInfo } from '../types/game';
 import {
   OrbitScanError,
   OrbitScanView,
@@ -8,6 +8,7 @@ import {
   ScanVolume,
 } from './orbitScanner';
 import type { ScanWorkerRequest, ScanWorkerResponse, ScanWorkerSuccess } from './scanWorker';
+import InlineScanWorker from './scanWorker?worker&inline';
 
 export interface QueuedScanJob {
   jobId: string;
@@ -22,80 +23,178 @@ export interface QueuedScanJob {
   collectDiagnostics?: boolean;
 }
 
+export interface ScanQueueJobSummary extends PendingScanInfo {
+  usingMainThreadFallback: boolean;
+}
+
 export interface ScanQueueCallbacks {
   onQueueChanged: (pendingCount: number, activeName: string | null) => void;
   onJobDone: (result: ScanWorkerSuccess) => void | Promise<void>;
   onJobError: (jobId: string, name: string, message: string, diagnostics?: ScanReconstructionDiagnostics) => void;
+  onFallback?: (jobId: string, name: string, reason: string) => void;
+}
+
+export interface BackgroundScanQueueOptions {
+  createWorker?: () => Worker | null;
+}
+
+interface InternalQueuedEntry {
+  job: QueuedScanJob;
+  queuedAtMs: number;
+  startedAtMs?: number;
+  usingMainThreadFallback: boolean;
 }
 
 /**
- * FIFO background 3D scan reconstruction queue backed by a dedicated Web Worker (with graceful
- * main-thread fallback if Worker instantiation fails). Allows scanning miniature after miniature
- * immediately without blocking the camera or UI!
+ * FIFO background 3D scan reconstruction queue backed by a dedicated Web Worker (with automatic
+ * non-destructive main-thread fallback if Worker instantiation or loading fails). Allows scanning
+ * miniature after miniature immediately without blocking the camera or UI!
  */
 export class BackgroundScanQueue {
-  private readonly queue: QueuedScanJob[] = [];
+  private readonly queue: InternalQueuedEntry[] = [];
   private worker: Worker | null = null;
-  private activeJob: QueuedScanJob | null = null;
+  private workerDisabled = false;
+  private activeEntry: InternalQueuedEntry | null = null;
   private readonly callbacks: ScanQueueCallbacks;
+  private readonly createWorkerFn: () => Worker | null;
 
-  constructor(callbacks: ScanQueueCallbacks) {
+  constructor(callbacks: ScanQueueCallbacks, options: BackgroundScanQueueOptions = {}) {
     this.callbacks = callbacks;
+    this.createWorkerFn =
+      options.createWorker ??
+      (() => {
+        if (typeof Worker === 'undefined') return null;
+        return new InlineScanWorker();
+      });
   }
 
   get pendingCount(): number {
-    return this.queue.length + (this.activeJob ? 1 : 0);
+    return this.queue.length + (this.activeEntry ? 1 : 0);
+  }
+
+  getJobs(): ScanQueueJobSummary[] {
+    const out: ScanQueueJobSummary[] = [];
+    const toSummary = (entry: InternalQueuedEntry, state: 'building' | 'queued'): ScanQueueJobSummary => ({
+      jobId: entry.job.jobId,
+      name: entry.job.name,
+      kind: entry.job.kind,
+      state,
+      viewCount: entry.job.views.length,
+      baseId: entry.job.baseId,
+      baseRotationDeg: entry.job.baseRotationDeg,
+      queuedAtMs: entry.queuedAtMs,
+      startedAtMs: entry.startedAtMs,
+      usingMainThreadFallback: entry.usingMainThreadFallback,
+    });
+    if (this.activeEntry) {
+      out.push(toSummary(this.activeEntry, 'building'));
+    }
+    for (const entry of this.queue) {
+      out.push(toSummary(entry, 'queued'));
+    }
+    return out;
+  }
+
+  /** Pre-warms the Web Worker before scanning starts so stale-chunk or sandbox issues are detected early. */
+  warmup(): void {
+    if (!this.workerDisabled) {
+      void this.ensureWorker();
+    }
   }
 
   enqueue(job: QueuedScanJob): void {
-    this.queue.push(job);
+    this.queue.push({
+      job,
+      queuedAtMs: Date.now(),
+      usingMainThreadFallback: this.workerDisabled,
+    });
     this.notify();
-    if (!this.activeJob) {
+    if (!this.activeEntry) {
       void this.pumpNext();
     }
   }
 
   private ensureWorker(): Worker | null {
+    if (this.workerDisabled) return null;
     if (this.worker) return this.worker;
-    if (typeof Worker === 'undefined') return null;
     try {
-      this.worker = new Worker(new URL('./scanWorker.ts', import.meta.url), { type: 'module' });
-      this.worker.onmessage = (ev: MessageEvent<ScanWorkerResponse>) => {
+      const w = this.createWorkerFn();
+      if (!w) {
+        this.workerDisabled = true;
+        return null;
+      }
+      w.onmessage = (ev: MessageEvent<ScanWorkerResponse>) => {
         void this.handleWorkerResponse(ev.data);
       };
-      this.worker.onerror = (ev) => {
-        const failed = this.activeJob;
-        this.activeJob = null;
-        this.worker?.terminate();
-        this.worker = null;
-        if (failed) {
-          this.callbacks.onJobError(failed.jobId, failed.name, ev.message || 'Background worker error');
+      w.onerror = (ev) => {
+        const reason = ev?.message?.trim() || 'worker failed to load (possible stale deployment cache)';
+        this.workerDisabled = true;
+        try {
+          w.terminate();
+        } catch {
+          // Ignore terminate failures on already-closed workers.
         }
-        this.notify();
-        void this.pumpNext();
+        if (this.worker === w) {
+          this.worker = null;
+        }
+        const entry = this.activeEntry;
+        if (entry) {
+          entry.usingMainThreadFallback = true;
+          this.callbacks.onFallback?.(entry.job.jobId, entry.job.name, reason);
+          this.notify();
+          void this.runJobOnMainThread(entry.job);
+        }
       };
-      return this.worker;
+      this.worker = w;
+      return w;
     } catch {
+      this.workerDisabled = true;
       return null;
     }
   }
 
   private async pumpNext(): Promise<void> {
-    if (this.activeJob || this.queue.length === 0) return;
-    const job = this.queue.shift()!;
-    this.activeJob = job;
+    if (this.activeEntry || this.queue.length === 0) return;
+    const entry = this.queue.shift()!;
+    entry.startedAtMs = Date.now();
+    this.activeEntry = entry;
     this.notify();
 
     const worker = this.ensureWorker();
     if (worker) {
-      const req: ScanWorkerRequest = job;
-      // Transfer cloned frame buffers zero-copy to the background worker.
-      const transfers: Transferable[] = job.views.map((v) => v.rgba.buffer);
-      worker.postMessage(req, transfers);
-      return;
+      try {
+        // Clone RGBA buffers before transferring so original frames remain intact if the worker errors out.
+        const clonedViews: OrbitScanView[] = entry.job.views.map((v) => ({
+          ...v,
+          rgba: new Uint8ClampedArray(v.rgba),
+        }));
+        const req: ScanWorkerRequest = { ...entry.job, views: clonedViews };
+        const transfers: Transferable[] = clonedViews.map((v) => v.rgba.buffer);
+        worker.postMessage(req, transfers);
+        return;
+      } catch (err) {
+        this.workerDisabled = true;
+        try {
+          worker.terminate();
+        } catch {
+          // Ignore terminate errors.
+        }
+        if (this.worker === worker) this.worker = null;
+        entry.usingMainThreadFallback = true;
+        const reason = err instanceof Error ? err.message : 'worker postMessage failed';
+        this.callbacks.onFallback?.(entry.job.jobId, entry.job.name, reason);
+        this.notify();
+      }
+    } else {
+      entry.usingMainThreadFallback = true;
     }
 
-    // Fallback when Web Workers are unavailable (e.g., restricted environments or Node tests).
+    await this.runJobOnMainThread(entry.job);
+  }
+
+  private async runJobOnMainThread(job: QueuedScanJob): Promise<void> {
+    // Yield once so any pending UI update ("In Progress...") paints before heavy main-thread work.
+    await new Promise((resolve) => setTimeout(resolve, 16));
     try {
       const res = await runOrbitScanReconstruction(job.views, job.volume, job.kind, job.name, {
         tagSpecs: job.tagSpecs,
@@ -132,7 +231,7 @@ export class BackgroundScanQueue {
   }
 
   private async handleWorkerResponse(resp: ScanWorkerResponse): Promise<void> {
-    this.activeJob = null;
+    this.activeEntry = null;
     if (resp.type === 'done') {
       await this.callbacks.onJobDone(resp);
     } else {
@@ -143,12 +242,12 @@ export class BackgroundScanQueue {
   }
 
   private notify(): void {
-    this.callbacks.onQueueChanged(this.pendingCount, this.activeJob?.name ?? null);
+    this.callbacks.onQueueChanged(this.pendingCount, this.activeEntry?.job.name ?? null);
   }
 
   dispose(): void {
     this.queue.length = 0;
-    this.activeJob = null;
+    this.activeEntry = null;
     this.worker?.terminate();
     this.worker = null;
   }

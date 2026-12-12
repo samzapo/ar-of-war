@@ -333,6 +333,18 @@ export interface PlacedUnit {
   confidence: number;
 }
 
+export interface PendingScanInfo {
+  jobId: string;
+  name: string;
+  kind: 'mini' | 'terrain';
+  state: 'building' | 'queued';
+  viewCount: number;
+  baseId: string;
+  baseRotationDeg: number;
+  queuedAtMs: number;
+  startedAtMs?: number;
+}
+
 export interface SiteState {
   siteId: string;
   siteName: string;
@@ -342,6 +354,8 @@ export interface SiteState {
   units: PlacedUnit[];
   /** Asset catalog metadata owned by this site (binary .glb blobs transferred on demand). */
   assets: UnitAssetMeta[];
+  /** Optional summary of background 3D scan builds currently queued/computing on this site. */
+  pendingScans?: PendingScanInfo[];
   updatedAt: number;
 }
 

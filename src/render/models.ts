@@ -541,6 +541,7 @@ export function createUnitObject(
       new THREE.RingGeometry(rOuter - 0.0018, rOuter, 40),
       new THREE.MeshBasicMaterial({ color: 0xef4444, side: THREE.DoubleSide, transparent: true, opacity: 0.72 }),
     );
+    ring.userData.ignorePick = true;
     ring.position.z = 0.0012;
     root.add(ring);
   }
@@ -551,6 +552,7 @@ export function createUnitObject(
       new THREE.RingGeometry(rOuter - 0.0016, rOuter, 48),
       new THREE.MeshBasicMaterial({ color: 0x38bdf8, side: THREE.DoubleSide, transparent: true, opacity: 0.45 }),
     );
+    ring.userData.ignorePick = true;
     ring.position.z = 0.0008;
     root.add(ring);
   }

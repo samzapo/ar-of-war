@@ -136,6 +136,16 @@ body,
   border-color: rgba(245, 180, 65, 0.55);
 }
 
+.pill-danger {
+  color: #fecaca;
+  border-color: rgba(239, 68, 68, 0.6);
+  background: rgba(127, 29, 29, 0.65);
+}
+
+.pill-clickable {
+  cursor: pointer;
+}
+
 .chip {
   appearance: none;
   border: 1px solid var(--border);
@@ -735,5 +745,71 @@ textarea {
 @media (max-width: 640px) {
   .brand {
     display: none;
+  }
+}
+
+#selection-bar {
+  position: absolute;
+  bottom: max(66px, calc(env(safe-area-inset-bottom) + 58px));
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100vw - 20px);
+  z-index: 11;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 12px;
+  background: var(--panel);
+  border: 1px solid rgba(245, 180, 65, 0.65);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(10px);
+}
+
+.selection-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 190px;
+}
+
+.model-item-building {
+  border-color: rgba(245, 180, 65, 0.55);
+  background: rgba(30, 41, 59, 0.86);
+}
+
+.model-item-error {
+  border-color: rgba(239, 68, 68, 0.55);
+  background: rgba(127, 29, 29, 0.28);
+}
+
+.build-progress-bar {
+  position: relative;
+  height: 5px;
+  width: 100%;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(15, 23, 42, 0.9);
+}
+
+.build-progress-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 42%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(245, 180, 65, 0.35), #f5b441, rgba(245, 180, 65, 0.35));
+  animation: buildSlide 1.3s ease-in-out infinite;
+}
+
+@keyframes buildSlide {
+  0% {
+    left: -42%;
+  }
+  100% {
+    left: 100%;
   }
 }

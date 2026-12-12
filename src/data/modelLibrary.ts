@@ -86,6 +86,28 @@ export function renameTerrainPiece(state: SiteState, terrainId: string, newName:
 }
 
 /**
+ * Removes a single placed unit instance from the board while keeping its asset template in the library.
+ */
+export function removePlacedUnit(state: SiteState, unitId: string): boolean {
+  const before = state.units.length;
+  state.units = state.units.filter((u) => u.id !== unitId);
+  return state.units.length !== before;
+}
+
+/**
+ * Removes a placed unit or terrain piece from the board and returns any orphaned GLB hash.
+ */
+export function removeBoardPiece(
+  state: SiteState,
+  target: { kind: 'unit' | 'terrain'; id: string },
+): { removed: boolean; orphanedGlbHash?: string } {
+  if (target.kind === 'unit') {
+    return { removed: removePlacedUnit(state, target.id) };
+  }
+  return deleteTerrainPiece(state, target.id);
+}
+
+/**
  * Deletes a local static terrain piece and returns any now-unreferenced `glbHash`.
  */
 export function deleteTerrainPiece(state: SiteState, terrainId: string): { removed: boolean; orphanedGlbHash?: string } {

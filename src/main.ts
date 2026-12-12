@@ -5,6 +5,8 @@ import { buildSampleSkirmish, createDefaultArmyCatalog } from './data/defaultCat
 import {
   deleteTerrainPiece,
   deleteUnitAsset,
+  removeBoardPiece,
+  removePlacedUnit,
   renameTerrainPiece,
   updateUnitAsset,
 } from './data/modelLibrary';
@@ -22,7 +24,7 @@ import {
   ScanTargetKind,
   ScanVolume,
 } from './scan/orbitScanner';
-import { BackgroundScanQueue } from './scan/scanQueue';
+import { BackgroundScanQueue, ScanQueueJobSummary } from './scan/scanQueue';
 import type { ScanWorkerSuccess } from './scan/scanWorker';
 import {
   deleteGlbBlob,
@@ -47,6 +49,7 @@ import {
   LocalizationResult,
   normalizeBaseRotationDeg,
   parseBaseConfig,
+  PendingScanInfo,
   PlacedUnit,
   SiteState,
   SupportPlane,
@@ -65,8 +68,10 @@ import {
 import { PoseTrackerFilter } from './vision/poseFilter';
 import { SlamFeatureViz, VisualFeatureSlam } from './vision/visualSlam';
 
-type ActiveTool = 'none' | 'measure' | 'place-unit' | 'place-terrain';
+type ActiveTool = 'none' | 'select' | 'measure' | 'place-unit' | 'place-terrain';
 type OrbitScanPhase = 'ready' | 'capturing' | 'awaiting-swap';
+
+const APP_BUILD_ID = typeof __APP_BUILD_ID__ !== 'undefined' ? __APP_BUILD_ID__ : 'dev';
 
 interface OrbitScanSession {
   kind: ScanTargetKind;
@@ -164,6 +169,10 @@ class ArOfWarApp {
   private p2p: P2pBattleRoom;
 
   private viewerTarget: { kind: 'unit'; id: string } | { kind: 'terrain'; id: string } | null = null;
+  private selectedPiece: { kind: 'unit' | 'terrain'; id: string; siteId: string; label: string; assetId?: string } | null = null;
+  private pointerDownPt: { x: number; y: number } | null = null;
+  private readonly failedScanNotices: Array<{ jobId: string; name: string; kind: ScanTargetKind; message: string; timestampMs: number }> = [];
+  private readonly scanJobKindById = new Map<string, ScanTargetKind>();
   private newBaseShape: CustomBaseConfig['shape'] = 'none';
   private viewerBaseShape: CustomBaseConfig['shape'] = 'none';
   private indexingAsset = false;
@@ -171,6 +180,7 @@ class ArOfWarApp {
   private resumeArAfterViewer = false;
   private resumeArAfterDrawer = false;
   private scanSequenceNum = 1;
+  private updateBannerShown = false;
 
   private viewMode: ViewMode = 'orbit';
   private peerRole: PeerRole = 'player';
@@ -226,13 +236,29 @@ class ArOfWarApp {
 
     // Dedicated background Web Worker scan queue: keeps camera & UI instant while building 3D models.
     this.scanQueue = new BackgroundScanQueue({
-      onQueueChanged: (pending, activeName) => this.updateBuildQueueBadge(pending, activeName),
+      onQueueChanged: (pending, activeName) => this.handleScanQueueChanged(pending, activeName),
       onJobDone: (result) => this.handleBackgroundScanDone(result),
+      onFallback: (_jobId, name, reason) => {
+        this.log(`[Worker Fallback] "${name}": ${reason} — finishing directly on main thread.`);
+        this.toast(`Finishing "${name}" on main thread...`, 4000);
+        this.renderModelLibrary();
+      },
       onJobError: (jobId, name, message, diagnostics) => {
         this.debugRecorder.recordScanError(jobId, message, diagnostics);
         this.syncDebugUi();
+        const queuedKind = this.scanJobKindById.get(jobId) ?? 'mini';
+        this.scanJobKindById.delete(jobId);
+        this.failedScanNotices.unshift({
+          jobId,
+          name,
+          kind: queuedKind,
+          message,
+          timestampMs: Date.now(),
+        });
+        if (this.failedScanNotices.length > 5) this.failedScanNotices.length = 5;
+        this.renderModelLibrary();
         this.log(`[Scan Error] "${name}": ${message}`);
-        this.toast(`Background scan "${name}" failed: ${message}`);
+        this.toast(`Scan "${name}" failed: ${message}`, 5500);
       },
     });
 
@@ -259,13 +285,16 @@ class ArOfWarApp {
           this.cameraWasActiveBeforeHide = false;
           void this.resumeCameraAfterForeground();
         }
+        void this.checkForNewerDeploy();
       },
     });
     this.powerLifecycle.start();
 
+    el<HTMLElement>('app-build-info').textContent = `Loaded build: ${APP_BUILD_ID}`;
     this.populateControls();
     this.bindEvents();
     void this.hydrateFromIndexedDb();
+    void this.checkForNewerDeploy();
   }
 
   private async hydrateFromIndexedDb(): Promise<void> {
@@ -439,6 +468,8 @@ class ArOfWarApp {
     });
     el<HTMLButtonElement>('btn-mode-orbit').addEventListener('click', () => void this.setViewMode('orbit'));
     el<HTMLButtonElement>('btn-mode-ar').addEventListener('click', () => void this.setViewMode('ar'));
+    el<HTMLElement>('badge-build-queue').addEventListener('click', () => this.openModelsTab());
+    el<HTMLButtonElement>('badge-update-app').addEventListener('click', () => this.reloadLatestBuild());
 
     // P2P room controls.
     el<HTMLButtonElement>('btn-join-room').addEventListener('click', () => void this.joinCurrentRoom());
@@ -539,6 +570,7 @@ class ArOfWarApp {
     el<HTMLButtonElement>('btn-clear-local').addEventListener('click', () => {
       this.localState.units = [];
       this.localState.terrain = [];
+      this.clearSelectedPiece();
       void this.commitLocalState();
       this.syncUiFromState();
       this.toast('Cleared board units and terrain.');
@@ -638,9 +670,26 @@ class ArOfWarApp {
     // Bottom quick tools.
     el<HTMLButtonElement>('btn-tool-measure').addEventListener('click', () => this.toggleTool('measure'));
     el<HTMLButtonElement>('btn-tool-place').addEventListener('click', () => this.toggleTool('place-unit'));
+    el<HTMLButtonElement>('btn-tool-select').addEventListener('click', () => this.toggleTool('select'));
     el<HTMLButtonElement>('btn-tool-terrain').addEventListener('click', () => {
       this.toggleTool('place-terrain');
       drawer.classList.remove('drawer-open');
+    });
+
+    // Selected board piece action bar + desktop Delete/Escape shortcuts.
+    el<HTMLButtonElement>('btn-selected-edit').addEventListener('click', () => this.editSelectedPiece());
+    el<HTMLButtonElement>('btn-selected-remove').addEventListener('click', () => void this.removeSelectedPiece());
+    el<HTMLButtonElement>('btn-selected-clear').addEventListener('click', () => this.clearSelectedPiece());
+    window.addEventListener('keydown', (ev) => {
+      const tag = (document.activeElement?.tagName ?? '').toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if ((ev.key === 'Delete' || ev.key === 'Backspace') && this.selectedPiece) {
+        ev.preventDefault();
+        void this.removeSelectedPiece();
+      } else if (ev.key === 'Escape' && (this.selectedPiece || this.activeTool !== 'none')) {
+        this.clearSelectedPiece();
+        if (this.activeTool !== 'none') this.toggleTool('none');
+      }
     });
 
     // Baseline capture & multi-view Sync Sweep.
@@ -653,7 +702,10 @@ class ArOfWarApp {
     });
     el<HTMLButtonElement>('btn-preload-dinov2').addEventListener('click', () => void this.preloadDinov2());
 
-    // Canvas click / tap interaction for Measure/LoS, Place Unit, Place Terrain.
+    // Canvas pointer/click interaction for Select/Remove, Measure/LoS, Place Unit, Place Terrain.
+    this.renderer.domElement.addEventListener('pointerdown', (ev) => {
+      this.pointerDownPt = { x: ev.clientX, y: ev.clientY };
+    });
     this.renderer.domElement.addEventListener('click', (ev) => this.handleViewportTap(ev));
 
     window.addEventListener('resize', () => this.handleResize());
@@ -1363,6 +1415,9 @@ class ArOfWarApp {
     const target = this.localState.assets.find((a) => a.id === assetId);
     const { removed, orphanedGlbHash } = deleteUnitAsset(this.localState, assetId);
     if (!removed) return;
+    if (this.selectedPiece?.kind === 'unit' && !this.localState.units.some((u) => u.id === this.selectedPiece?.id)) {
+      this.clearSelectedPiece();
+    }
     if (orphanedGlbHash) {
       await deleteGlbBlob(orphanedGlbHash);
       this.knownGlbHashes.delete(orphanedGlbHash);
@@ -1377,6 +1432,9 @@ class ArOfWarApp {
     const target = this.localState.terrain.find((t) => t.id === terrainId);
     const { removed, orphanedGlbHash } = deleteTerrainPiece(this.localState, terrainId);
     if (!removed) return;
+    if (this.selectedPiece?.kind === 'terrain' && this.selectedPiece.id === terrainId) {
+      this.clearSelectedPiece();
+    }
     if (orphanedGlbHash) {
       await deleteGlbBlob(orphanedGlbHash);
       this.knownGlbHashes.delete(orphanedGlbHash);
@@ -1468,6 +1526,8 @@ class ArOfWarApp {
 
   private async openOrbitScanner(kind: ScanTargetKind): Promise<void> {
     this.resumeArAfterDrawer = false;
+    this.clearSelectedPiece();
+    this.scanQueue.warmup();
     if (this.viewMode !== 'ar') {
       const ok = await this.setViewMode('ar');
       if (!ok) return;
@@ -1824,6 +1884,7 @@ class ArOfWarApp {
 
     const jobId = `scanjob-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const volumeCopy = { ...sess.volume };
+    this.scanJobKindById.set(jobId, sess.kind);
 
     // Capture raw JPEG frames & poses BEFORE scanQueue transfers rgba.buffer zero-copy to the Web Worker!
     if (this.debugRecorder.enabled) {
@@ -1858,6 +1919,14 @@ class ArOfWarApp {
     this.toast(`Queued "${rawName}" in background — swap figure & tap Scan Next, or tap Done!`);
   }
 
+  private handleScanQueueChanged(pending: number, activeName: string | null): void {
+    this.updateBuildQueueBadge(pending, activeName);
+    this.renderModelLibrary();
+    if (this.p2p.isConnected) {
+      void this.p2p.broadcastLocalState(this.buildNetworkState());
+    }
+  }
+
   private updateBuildQueueBadge(pending: number, activeName: string | null): void {
     const badge = el<HTMLSpanElement>('badge-build-queue');
     if (pending <= 0) {
@@ -1869,6 +1938,10 @@ class ArOfWarApp {
   }
 
   private async handleBackgroundScanDone(result: ScanWorkerSuccess): Promise<void> {
+    this.scanJobKindById.delete(result.jobId);
+    const failIdx = this.failedScanNotices.findIndex((f) => f.jobId === result.jobId);
+    if (failIdx >= 0) this.failedScanNotices.splice(failIdx, 1);
+
     // Capture worker mesh stats, GLB binary, calibrated poses, and lossless RLE masks when debugging!
     if (this.debugRecorder.enabled || result.diagnostics) {
       this.debugRecorder.recordScanResult(result.jobId, result);
@@ -1982,9 +2055,13 @@ class ArOfWarApp {
     if (this.activeTool !== 'measure') {
       this.renderer.clearMeasure();
     }
+    if (this.activeTool === 'measure' || this.activeTool === 'place-unit' || this.activeTool === 'place-terrain') {
+      this.clearSelectedPiece();
+    }
 
     el<HTMLButtonElement>('btn-tool-measure').classList.toggle('action-active', this.activeTool === 'measure');
     el<HTMLButtonElement>('btn-tool-place').classList.toggle('action-active', this.activeTool === 'place-unit');
+    el<HTMLButtonElement>('btn-tool-select').classList.toggle('action-active', this.activeTool === 'select');
 
     if (this.activeTool === 'measure') {
       this.toast('Measure / LoS: Tap start point (unit or board), then tap target.');
@@ -1992,12 +2069,119 @@ class ArOfWarApp {
       this.toast('Place Unit: Tap mat or 2nd-story ruin floor to deploy selected model.');
     } else if (this.activeTool === 'place-terrain') {
       this.toast('Place Terrain: Tap anywhere on the mat to drop static terrain.');
+    } else if (this.activeTool === 'select') {
+      this.toast('Select / Remove: Tap any placed unit or terrain piece on the board, then tap Remove.');
     } else {
       this.hideToast();
     }
   }
 
+  private openModelsTab(): void {
+    const drawer = el<HTMLElement>('drawer');
+    drawer.classList.add('drawer-open');
+    this.syncDrawerCameraPause(true);
+    document.querySelectorAll('.tab').forEach((b) => b.classList.remove('tab-active'));
+    document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
+    document.querySelector<HTMLButtonElement>('.tab[data-tab="army"]')?.classList.add('tab-active');
+    document.getElementById('tab-army')?.classList.add('active');
+    this.renderModelLibrary();
+  }
+
+  private async checkForNewerDeploy(): Promise<void> {
+    if (!window.location.protocol.startsWith('http')) return;
+    const curScript = document
+      .querySelector<HTMLScriptElement>('script[type="module"][src*="assets/index-"]')
+      ?.getAttribute('src');
+    if (!curScript) return;
+    try {
+      const checkUrl = `${window.location.pathname}?_vcheck=${Date.now()}`;
+      const resp = await fetch(checkUrl, { cache: 'no-store' });
+      if (!resp.ok) return;
+      const html = await resp.text();
+      const match = html.match(/src="([^"]*assets\/index-[^"]+\.js)"/);
+      if (match && match[1] && match[1] !== curScript) {
+        el<HTMLButtonElement>('badge-update-app').classList.remove('hidden');
+        if (!this.updateBannerShown) {
+          this.updateBannerShown = true;
+          this.toast('New app version is live — tap "Update Live" in top bar to reload.', 5500);
+        }
+      }
+    } catch {
+      // Ignore network/offline errors during deploy check.
+    }
+  }
+
+  private reloadLatestBuild(): void {
+    const nextUrl = new URL(window.location.href);
+    nextUrl.searchParams.set('v', String(Date.now()));
+    window.location.replace(nextUrl.toString());
+  }
+
+  private selectBoardPiece(piece: { kind: 'unit' | 'terrain'; id: string; siteId: string; label: string; assetId?: string }): void {
+    this.selectedPiece = piece;
+    this.renderer.setSelectedPiece({ kind: piece.kind, id: piece.id });
+    el<HTMLElement>('selection-label').textContent =
+      `${piece.kind === 'unit' ? 'Unit' : 'Terrain'}: ${piece.label}`;
+    const editBtn = el<HTMLButtonElement>('btn-selected-edit');
+    editBtn.classList.toggle(
+      'hidden',
+      piece.kind === 'unit' && (!piece.assetId || !this.localState.assets.some((a) => a.id === piece.assetId)),
+    );
+    el<HTMLElement>('selection-bar').classList.remove('hidden');
+  }
+
+  private clearSelectedPiece(): void {
+    this.selectedPiece = null;
+    this.renderer.setSelectedPiece(null);
+    el<HTMLElement>('selection-bar').classList.add('hidden');
+  }
+
+  private editSelectedPiece(): void {
+    if (!this.selectedPiece) return;
+    if (this.selectedPiece.kind === 'unit') {
+      if (this.selectedPiece.assetId) {
+        this.openModelViewer({ kind: 'unit', id: this.selectedPiece.assetId });
+      }
+    } else {
+      this.openModelViewer({ kind: 'terrain', id: this.selectedPiece.id });
+    }
+  }
+
+  private async removeSelectedPiece(): Promise<void> {
+    const sel = this.selectedPiece;
+    if (!sel) return;
+    const { removed, orphanedGlbHash } = removeBoardPiece(this.localState, { kind: sel.kind, id: sel.id });
+    this.clearSelectedPiece();
+    if (!removed) return;
+    if (orphanedGlbHash) {
+      await deleteGlbBlob(orphanedGlbHash);
+      this.knownGlbHashes.delete(orphanedGlbHash);
+      this.renderer.unregisterGlbBlob(orphanedGlbHash);
+    }
+    await this.commitLocalState();
+    this.syncUiFromState();
+    this.toast(`Removed ${sel.kind === 'unit' ? 'unit' : 'terrain'} "${sel.label}" from board.`);
+  }
+
+  private async removePlacedUnitFromBoard(unitId: string): Promise<void> {
+    const unit = this.localState.units.find((u) => u.id === unitId);
+    if (!removePlacedUnit(this.localState, unitId)) return;
+    if (this.selectedPiece?.kind === 'unit' && this.selectedPiece.id === unitId) {
+      this.clearSelectedPiece();
+    }
+    await this.commitLocalState();
+    this.syncUiFromState();
+    if (unit) {
+      this.toast(`Removed "${unit.label}" from board.`);
+    }
+  }
+
   private handleViewportTap(ev: MouseEvent): void {
+    // Ignore pointer drags when orbiting the 3D scene so camera rotation doesn't accidentally tap/select.
+    if (this.pointerDownPt && Math.hypot(ev.clientX - this.pointerDownPt.x, ev.clientY - this.pointerDownPt.y) > 8) {
+      return;
+    }
+
     // When Orbit Scanner is open on the board (not using a centered coaster), tapping the board repositions the golden scan ring!
     if (this.scanSession && !this.scanSession.usingCoaster) {
       const pt = this.renderer.pickBoardPoint(ev.clientX, ev.clientY);
@@ -2013,7 +2197,45 @@ class ArOfWarApp {
       return;
     }
 
-    if (this.activeTool === 'none') return;
+    if (this.activeTool === 'none' || this.activeTool === 'select') {
+      const picked = this.renderer.pickBoardPiece(ev.clientX, ev.clientY);
+      if (!picked) {
+        this.clearSelectedPiece();
+        return;
+      }
+      if (picked.siteId !== this.siteId) {
+        this.clearSelectedPiece();
+        this.toast('Remote peer piece — only pieces placed on this device can be removed here.');
+        return;
+      }
+      if (picked.kind === 'unit') {
+        const unit = this.localState.units.find((u) => u.id === picked.id);
+        if (!unit) {
+          this.clearSelectedPiece();
+          return;
+        }
+        this.selectBoardPiece({
+          kind: 'unit',
+          id: unit.id,
+          siteId: unit.siteId,
+          label: unit.label,
+          assetId: unit.assetId,
+        });
+      } else {
+        const piece = this.localState.terrain.find((t) => t.id === picked.id);
+        if (!piece) {
+          this.clearSelectedPiece();
+          return;
+        }
+        this.selectBoardPiece({
+          kind: 'terrain',
+          id: piece.id,
+          siteId: piece.siteId,
+          label: piece.name,
+        });
+      }
+      return;
+    }
     const pt = this.renderer.pickBoardPoint(ev.clientX, ev.clientY);
     if (!pt) return;
 
@@ -2177,6 +2399,7 @@ class ArOfWarApp {
     this.remoteStates.set(state.siteId, state);
     this.refreshMergedScene();
     this.renderPeerList(this.p2p.getPeers());
+    this.renderModelLibrary();
 
     // Automatically fetch any missing custom .glb terrain or miniature meshes P2P!
     const neededHashes = new Set<string>();
@@ -2195,7 +2418,28 @@ class ArOfWarApp {
     this.knownGlbHashes.add(hash);
     await saveGlbBlob(hash, buf);
     await this.renderer.registerGlbBlob(hash, buf);
+    this.renderModelLibrary();
     this.log(`Received 3D scan ${hash} (${(buf.byteLength / 1024).toFixed(0)} KB) from ${peerId.slice(0, 8)}.`);
+    this.toast(`Synced 3D scan (${(buf.byteLength / 1024).toFixed(0)} KB) from peer!`, 2600);
+  }
+
+  private buildNetworkState(): SiteState {
+    const jobs = this.scanQueue.getJobs();
+    if (jobs.length === 0) return this.localState;
+    const pendingScans: PendingScanInfo[] = jobs.map(
+      ({ jobId, name, kind, state, viewCount, baseId, baseRotationDeg, queuedAtMs, startedAtMs }) => ({
+        jobId,
+        name,
+        kind,
+        state,
+        viewCount,
+        baseId,
+        baseRotationDeg,
+        queuedAtMs,
+        startedAtMs,
+      }),
+    );
+    return { ...this.localState, pendingScans };
   }
 
   private async commitLocalState(): Promise<void> {
@@ -2204,7 +2448,7 @@ class ArOfWarApp {
     this.renderUnitList();
     const roomCode = el<HTMLInputElement>('input-room-code').value.trim() || 'sector-40k';
     await saveLocalSiteState(roomCode, this.localState);
-    await this.p2p.broadcastLocalState(this.localState);
+    await this.p2p.broadcastLocalState(this.buildNetworkState());
   }
 
   private refreshMergedScene(): void {
@@ -2237,12 +2481,126 @@ class ArOfWarApp {
   }
 
   private renderModelLibrary(): void {
-    // 1. Unit Model Library (View, Rename, Index DINOv2, Delete).
+    const pendingJobs: ScanQueueJobSummary[] = this.scanQueue.getJobs();
+    const miniJobs = pendingJobs.filter((j) => j.kind === 'mini');
+    const terrainJobs = pendingJobs.filter((j) => j.kind === 'terrain');
+    const miniFailures = this.failedScanNotices.filter((f) => f.kind === 'mini');
+    const terrainFailures = this.failedScanNotices.filter((f) => f.kind === 'terrain');
+
+    const remotePendingMinis: Array<{ siteName: string; colorHex: string; scan: PendingScanInfo }> = [];
+    const remotePendingTerrain: Array<{ siteName: string; colorHex: string; scan: PendingScanInfo }> = [];
+    for (const remote of this.remoteStates.values()) {
+      for (const scan of remote.pendingScans ?? []) {
+        const entry = { siteName: remote.siteName, colorHex: remote.colorHex, scan };
+        if (scan.kind === 'mini') remotePendingMinis.push(entry);
+        else remotePendingTerrain.push(entry);
+      }
+    }
+
+    const appendPendingJobCard = (
+      listEl: HTMLUListElement,
+      job: ScanQueueJobSummary,
+    ): void => {
+      const li = document.createElement('li');
+      li.className = 'model-item model-item-building';
+
+      const statusText =
+        job.state === 'building'
+          ? job.usingMainThreadFallback
+            ? 'In Progress (Main Thread)...'
+            : 'In Progress...'
+          : 'Queued...';
+
+      const head = document.createElement('div');
+      head.className = 'model-item-head';
+      head.innerHTML = `<span><span class="swatch" style="background:${this.localState.colorHex}"></span><strong>${escapeHtml(job.name)}</strong></span><span class="pill pill-warn">${statusText}</span>`;
+
+      const meta = document.createElement('div');
+      meta.className = 'model-item-meta';
+      const baseSummary =
+        job.kind === 'mini' ? `${formatBaseSummary(job.baseId, job.baseRotationDeg)} · ` : '';
+      meta.textContent = `Computing 3D mesh from ${job.viewCount} views · ${baseSummary}auto-appears when ready`;
+
+      const bar = document.createElement('div');
+      bar.className = 'build-progress-bar';
+      const fill = document.createElement('div');
+      fill.className = 'build-progress-fill';
+      bar.appendChild(fill);
+
+      li.append(head, meta, bar);
+      listEl.appendChild(li);
+    };
+
+    const appendRemotePendingCard = (
+      listEl: HTMLUListElement,
+      entry: { siteName: string; colorHex: string; scan: PendingScanInfo },
+    ): void => {
+      const li = document.createElement('li');
+      li.className = 'model-item model-item-building';
+
+      const head = document.createElement('div');
+      head.className = 'model-item-head';
+      head.innerHTML = `<span><span class="swatch" style="background:${entry.colorHex}"></span><strong>${escapeHtml(entry.scan.name)}</strong></span><span class="pill pill-warn">${escapeHtml(entry.siteName)} · In Progress...</span>`;
+
+      const meta = document.createElement('div');
+      meta.className = 'model-item-meta';
+      meta.textContent = `Remote site computing 3D mesh from ${entry.scan.viewCount} views`;
+
+      const bar = document.createElement('div');
+      bar.className = 'build-progress-bar';
+      const fill = document.createElement('div');
+      fill.className = 'build-progress-fill';
+      bar.appendChild(fill);
+
+      li.append(head, meta, bar);
+      listEl.appendChild(li);
+    };
+
+    const appendFailedCard = (
+      listEl: HTMLUListElement,
+      failure: { jobId: string; name: string; kind: ScanTargetKind; message: string; timestampMs: number },
+    ): void => {
+      const li = document.createElement('li');
+      li.className = 'model-item model-item-error';
+
+      const head = document.createElement('div');
+      head.className = 'model-item-head';
+      head.innerHTML = `<strong>${escapeHtml(failure.name)}</strong><span class="pill pill-danger">Build Failed</span>`;
+
+      const meta = document.createElement('div');
+      meta.className = 'model-item-meta';
+      meta.textContent = failure.message;
+
+      const actions = document.createElement('div');
+      actions.className = 'model-item-actions';
+      const dismissBtn = document.createElement('button');
+      dismissBtn.className = 'btn btn-secondary';
+      dismissBtn.textContent = 'Dismiss';
+      dismissBtn.addEventListener('click', () => {
+        const idx = this.failedScanNotices.findIndex((f) => f.jobId === failure.jobId);
+        if (idx >= 0) this.failedScanNotices.splice(idx, 1);
+        this.renderModelLibrary();
+      });
+      actions.appendChild(dismissBtn);
+
+      li.append(head, meta, actions);
+      listEl.appendChild(li);
+    };
+
+    // 1. Unit Model Library (In-Progress Scans + View, Rename, Index DINOv2, Delete).
     const assetList = el<HTMLUListElement>('asset-library-list');
-    el<HTMLElement>('asset-count').textContent = String(this.localState.assets.length);
+    const activeMiniBuilds = miniJobs.length + remotePendingMinis.length;
+    el<HTMLElement>('asset-count').textContent =
+      activeMiniBuilds > 0
+        ? `${this.localState.assets.length} + ${activeMiniBuilds} building`
+        : String(this.localState.assets.length);
     assetList.innerHTML = '';
 
-    if (this.localState.assets.length === 0) {
+    for (const job of miniJobs) appendPendingJobCard(assetList, job);
+    for (const remote of remotePendingMinis) appendRemotePendingCard(assetList, remote);
+    for (const failure of miniFailures) appendFailedCard(assetList, failure);
+
+    if (this.localState.assets.length === 0 && activeMiniBuilds === 0 && miniFailures.length === 0) {
       assetList.innerHTML = '<li class="model-item"><span class="model-item-meta">No unit models yet — Scan or Import a .GLB above.</span></li>';
     } else {
       for (const a of this.localState.assets) {
@@ -2283,12 +2641,20 @@ class ArOfWarApp {
       }
     }
 
-    // 2. Terrain Library (Edit/View, Delete).
+    // 2. Terrain Library (In-Progress Scans + Edit/View, Remove/Delete).
     const terrainList = el<HTMLUListElement>('terrain-library-list');
-    el<HTMLElement>('terrain-count').textContent = String(this.localState.terrain.length);
+    const activeTerrainBuilds = terrainJobs.length + remotePendingTerrain.length;
+    el<HTMLElement>('terrain-count').textContent =
+      activeTerrainBuilds > 0
+        ? `${this.localState.terrain.length} + ${activeTerrainBuilds} building`
+        : String(this.localState.terrain.length);
     terrainList.innerHTML = '';
 
-    if (this.localState.terrain.length === 0) {
+    for (const job of terrainJobs) appendPendingJobCard(terrainList, job);
+    for (const remote of remotePendingTerrain) appendRemotePendingCard(terrainList, remote);
+    for (const failure of terrainFailures) appendFailedCard(terrainList, failure);
+
+    if (this.localState.terrain.length === 0 && activeTerrainBuilds === 0 && terrainFailures.length === 0) {
       terrainList.innerHTML = '<li class="model-item"><span class="model-item-meta">No local terrain placed yet.</span></li>';
     } else {
       for (const t of this.localState.terrain) {
@@ -2313,7 +2679,7 @@ class ArOfWarApp {
 
         const delBtn = document.createElement('button');
         delBtn.className = 'btn btn-danger';
-        delBtn.textContent = 'Delete';
+        delBtn.textContent = 'Remove';
         delBtn.addEventListener('click', () => void this.deleteTerrainModel(t.id));
 
         actions.append(editBtn, delBtn);
@@ -2339,15 +2705,15 @@ class ArOfWarApp {
     for (const u of this.localState.units) {
       const li = document.createElement('li');
       const posText = `(${(u.xM / INCH_TO_M).toFixed(1)}", ${(u.yM / INCH_TO_M).toFixed(1)}"${u.zM > 0.01 ? `, +${(u.zM / INCH_TO_M).toFixed(1)}"` : ''})`;
-      li.innerHTML = `<span><span class="swatch" style="background:${u.colorHex}"></span>${u.label} <small style="color:#94a3b8">${posText}</small></span>`;
+      li.innerHTML = `<span><span class="swatch" style="background:${u.colorHex}"></span>${escapeHtml(u.label)} <small style="color:#94a3b8">${posText}</small></span>`;
 
       const delBtn = document.createElement('button');
       delBtn.className = 'btn btn-danger';
       delBtn.style.padding = '3px 7px';
       delBtn.textContent = '×';
+      delBtn.title = `Remove "${u.label}" from board`;
       delBtn.addEventListener('click', () => {
-        this.localState.units = this.localState.units.filter((x) => x.id !== u.id);
-        void this.commitLocalState();
+        void this.removePlacedUnitFromBoard(u.id);
       });
       li.appendChild(delBtn);
       list.appendChild(li);
@@ -2477,6 +2843,7 @@ class ArOfWarApp {
     }
     const vp = el<HTMLDivElement>('viewport');
     const meta: DebugRuntimeMeta = {
+      appBuild: APP_BUILD_ID,
       userAgent: navigator.userAgent,
       viewportW: vp.clientWidth || window.innerWidth,
       viewportH: vp.clientHeight || window.innerHeight,

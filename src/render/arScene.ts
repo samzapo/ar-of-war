@@ -30,6 +30,12 @@ export interface MeasureResult {
   hitTerrainName?: string;
 }
 
+export interface PickedBoardPiece {
+  kind: 'unit' | 'terrain';
+  id: string;
+  siteId: string;
+}
+
 export class ArTabletopRenderer {
   private readonly container: HTMLElement;
   private readonly renderer: THREE.WebGLRenderer;
@@ -44,6 +50,7 @@ export class ArTabletopRenderer {
   private readonly unitsGroup = new THREE.Group();
   private readonly measureGroup = new THREE.Group();
   private readonly scanGuideGroup = new THREE.Group();
+  private readonly selectionGroup = new THREE.Group();
 
   private readonly glbCache = new Map<string, THREE.Group>();
   private readonly raycaster = new THREE.Raycaster();
@@ -54,6 +61,7 @@ export class ArTabletopRenderer {
   private showCoherencyRings = false;
   private localSiteId: string;
   private latestSites: SiteState[] = [];
+  private selectedPiece: { kind: 'unit' | 'terrain'; id: string } | null = null;
   private activePose: BoardCameraPose | null = null;
   private activeIntrinsics: CameraIntrinsics | null = null;
   private webgpuAvailable = false;
@@ -103,6 +111,7 @@ export class ArTabletopRenderer {
       this.unitsGroup,
       this.measureGroup,
       this.scanGuideGroup,
+      this.selectionGroup,
     );
 
     this.setBoardPreset(preset);
@@ -240,6 +249,7 @@ export class ArTabletopRenderer {
         );
       }
     }
+    this.updateSelectionHighlight();
   }
 
   /**
@@ -300,6 +310,7 @@ export class ArTabletopRenderer {
       -(((clientY - rect.top) / rect.height) * 2 - 1),
     );
     const cam = this.viewMode === 'ar' && this.activePose ? this.arCamera : this.orbitCamera;
+    this.raycaster.far = Infinity;
     this.raycaster.setFromCamera(ndc, cam);
 
     // Check terrain surfaces first (allows clicking a 2nd-story ruin floor!).
@@ -319,6 +330,85 @@ export class ArTabletopRenderer {
     const hit = this.raycaster.ray.intersectPlane(plane, pt);
     if (!hit) return null;
     return [pt.x, pt.y, 0];
+  }
+
+  /**
+   * Raycasts placed units and terrain pieces at screen coordinates so players can select & remove pieces.
+   */
+  pickBoardPiece(clientX: number, clientY: number): PickedBoardPiece | null {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const ndc = new THREE.Vector2(
+      ((clientX - rect.left) / rect.width) * 2 - 1,
+      -(((clientY - rect.top) / rect.height) * 2 - 1),
+    );
+    const cam = this.viewMode === 'ar' && this.activePose ? this.arCamera : this.orbitCamera;
+    this.raycaster.far = Infinity;
+    this.raycaster.setFromCamera(ndc, cam);
+
+    const targets = [...this.unitsGroup.children, ...this.terrainGroup.children];
+    const hits = this.raycaster.intersectObjects(targets, true);
+    for (const hit of hits) {
+      let cur: THREE.Object3D | null = hit.object;
+      let ignored = false;
+      while (cur) {
+        if (cur.userData?.ignorePick) {
+          ignored = true;
+          break;
+        }
+        const kind = cur.userData?.kind as 'unit' | 'terrain' | undefined;
+        const siteId = cur.userData?.siteId as string | undefined;
+        const id = kind === 'unit' ? (cur.userData?.unitId as string | undefined) : (cur.userData?.terrainId as string | undefined);
+        if (kind && id && siteId) {
+          return { kind, id, siteId };
+        }
+        cur = cur.parent;
+      }
+      if (ignored) continue;
+    }
+    return null;
+  }
+
+  /** Highlights the currently selected local unit or terrain piece in amber on the tabletop. */
+  setSelectedPiece(selected: { kind: 'unit' | 'terrain'; id: string } | null): void {
+    this.selectedPiece = selected;
+    this.updateSelectionHighlight();
+  }
+
+  private updateSelectionHighlight(): void {
+    clearGroup(this.selectionGroup);
+    if (!this.selectedPiece) return;
+
+    const searchGroup = this.selectedPiece.kind === 'unit' ? this.unitsGroup : this.terrainGroup;
+    const idKey = this.selectedPiece.kind === 'unit' ? 'unitId' : 'terrainId';
+    const target = searchGroup.children.find(
+      (c) => c.userData?.siteId === this.localSiteId && c.userData?.[idKey] === this.selectedPiece?.id,
+    );
+    if (!target) return;
+
+    const box = new THREE.Box3().setFromObject(target);
+    if (box.isEmpty()) return;
+    const pad = 0.004;
+    box.expandByScalar(pad);
+    const boxHelper = new THREE.Box3Helper(box, 0xf5b441);
+    this.selectionGroup.add(boxHelper);
+
+    const size = new THREE.Vector3();
+    const center = new THREE.Vector3();
+    box.getSize(size);
+    box.getCenter(center);
+    const rInner = Math.max(0.012, Math.max(size.x, size.y) * 0.52);
+    const halo = new THREE.Mesh(
+      new THREE.RingGeometry(rInner, rInner + 0.004, 40),
+      new THREE.MeshBasicMaterial({
+        color: 0xf5b441,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.9,
+      }),
+    );
+    halo.position.set(center.x, center.y, Math.max(0.0015, box.min.z + 0.0015));
+    this.selectionGroup.add(halo);
   }
 
   /**

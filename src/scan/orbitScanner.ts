@@ -659,24 +659,484 @@ function colorChromaDiff(r: number, g: number, b: number, br: number, bg: number
   return dRgb + 1.15 * dChr;
 }
 
+function computeRowCylinderBounds(
+  view: OrbitScanView,
+  volume: ScanVolume,
+): {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  baseY: number;
+  rowX0: Int32Array;
+  rowX1: Int32Array;
+} | null {
+  const roi = projectScanRoi(view, volume);
+  if (!roi) return null;
+
+  const { width, pose, intrinsics } = view;
+  const { x0, y0, x1, y1, baseY } = roi;
+  const rh = y1 - y0 + 1;
+  const rowX0 = new Int32Array(rh).fill(width);
+  const rowX1 = new Int32Array(rh).fill(-1);
+
+  const r = volume.radiusM;
+  const ringSteps = 12;
+  const zSlices = 6;
+  const ringPts: { u: number; v: number }[][] = [];
+
+  for (let zi = 0; zi <= zSlices; zi++) {
+    const z = volume.baseZM + (volume.heightM * zi) / zSlices;
+    const ring: { u: number; v: number }[] = [];
+    for (let a = 0; a < ringSteps; a++) {
+      const th = (Math.PI * 2 * a) / ringSteps;
+      const p = projectBoardPoint(pose, intrinsics, [
+        volume.centerXM + Math.cos(th) * r,
+        volume.centerYM + Math.sin(th) * r,
+        z,
+      ]);
+      if (p.zCam > 0.03) {
+        ring.push({ u: p.u, v: p.v });
+      }
+    }
+    if (ring.length >= 2) ringPts.push(ring);
+  }
+
+  const recordEdge = (u0: number, v0: number, u1: number, v1: number) => {
+    const minV = Math.max(y0, Math.floor(Math.min(v0, v1)));
+    const maxV = Math.min(y1, Math.ceil(Math.max(v0, v1)));
+    const dv = v1 - v0;
+    for (let y = minV; y <= maxV; y++) {
+      const t = Math.abs(dv) > 1e-4 ? Math.max(0, Math.min(1, (y - v0) / dv)) : 0.5;
+      const u = u0 + t * (u1 - u0);
+      const ry = y - y0;
+      const iu0 = Math.max(1, Math.floor(u) - 2);
+      const iu1 = Math.min(width - 2, Math.ceil(u) + 2);
+      if (iu0 < rowX0[ry]) rowX0[ry] = iu0;
+      if (iu1 > rowX1[ry]) rowX1[ry] = iu1;
+    }
+  };
+
+  for (let zi = 0; zi < ringPts.length; zi++) {
+    const ring = ringPts[zi];
+    for (let a = 0; a < ring.length; a++) {
+      const p0 = ring[a];
+      const p1 = ring[(a + 1) % ring.length];
+      recordEdge(p0.u, p0.v, p1.u, p1.v);
+      if (zi + 1 < ringPts.length && ringPts[zi + 1].length === ring.length) {
+        const pUp = ringPts[zi + 1][a];
+        recordEdge(p0.u, p0.v, pUp.u, pUp.v);
+      }
+    }
+  }
+
+  for (let ry = 0; ry < rh; ry++) {
+    if (rowX1[ry] < rowX0[ry]) {
+      rowX0[ry] = x0;
+      rowX1[ry] = x1;
+    }
+  }
+
+  return { x0, y0, x1, y1, baseY, rowX0, rowX1 };
+}
+
+/**
+ * Estimates per-view exposure & white-balance RGB multipliers from detected AprilTag white
+ * quiet zones so early auto-exposure frames match the rest of the scan sequence.
+ */
+function computePerViewExposureGains(
+  views: OrbitScanView[],
+  tagSpecs: BoardTagSpec[],
+): { gains: [number, number, number][]; normRgbas: Uint8ClampedArray[] } {
+  const tagMap = new Map<number, BoardTagSpec>();
+  for (const t of tagSpecs) tagMap.set(t.id, t);
+
+  const viewWhites: ([number, number, number] | null)[] = [];
+  let validCount = 0;
+
+  for (const v of views) {
+    const dets = v.detectedTags;
+    if (!dets || dets.length === 0 || tagMap.size === 0) {
+      viewWhites.push(null);
+      continue;
+    }
+
+    const rSamples: number[] = [];
+    const gSamples: number[] = [];
+    const bSamples: number[] = [];
+
+    for (const det of dets) {
+      const spec = tagMap.get(det.id);
+      if (!spec) continue;
+      const off = spec.blackSizeM * 0.5 + (spec.blackSizeM / 8) * 0.55;
+      const c = Math.cos(spec.yawRad);
+      const s = Math.sin(spec.yawRad);
+      const offsets: [number, number][] = [
+        [-off, 0], [off, 0], [0, -off], [0, off],
+        [-off, -off], [off, -off], [off, off], [-off, off],
+      ];
+      for (const [lx, ly] of offsets) {
+        const wx = spec.xM + lx * c - ly * s;
+        const wy = spec.yM + lx * s + ly * c;
+        const p = projectBoardPoint(v.pose, v.intrinsics, [wx, wy, spec.zM]);
+        if (p.zCam <= 0.04) continue;
+        const u = Math.round(p.u);
+        const vp = Math.round(p.v);
+        if (u < 0 || u >= v.width || vp < 0 || vp >= v.height) continue;
+        const idx = (vp * v.width + u) * 4;
+        rSamples.push(v.rgba[idx]);
+        gSamples.push(v.rgba[idx + 1]);
+        bSamples.push(v.rgba[idx + 2]);
+      }
+    }
+
+    if (rSamples.length >= 6) {
+      rSamples.sort((a, b) => a - b);
+      gSamples.sort((a, b) => a - b);
+      bSamples.sort((a, b) => a - b);
+      const qIdx = Math.min(rSamples.length - 1, Math.floor(rSamples.length * 0.75));
+      viewWhites.push([rSamples[qIdx], gSamples[qIdx], bSamples[qIdx]]);
+      validCount++;
+    } else {
+      viewWhites.push(null);
+    }
+  }
+
+  const gains: [number, number, number][] = [];
+  const normRgbas: Uint8ClampedArray[] = [];
+
+  if (validCount < 2) {
+    for (const v of views) {
+      gains.push([1, 1, 1]);
+      normRgbas.push(v.rgba);
+    }
+    return { gains, normRgbas };
+  }
+
+  const refRs = viewWhites.filter((w): w is [number, number, number] => w !== null).map((w) => w[0]).sort((a, b) => a - b);
+  const refGs = viewWhites.filter((w): w is [number, number, number] => w !== null).map((w) => w[1]).sort((a, b) => a - b);
+  const refBs = viewWhites.filter((w): w is [number, number, number] => w !== null).map((w) => w[2]).sort((a, b) => a - b);
+  const mid = refRs.length >> 1;
+  const refWhite: [number, number, number] = [refRs[mid], refGs[mid], refBs[mid]];
+
+  for (let k = 0; k < views.length; k++) {
+    const w = viewWhites[k];
+    const v = views[k];
+    if (!w) {
+      gains.push([1, 1, 1]);
+      normRgbas.push(v.rgba);
+      continue;
+    }
+    const gR = Math.max(0.7, Math.min(1.55, refWhite[0] / Math.max(30, w[0])));
+    const gG = Math.max(0.7, Math.min(1.55, refWhite[1] / Math.max(30, w[1])));
+    const gB = Math.max(0.7, Math.min(1.55, refWhite[2] / Math.max(30, w[2])));
+    gains.push([gR, gG, gB]);
+
+    if (Math.max(Math.abs(gR - 1), Math.abs(gG - 1), Math.abs(gB - 1)) <= 0.04) {
+      normRgbas.push(v.rgba);
+    } else {
+      const out = new Uint8ClampedArray(v.rgba.length);
+      for (let i = 0; i < v.rgba.length; i += 4) {
+        out[i] = Math.min(255, Math.round(v.rgba[i] * gR));
+        out[i + 1] = Math.min(255, Math.round(v.rgba[i + 1] * gG));
+        out[i + 2] = Math.min(255, Math.round(v.rgba[i + 2] * gB));
+        out[i + 3] = v.rgba[i + 3];
+      }
+      normRgbas.push(out);
+    }
+  }
+
+  return { gains, normRgbas };
+}
+
+interface TurntableCameraModel {
+  shifts: [number, number][];
+  isTtView: boolean[];
+  medCamRgb: Float32Array;
+  agreeCam: Float32Array;
+  refW: number;
+  refH: number;
+}
+
+/**
+ * Detects whether the scan was recorded with a mostly stationary/hand-held camera while spinning
+ * a turntable/coaster. When true, builds an aligned camera-space background median + agreement map
+ * so heterogeneous room clutter (wood tables, fruit, chairs, walls) directly behind the model
+ * is cleanly isolated without carving into symmetric centered model domes.
+ */
+function estimateTurntableCameraBackground(
+  views: OrbitScanView[],
+  normRgbas: Uint8ClampedArray[],
+  volume: ScanVolume,
+): TurntableCameraModel | null {
+  if (views.length < 4) return null;
+  const refW = views[0].width;
+  const refH = views[0].height;
+  if (views.some((v) => v.width !== refW || v.height !== refH)) return null;
+
+  const camDists = views.map((v) => {
+    const c = getCameraCenterInBoard(v.pose);
+    return Math.hypot(
+      c[0] - volume.centerXM,
+      c[1] - volume.centerYM,
+      c[2] - (volume.baseZM + volume.heightM * 0.35),
+    );
+  });
+  const sortedDists = camDists.slice().sort((a, b) => a - b);
+  const medDist = sortedDists[sortedDists.length >> 1];
+
+  let refIdx = 0;
+  let bestRefScore = Infinity;
+  for (let k = 0; k < views.length; k++) {
+    const err = Number.isFinite(views[k].pose.reprojErrorPx) ? views[k].pose.reprojErrorPx : 5;
+    const score = err + Math.abs(camDists[k] - medDist) * 14;
+    if (score < bestRefScore) {
+      bestRefScore = score;
+      refIdx = k;
+    }
+  }
+
+  // Border-mask coarse-to-fine 2D translation alignment (top 18% + outer left/right 12% strips).
+  const borderYMax = Math.max(12, Math.floor(refH * 0.18));
+  const borderXLeft = Math.max(8, Math.floor(refW * 0.12));
+  const borderXRight = Math.min(refW - 8, Math.floor(refW * 0.88));
+  const refRgba = normRgbas[refIdx];
+
+  const evalShift = (rgba: Uint8ClampedArray, dx: number, dy: number, stride: number): number => {
+    let sum = 0;
+    let cnt = 0;
+    for (let y = 0; y < refH; y += stride) {
+      const inTop = y < borderYMax;
+      const iy = y - dy;
+      if (iy < 0 || iy >= refH) continue;
+      for (let x = 0; x < refW; x += stride) {
+        if (!inTop && x >= borderXLeft && x <= borderXRight) continue;
+        const ix = x - dx;
+        if (ix < 0 || ix >= refW) continue;
+        const rIdx = (y * refW + x) * 4;
+        const iIdx = (iy * refW + ix) * 4;
+        sum +=
+          Math.abs(refRgba[rIdx] - rgba[iIdx]) +
+          Math.abs(refRgba[rIdx + 1] - rgba[iIdx + 1]) +
+          Math.abs(refRgba[rIdx + 2] - rgba[iIdx + 2]);
+        cnt += 3;
+      }
+    }
+    return cnt >= 120 ? sum / cnt : Infinity;
+  };
+
+  const shifts: [number, number][] = [];
+  const isTtView: boolean[] = new Array(views.length).fill(false);
+  const ttIndices: number[] = [];
+  const maxShift = Math.min(56, Math.floor(Math.min(refW, refH) * 0.16));
+
+  for (let k = 0; k < views.length; k++) {
+    if (k === refIdx) {
+      shifts.push([0, 0]);
+      isTtView[k] = true;
+      ttIndices.push(k);
+      continue;
+    }
+    const rgba = normRgbas[k];
+    let bestDx = 0;
+    let bestDy = 0;
+    let bestSad = Infinity;
+
+    for (let dy = -maxShift; dy <= maxShift; dy += 4) {
+      for (let dx = -maxShift; dx <= maxShift; dx += 4) {
+        const sad = evalShift(rgba, dx, dy, 6) + 1e-3 * (Math.abs(dx) + Math.abs(dy));
+        if (sad < bestSad) {
+          bestSad = sad;
+          bestDx = dx;
+          bestDy = dy;
+        }
+      }
+    }
+
+    const baseDx = bestDx;
+    const baseDy = bestDy;
+    bestSad = Infinity;
+    for (let dy = baseDy - 4; dy <= baseDy + 4; dy += 2) {
+      for (let dx = baseDx - 4; dx <= baseDx + 4; dx += 2) {
+        const sad = evalShift(rgba, dx, dy, 3) + 1e-3 * (Math.abs(dx) + Math.abs(dy));
+        if (sad < bestSad) {
+          bestSad = sad;
+          bestDx = dx;
+          bestDy = dy;
+        }
+      }
+    }
+
+    shifts.push([bestDx, bestDy]);
+    const distOk = Math.abs(camDists[k] - medDist) <= Math.max(0.03, medDist * 0.22);
+    if (bestSad < 11.5 && distOk) {
+      isTtView[k] = true;
+      ttIndices.push(k);
+    }
+  }
+
+  if (ttIndices.length < Math.max(4, Math.ceil(views.length * 0.5))) {
+    return null;
+  }
+
+  const nTt = ttIndices.length;
+  const totalPx = refW * refH;
+  const medCamRgb = new Float32Array(totalPx * 3);
+  const agreeCam = new Float32Array(totalPx);
+
+  const rArr = new Float32Array(nTt);
+  const gArr = new Float32Array(nTt);
+  const bArr = new Float32Array(nTt);
+  const rTmp = new Float32Array(nTt);
+  const gTmp = new Float32Array(nTt);
+  const bTmp = new Float32Array(nTt);
+
+  for (let y = 0; y < refH; y++) {
+    for (let x = 0; x < refW; x++) {
+      let cnt = 0;
+      for (let t = 0; t < nTt; t++) {
+        const k = ttIndices[t];
+        const ix = x - shifts[k][0];
+        const iy = y - shifts[k][1];
+        if (ix < 0 || ix >= refW || iy < 0 || iy >= refH) continue;
+        const p = (iy * refW + ix) * 4;
+        const rgba = normRgbas[k];
+        rArr[cnt] = rgba[p];
+        gArr[cnt] = rgba[p + 1];
+        bArr[cnt] = rgba[p + 2];
+        cnt++;
+      }
+      if (cnt < 3) continue;
+      for (let i = 0; i < cnt; i++) {
+        rTmp[i] = rArr[i];
+        gTmp[i] = gArr[i];
+        bTmp[i] = bArr[i];
+      }
+      const mr = medianOfSmall(rTmp, cnt);
+      const mg = medianOfSmall(gTmp, cnt);
+      const mb = medianOfSmall(bTmp, cnt);
+
+      let agree = 0;
+      for (let i = 0; i < cnt; i++) {
+        if (Math.hypot(rArr[i] - mr, gArr[i] - mg, bArr[i] - mb) < 26) agree++;
+      }
+
+      const pIdx = y * refW + x;
+      medCamRgb[pIdx * 3] = mr;
+      medCamRgb[pIdx * 3 + 1] = mg;
+      medCamRgb[pIdx * 3 + 2] = mb;
+      agreeCam[pIdx] = agree / cnt;
+    }
+  }
+
+  return { shifts, isTtView, medCamRgb, agreeCam, refW, refH };
+}
+
+/**
+ * Flood-fills static camera-space background pixels inward from strictly outside the projected
+ * cylinder bounds, stopping at any rotating silhouette boundary or strong color edge inside ROI.
+ */
+function floodTurntableBackgroundMask(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  bounds: { x0: number; y0: number; x1: number; y1: number; rowX0: Int32Array; rowX1: Int32Array },
+  shiftDx: number,
+  shiftDy: number,
+  medCamRgb: Float32Array,
+  agreeCam: Float32Array,
+): { bgFlood: Uint8Array; hasCamRef: Uint8Array } {
+  const total = width * height;
+  const staticCand = new Uint8Array(total);
+  const bgFlood = new Uint8Array(total);
+  const hasCamRef = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  let qHead = 0;
+  let qTail = 0;
+
+  const { y0, y1, rowX0, rowX1 } = bounds;
+
+  for (let y = 0; y < height; y++) {
+    const ry = y + shiftDy;
+    if (ry < 0 || ry >= height) continue;
+    const inY = y >= y0 && y <= y1;
+    const rx0 = inY ? rowX0[y - y0] : 0;
+    const rx1 = inY ? rowX1[y - y0] : -1;
+    const row = y * width;
+    const refRow = ry * width;
+
+    for (let x = 0; x < width; x++) {
+      const rx = x + shiftDx;
+      if (rx < 0 || rx >= width) continue;
+      const refIdx = refRow + rx;
+      const pIdx = row + x;
+      hasCamRef[pIdx] = 1;
+      if (agreeCam[refIdx] < 0.55) continue;
+
+      const p4 = pIdx * 4;
+      const m3 = refIdx * 3;
+      const diff = Math.hypot(
+        rgba[p4] - medCamRgb[m3],
+        rgba[p4 + 1] - medCamRgb[m3 + 1],
+        rgba[p4 + 2] - medCamRgb[m3 + 2],
+      );
+      if (diff >= 28) continue;
+
+      staticCand[pIdx] = 1;
+      const isOutside = !inY || x < rx0 || x > rx1;
+      if (isOutside) {
+        bgFlood[pIdx] = 1;
+        queue[qTail++] = pIdx;
+      }
+    }
+  }
+
+  while (qHead < qTail) {
+    const cur = queue[qHead++];
+    const cy = (cur / width) | 0;
+    const cx = cur - cy * width;
+    const inRoi = cy >= y0 && cy <= y1 && cx >= rowX0[cy - y0] && cx <= rowX1[cy - y0];
+    const c4 = cur * 4;
+    const cr = rgba[c4];
+    const cg = rgba[c4 + 1];
+    const cb = rgba[c4 + 2];
+
+    const tryStep = (nb: number) => {
+      if (bgFlood[nb] === 1 || staticCand[nb] === 0) return;
+      if (inRoi) {
+        const n4 = nb * 4;
+        const stepDist = Math.hypot(rgba[n4] - cr, rgba[n4 + 1] - cg, rgba[n4 + 2] - cb);
+        if (stepDist >= 32) return;
+      }
+      bgFlood[nb] = 1;
+      queue[qTail++] = nb;
+    };
+
+    if (cx > 0) tryStep(cur - 1);
+    if (cx < width - 1) tryStep(cur + 1);
+    if (cy > 0) tryStep(cur - width);
+    if (cy < height - 1) tryStep(cur + width);
+  }
+
+  return { bgFlood, hasCamRef };
+}
+
 /**
  * Multi-view z = baseZM plane-parallax median foreground extractor:
- *  1. Warps all N calibrated views onto the flat z = baseZM floor plane and takes the per-cell median
- *     RGB, automatically recovering the exact empty coaster + all 4 AprilTags + border + desk/carpet
- *     with the 3D miniature completely vanished!
- *  2. Replaces any foot-occluded center disk using clean paper samples from the tag-free surrounding
- *     pockets (when uniform), so the model's base/feet stand out sharply.
- *  3. Projects the clean floor map back into each view with a 5-tap (+/-2 px) minimum chroma-weighted
- *     difference, eliminating tag-edge & coaster-margin halos without EVER punching holes through
- *     models that occlude the rear AprilTags.
- *  4. Falls back seamlessly to row-wise border colors for high-horizon pixels projecting beyond the
- *     floor map (e.g., tall heads against a distant wall at low camera angles).
+ *  1. Normalizes exposure & white-balance drift across views from AprilTag white quiet zones.
+ *  2. Warps all N views onto the z = baseZM floor plane, taking the robust median RGB (handling
+ *     moving shadows & recovering shadow-covered paper pockets inside the coaster footprint).
+ *  3. Detects turntable scans (stationary/hand-held camera + spinning coaster) to flood-fill static
+ *     room backgrounds cleanly up to the silhouette boundary without carving central domes.
+ *  4. Falls back to per-row independent left/right outer strips for hand-orbit or zoomed views,
+ *     and rejects warm-lighting cast shadows via scale-invariant normalized RGB consistency.
  */
 export function extractMultiViewPlaneParallaxMasks(
   views: OrbitScanView[],
   volume: ScanVolume,
   kind: ScanTargetKind = 'mini',
   tagSpecs: BoardTagSpec[] = [],
+  prepared?: { gains: [number, number, number][]; normRgbas: Uint8ClampedArray[] },
 ): Uint8Array[] {
   if (views.every((v) => v.mask && v.mask.length === v.width * v.height)) {
     return views.map((v) => v.mask!);
@@ -690,6 +1150,8 @@ export function extractMultiViewPlaneParallaxMasks(
     return views.map((v) => extractOrbitForegroundMask(v, volume, tagSpecs));
   }
 
+  const { normRgbas } = prepared ?? computePerViewExposureGains(views, tagSpecs);
+
   // 1. Build clean z = baseZM median ortho-map centered on the scan volume.
   const mapSize = 220;
   const mapHalf = Math.max(volume.radiusM * 2.2, kind === 'terrain' ? 0.26 : 0.21);
@@ -702,6 +1164,9 @@ export function extractMultiViewPlaneParallaxMasks(
   const rArr = new Float32Array(views.length);
   const gArr = new Float32Array(views.length);
   const bArr = new Float32Array(views.length);
+  const rTmp = new Float32Array(views.length);
+  const gTmp = new Float32Array(views.length);
+  const bTmp = new Float32Array(views.length);
   const dArr = new Float32Array(views.length);
 
   for (let my = 0; my < mapSize; my++) {
@@ -718,17 +1183,18 @@ export function extractMultiViewPlaneParallaxMasks(
         const v = views[k];
         if (u < 1 || u >= v.width - 1 || vp < 1 || vp >= v.height - 1) continue;
         const idx = (vp * v.width + u) * 4;
-        rArr[cnt] = v.rgba[idx];
-        gArr[cnt] = v.rgba[idx + 1];
-        bArr[cnt] = v.rgba[idx + 2];
+        const rgba = normRgbas[k];
+        rArr[cnt] = rgba[idx];
+        gArr[cnt] = rgba[idx + 1];
+        bArr[cnt] = rgba[idx + 2];
         cnt++;
       }
       if (cnt >= 3) {
-        // Compute per-channel median AND cross-view MAD so non-planar backgrounds (walls, vertical
-        // box sides, chair legs) automatically mark themselves invalid and use row-border fallback!
-        const rTmp = rArr.slice(0, cnt);
-        const gTmp = gArr.slice(0, cnt);
-        const bTmp = bArr.slice(0, cnt);
+        for (let i = 0; i < cnt; i++) {
+          rTmp[i] = rArr[i];
+          gTmp[i] = gArr[i];
+          bTmp[i] = bArr[i];
+        }
         const mr = medianOfSmall(rTmp, cnt);
         const mg = medianOfSmall(gTmp, cnt);
         const mb = medianOfSmall(bTmp, cnt);
@@ -736,10 +1202,9 @@ export function extractMultiViewPlaneParallaxMasks(
           dArr[i] = Math.hypot(rArr[i] - mr, gArr[i] - mg, bArr[i] - mb);
         }
         medianOfSmall(dArr, cnt);
-        // Require at least ~75% of views to agree on this (X, Y, z0) color; off-plane walls,
-        // vertical box sides, or room clutter disagree across >25% of views and use border fallback!
-        const p75 = dArr[Math.min(cnt - 1, Math.floor((cnt - 1) * 0.75))];
-        if (p75 < 42) {
+        // Require ~65% cross-view agreement (tolerates moving shadows in up to 35% of views).
+        const p65 = dArr[Math.min(cnt - 1, Math.floor((cnt - 1) * 0.65))];
+        if (p65 < 42) {
           const mIdx = my * mapSize + mx;
           mapR[mIdx] = mr;
           mapG[mIdx] = mg;
@@ -751,7 +1216,7 @@ export function extractMultiViewPlaneParallaxMasks(
   }
 
   // 2. Sample clean paper/mat color from tag-free pockets surrounding the object center,
-  //    and replace foot-occluded center-stage cells when the coaster stage is uniform.
+  //    replace the foot-occluded center disk, and fill shadow-occluded paper holes.
   const pR: number[] = [];
   const pG: number[] = [];
   const pB: number[] = [];
@@ -793,7 +1258,6 @@ export function extractMultiViewPlaneParallaxMasks(
     const medG = pG[pG.length >> 1];
     const medB = pB[pB.length >> 1];
 
-    // Check uniformity (MAD) so we only fill uniform coaster/mat stages.
     let madSum = 0;
     for (let i = 0; i < pR.length; i += 2) {
       madSum += Math.hypot(pR[i] - medR, pG[i] - medG, pB[i] - medB);
@@ -802,26 +1266,65 @@ export function extractMultiViewPlaneParallaxMasks(
 
     if (meanDev < 38) {
       cleanedCenterWithPaper = true;
+      const sheetHalfX = kind === 'terrain' ? 0.114 : 0.088;
+      const sheetHalfY = kind === 'terrain' ? 0.091 : 0.096;
+      const rB = new Float32Array(views.length);
+      const gB = new Float32Array(views.length);
+      const bB = new Float32Array(views.length);
+
       for (let my = 0; my < mapSize; my++) {
         const wy = volume.centerYM - mapHalf + (my + 0.5) * cellStep;
         const dy = wy - volume.centerYM;
         for (let mx = 0; mx < mapSize; mx++) {
           const wx = volume.centerXM - mapHalf + (mx + 0.5) * cellStep;
           const dx = wx - volume.centerXM;
+          const mIdx = my * mapSize + mx;
           if (Math.hypot(dx, dy) < cleanR) {
-            const mIdx = my * mapSize + mx;
             mapR[mIdx] = medR;
             mapG[mIdx] = medG;
             mapB[mIdx] = medB;
             mapValid[mIdx] = 1;
+          } else if (
+            mapValid[mIdx] === 0 &&
+            Math.abs(dx) < sheetHalfX &&
+            Math.abs(dy) < sheetHalfY &&
+            !isNearTag(wx, wy)
+          ) {
+            // Recover shadow/hand-occluded coaster paper cells if bright views match uniform paper.
+            let cnt = 0;
+            for (let k = 0; k < views.length; k++) {
+              const H = homos[k]!.H;
+              const denom = H[6] * wx + H[7] * wy + H[8];
+              if (denom <= 0.04) continue;
+              const u = Math.round((H[0] * wx + H[1] * wy + H[2]) / denom);
+              const vp = Math.round((H[3] * wx + H[4] * wy + H[5]) / denom);
+              const v = views[k];
+              if (u < 1 || u >= v.width - 1 || vp < 1 || vp >= v.height - 1) continue;
+              const idx = (vp * v.width + u) * 4;
+              const rgba = normRgbas[k];
+              rB[cnt] = rgba[idx];
+              gB[cnt] = rgba[idx + 1];
+              bB[cnt] = rgba[idx + 2];
+              cnt++;
+            }
+            if (cnt >= 3) {
+              medianOfSmall(rB, cnt);
+              medianOfSmall(gB, cnt);
+              medianOfSmall(bB, cnt);
+              const qIdx = Math.min(cnt - 1, Math.floor(cnt * 0.75));
+              if (Math.hypot(rB[qIdx] - medR, gB[qIdx] - medG, bB[qIdx] - medB) < 36) {
+                mapR[mIdx] = medR;
+                mapG[mIdx] = medG;
+                mapB[mIdx] = medB;
+                mapValid[mIdx] = 1;
+              }
+            }
           }
         }
       }
     }
   }
 
-  // If no uniform outer coaster ring was available, clear the inner foot-footprint disk from the
-  // floor map so the object's own base never masks itself out; row-border fallback handles it cleanly.
   if (!cleanedCenterWithPaper) {
     const footR = Math.min(cleanR, volume.radiusM * 0.72);
     for (let my = 0; my < mapSize; my++) {
@@ -837,7 +1340,10 @@ export function extractMultiViewPlaneParallaxMasks(
     }
   }
 
-  // 3. Project the clean floor map into each view and compute 5-tap parallax + chroma masks.
+  // 3. Detect optional turntable camera-space static room background.
+  const ttModel = estimateTurntableCameraBackground(views, normRgbas, volume);
+
+  // 4. Project the clean floor map into each view and compute 5-tap parallax + chroma + turntable masks.
   const tapOffsets = [
     [0, 0],
     [-2, 0],
@@ -854,19 +1360,36 @@ export function extractMultiViewPlaneParallaxMasks(
       continue;
     }
 
-    const { width, height, rgba } = v;
+    const { width, height } = v;
+    const rgba = normRgbas[k];
     const mask = new Uint8Array(width * height);
-    const roi = projectScanRoi(v, volume);
-    if (!roi) {
+    const bounds = computeRowCylinderBounds(v, volume);
+    if (!bounds) {
       masks.push(mask);
       continue;
     }
 
-    const x0 = Math.max(2, roi.x0);
-    const x1 = Math.min(width - 3, roi.x1);
-    const y0 = Math.max(2, roi.y0);
-    const y1 = Math.min(height - 3, roi.y1);
+    const x0 = Math.max(2, bounds.x0);
+    const x1 = Math.min(width - 3, bounds.x1);
+    const y0 = Math.max(2, bounds.y0);
+    const y1 = Math.min(height - 3, bounds.y1);
     const Hi = homos[k]!.Hinv;
+
+    const isTtView = ttModel !== null && ttModel.isTtView[k];
+    const ttResult = isTtView
+      ? floodTurntableBackgroundMask(
+          rgba,
+          width,
+          height,
+          bounds,
+          ttModel!.shifts[k][0],
+          ttModel!.shifts[k][1],
+          ttModel!.medCamRgb,
+          ttModel!.agreeCam,
+        )
+      : null;
+    const bgFlood = ttResult?.bgFlood ?? null;
+    const hasCamRef = ttResult?.hasCamRef ?? null;
 
     const px0 = Math.max(0, x0 - 2);
     const px1 = Math.min(width - 1, x1 + 2);
@@ -904,18 +1427,27 @@ export function extractMultiViewPlaneParallaxMasks(
 
     for (let y = y0; y <= y1; y++) {
       const row = y * width;
-      // Lazy row-border fallback ONLY if a high-horizon / off-plane pixel has no valid floor-map entry.
-      let fallbackComputed = false;
-      let fbValid = false;
-      let fbR = 0, fbG = 0, fbB = 0, fbThresh = 42;
+      const bIdx = y - bounds.y0;
+      const rxStart = Math.max(x0, bounds.rowX0[bIdx]);
+      const rxEnd = Math.min(x1, bounds.rowX1[bIdx]);
 
-      for (let x = x0; x <= x1; x++) {
-        const pIdx = (row + x) * 4;
+      let stripComputed = false;
+      let hasLeft = false, lR = 0, lG = 0, lB = 0;
+      let hasRight = false, rR = 0, rG = 0, rB = 0;
+
+      for (let x = rxStart; x <= rxEnd; x++) {
+        const pCenter = row + x;
+        if (bgFlood && bgFlood[pCenter] === 1) continue;
+
+        const pIdx = pCenter * 4;
         const cr = rgba[pIdx];
         const cg = rgba[pIdx + 1];
         const cb = rgba[pIdx + 2];
 
         let minScore = Infinity;
+        let matchedBr = 128;
+        let matchedBg = 128;
+        let matchedBb = 128;
         let matchedBgLum = 128;
         let validTaps = 0;
 
@@ -929,56 +1461,86 @@ export function extractMultiViewPlaneParallaxMasks(
           const s = colorChromaDiff(cr, cg, cb, br, bg, bb);
           if (s < minScore) {
             minScore = s;
+            matchedBr = br;
+            matchedBg = bg;
+            matchedBb = bb;
             matchedBgLum = 0.299 * br + 0.587 * bg + 0.114 * bb;
           }
         }
 
         if (validTaps > 0) {
           const lum = 0.299 * cr + 0.587 * cg + 0.114 * cb;
-          const sat = Math.max(cr, cg, cb) - Math.min(cr, cg, cb);
+          const scale = lum / Math.max(1, matchedBgLum);
+          const relErr = Math.hypot(
+            cr - matchedBr * scale,
+            cg - matchedBg * scale,
+            cb - matchedBb * scale,
+          );
           const isSoftShadow =
-            matchedBgLum > 165 && sat < 16 && lum > matchedBgLum * 0.62 && lum < matchedBgLum;
+            matchedBgLum > 140 &&
+            lum > matchedBgLum * 0.48 &&
+            lum < matchedBgLum &&
+            relErr < 18;
           if (!isSoftShadow && minScore > 36) {
-            mask[row + x] = 1;
+            mask[pCenter] = 1;
           }
+        } else if (bgFlood && hasCamRef && hasCamRef[pCenter] === 1) {
+          // Turntable mode: off-plane pixels covered by the camera reference that could not be
+          // reached by outer static background flood are foreground.
+          mask[pCenter] = 1;
         } else {
-          // Off-plane wall/horizon pixels: estimate background strictly from left/right outer strips (or top row).
-          if (!fallbackComputed) {
-            fallbackComputed = true;
-            let sR = 0, sG = 0, sB = 0, sCnt = 0;
-            for (let off = 4; off <= 24; off += 4) {
-              const lx = x0 - off;
-              const rx = x1 + off;
+          // Non-turntable (hand-orbit / zoomed): evaluate left & right outer cylinder margins independently.
+          if (!stripComputed) {
+            stripComputed = true;
+            let sCnt = 0;
+            for (let off = 4; off <= 28; off += 4) {
+              const lx = rxStart - off;
               if (lx >= 1) {
                 const p = (row + lx) * 4;
-                sR += rgba[p]; sG += rgba[p + 1]; sB += rgba[p + 2]; sCnt++;
-              }
-              if (rx < width - 1) {
-                const p = (row + rx) * 4;
-                sR += rgba[p]; sG += rgba[p + 1]; sB += rgba[p + 2]; sCnt++;
-              }
-            }
-            if (sCnt === 0) {
-              const edgeRow = Math.max(1, y0 - 2) * width;
-              for (let ex = 2; ex < width - 2; ex += Math.max(2, (width / 16) | 0)) {
-                const p = (edgeRow + ex) * 4;
-                sR += rgba[p]; sG += rgba[p + 1]; sB += rgba[p + 2]; sCnt++;
+                lR += rgba[p]; lG += rgba[p + 1]; lB += rgba[p + 2]; sCnt++;
               }
             }
             if (sCnt > 0) {
-              fbR = sR / sCnt; fbG = sG / sCnt; fbB = sB / sCnt;
-              fbThresh = 42;
-              fbValid = true;
+              lR /= sCnt; lG /= sCnt; lB /= sCnt;
+              hasLeft = true;
+            }
+            sCnt = 0;
+            for (let off = 4; off <= 28; off += 4) {
+              const rx = rxEnd + off;
+              if (rx < width - 1) {
+                const p = (row + rx) * 4;
+                rR += rgba[p]; rG += rgba[p + 1]; rB += rgba[p + 2]; sCnt++;
+              }
+            }
+            if (sCnt > 0) {
+              rR /= sCnt; rG /= sCnt; rB /= sCnt;
+              hasRight = true;
+            }
+            if (!hasLeft && !hasRight) {
+              const edgeRow = Math.max(1, y0 - 2) * width;
+              let eCnt = 0;
+              for (let ex = 2; ex < width - 2; ex += Math.max(2, (width / 16) | 0)) {
+                const p = (edgeRow + ex) * 4;
+                lR += rgba[p]; lG += rgba[p + 1]; lB += rgba[p + 2]; eCnt++;
+              }
+              if (eCnt > 0) {
+                lR /= eCnt; lG /= eCnt; lB /= eCnt;
+                hasLeft = true;
+              }
             }
           }
-          if (fbValid && colorChromaDiff(cr, cg, cb, fbR, fbG, fbB) > fbThresh) {
-            mask[row + x] = 1;
+
+          let minDist = Infinity;
+          if (hasLeft) minDist = Math.min(minDist, colorChromaDiff(cr, cg, cb, lR, lG, lB));
+          if (hasRight) minDist = Math.min(minDist, colorChromaDiff(cr, cg, cb, rR, rG, rB));
+          if (minDist < Infinity && minDist > 40) {
+            mask[pCenter] = 1;
           }
         }
       }
     }
 
-    // 3x3 majority denoise + small-speckle removal + internal enclosed hole fill (no base-disconnect deletion!).
+    // 3x3 majority denoise + small-speckle removal + internal enclosed hole fill.
     const clean = new Uint8Array(width * height);
     for (let y = Math.max(1, y0); y <= Math.min(height - 2, y1); y++) {
       const r = y * width;
@@ -994,7 +1556,7 @@ export function extractMultiViewPlaneParallaxMasks(
     const visited = new Uint8Array(width * height);
     const queue = new Int32Array((x1 - x0 + 3) * (y1 - y0 + 3));
     const out = new Uint8Array(width * height);
-    const minCompPx = Math.max(24, Math.round((x1 - x0) * (y1 - y0) * 0.0005));
+    const minCompPx = Math.max(24, Math.round((x1 - x0) * (y1 - y0) * 0.001));
 
     for (let y = y0; y <= y1; y++) {
       for (let x = x0; x <= x1; x++) {
@@ -1019,6 +1581,8 @@ export function extractMultiViewPlaneParallaxMasks(
       }
     }
 
+    // Fill only small enclosed pinholes (<= 48 px) so genuine open gaps (between legs, under claws,
+    // inside ruin windows) remain open and never trap background paper pixels inside the silhouette!
     const bgReach = new Uint8Array(width * height);
     let fHead = 0;
     let fTail = 0;
@@ -1044,9 +1608,25 @@ export function extractMultiViewPlaneParallaxMasks(
       if (cy < y1 && out[cur + width] === 0 && bgReach[cur + width] === 0) { bgReach[cur + width] = 1; queue[fTail++] = cur + width; }
     }
     for (let y = y0; y <= y1; y++) {
-      const r = y * width;
       for (let x = x0; x <= x1; x++) {
-        if (out[r + x] === 0 && bgReach[r + x] === 0) out[r + x] = 1;
+        const start = y * width + x;
+        if (out[start] !== 0 || bgReach[start] !== 0) continue;
+        let head = 0;
+        let tail = 0;
+        bgReach[start] = 1;
+        queue[tail++] = start;
+        while (head < tail) {
+          const cur = queue[head++];
+          const cy = (cur / width) | 0;
+          const cx = cur - cy * width;
+          if (cx > x0 && out[cur - 1] === 0 && bgReach[cur - 1] === 0) { bgReach[cur - 1] = 1; queue[tail++] = cur - 1; }
+          if (cx < x1 && out[cur + 1] === 0 && bgReach[cur + 1] === 0) { bgReach[cur + 1] = 1; queue[tail++] = cur + 1; }
+          if (cy > y0 && out[cur - width] === 0 && bgReach[cur - width] === 0) { bgReach[cur - width] = 1; queue[tail++] = cur - width; }
+          if (cy < y1 && out[cur + width] === 0 && bgReach[cur + width] === 0) { bgReach[cur + width] = 1; queue[tail++] = cur + width; }
+        }
+        if (tail <= 48) {
+          for (let i = 0; i < tail; i++) out[queue[i]] = 1;
+        }
       }
     }
 
@@ -1148,6 +1728,18 @@ function findTightObjectVolume(
   };
 }
 
+function selectInlierViewIndices(views: OrbitScanView[]): number[] {
+  const all = views.map((_, i) => i);
+  if (views.length < 9) return all;
+  const errs = views
+    .map((v) => (Number.isFinite(v.pose.reprojErrorPx) ? v.pose.reprojErrorPx : 5))
+    .sort((a, b) => a - b);
+  const medErr = errs[errs.length >> 1];
+  const cutoff = Math.max(1.25, medErr * 2.6);
+  const kept = all.filter((i) => (views[i].pose.reprojErrorPx ?? 0) <= cutoff);
+  return kept.length >= 8 ? kept : all;
+}
+
 /**
  * Reconstructs a watertight, vertex-colored, metric 3D surface mesh from calibrated multi-view
  * orbit images around a fiducial anchor using:
@@ -1165,6 +1757,7 @@ export function reconstructMeshDataFromOrbitViews(
     consensusThreshold?: number;
     tagSpecs?: BoardTagSpec[];
     precomputedMasks?: Uint8Array[];
+    normalizedRgbas?: Uint8ClampedArray[];
   } = {},
 ): ReconstructedMeshData {
   if (views.length < 3) {
@@ -1174,14 +1767,24 @@ export function reconstructMeshDataFromOrbitViews(
   const nx = options.gridXY ?? 56;
   const ny = options.gridXY ?? 56;
   const nz = options.gridZ ?? 64;
-  // High consensus (0.85+) produces crisp miniature limbs & weapons instead of bloated cylinders!
-  const consensusThreshold = options.consensusThreshold ?? (views.length >= 8 ? 0.85 : 0.8);
+  // High consensus (0.80+) produces crisp miniature limbs & weapons instead of bloated cylinders!
+  const consensusThreshold = options.consensusThreshold ?? (views.length >= 8 ? 0.82 : 0.78);
+
+  const prepared =
+    options.normalizedRgbas && options.normalizedRgbas.length === views.length
+      ? { gains: views.map(() => [1, 1, 1] as [number, number, number]), normRgbas: options.normalizedRgbas }
+      : computePerViewExposureGains(views, options.tagSpecs ?? []);
 
   // 1. Obtain foreground silhouette masks for all views (prefer multi-view plane-parallax model).
   const masks =
     options.precomputedMasks && options.precomputedMasks.length === views.length
       ? options.precomputedMasks
-      : extractMultiViewPlaneParallaxMasks(views, volume, 'mini', options.tagSpecs);
+      : extractMultiViewPlaneParallaxMasks(views, volume, 'mini', options.tagSpecs, prepared);
+
+  const inlierIdxs = selectInlierViewIndices(views);
+  const activeViews = inlierIdxs.map((i) => views[i]);
+  const activeMasks = inlierIdxs.map((i) => masks[i]);
+  const activeRgbas = inlierIdxs.map((i) => prepared.normRgbas[i]);
 
   // 2. Carve padded 3D occupancy scalar field (1-voxel zero border guarantees watertight surface).
   const px = nx + 2;
@@ -1210,18 +1813,18 @@ export function reconstructMeshDataFromOrbitViews(
 
         let seen = 0;
         let hits = 0;
-        for (let k = 0; k < views.length; k++) {
-          const v = views[k];
+        for (let k = 0; k < activeViews.length; k++) {
+          const v = activeViews[k];
           const p = projectBoardPoint(v.pose, v.intrinsics, [wx, wy, wz]);
           if (p.zCam <= 0.03) continue;
           const u = Math.round(p.u);
           const vp = Math.round(p.v);
           if (u < 0 || u >= v.width || vp < 0 || vp >= v.height) continue;
           seen++;
-          if (masks[k][vp * v.width + u] > 0) hits++;
+          if (activeMasks[k][vp * v.width + u] > 0) hits++;
         }
 
-        if (seen >= Math.min(4, views.length)) {
+        if (seen >= Math.min(4, activeViews.length)) {
           const frac = hits / seen;
           if (frac >= consensusThreshold) {
             field[idx3(ix + 1, iy + 1, iz + 1)] = frac;
@@ -1254,8 +1857,10 @@ export function reconstructMeshDataFromOrbitViews(
   const colors = projectVertexColorsFromViews(
     rawMesh.positions,
     normals,
-    views,
-    masks,
+    rawMesh.indices,
+    activeViews,
+    activeMasks,
+    activeRgbas,
     field,
     px,
     py,
@@ -1545,21 +2150,25 @@ export async function runOrbitScanReconstruction(
   options.onProgress?.('Auto-calibrating camera lens from fiducials...');
   const { views, calibratedFovDeg, resolvedTagSpecs } = autoCalibrateViewsFromTags(rawViews, initialTagSpecs);
 
-  // Generous coarse search volume so tall figures and outstretched arms/weapons are never clipped.
+  // Generous coarse search volume keeping tight left/right room-background margins inside portrait frames.
   const searchVolume: ScanVolume = {
     centerXM: volume.centerXM,
     centerYM: volume.centerYM,
     baseZM: volume.baseZM,
-    radiusM: Math.max(volume.radiusM, kind === 'mini' ? 0.092 : 0.125),
-    heightM: Math.max(volume.heightM, kind === 'mini' ? 0.155 : 0.2),
+    radiusM: Math.max(volume.radiusM, kind === 'mini' ? 0.068 : 0.125),
+    heightM: Math.max(volume.heightM, kind === 'mini' ? 0.14 : 0.2),
   };
 
   const gridXY = kind === 'mini' ? 68 : 64;
   const gridZ = kind === 'mini' ? 76 : 56;
-  const consensusThreshold = views.length >= 10 ? 0.9 : views.length >= 8 ? 0.85 : 0.78;
+  const inlierIdxs = selectInlierViewIndices(views);
+  const inlierViews = inlierIdxs.map((i) => views[i]);
+  const consensusThreshold = inlierViews.length >= 10 ? 0.82 : inlierViews.length >= 8 ? 0.8 : 0.76;
 
   options.onProgress?.(`Extracting ${views.length} plane-parallax silhouettes & carving 3D mesh...`);
-  const masks = extractMultiViewPlaneParallaxMasks(views, searchVolume, kind, resolvedTagSpecs);
+  const prepared = computePerViewExposureGains(views, resolvedTagSpecs);
+  const masks = extractMultiViewPlaneParallaxMasks(views, searchVolume, kind, resolvedTagSpecs, prepared);
+  const inlierMasks = inlierIdxs.map((i) => masks[i]);
 
   let diagnostics: ScanReconstructionDiagnostics | undefined;
   if (options.collectDiagnostics) {
@@ -1589,7 +2198,7 @@ export async function runOrbitScanReconstruction(
   }
 
   // 2-pass tight auto-fit: locate exact object bounds in a fast coarse pass, then carve at high resolution!
-  const tightVolume = findTightObjectVolume(views, masks, searchVolume, consensusThreshold) ?? searchVolume;
+  const tightVolume = findTightObjectVolume(inlierViews, inlierMasks, searchVolume, consensusThreshold) ?? searchVolume;
 
   let meshData: ReconstructedMeshData;
   try {
@@ -1599,6 +2208,7 @@ export async function runOrbitScanReconstruction(
       consensusThreshold,
       tagSpecs: resolvedTagSpecs,
       precomputedMasks: masks,
+      normalizedRgbas: prepared.normRgbas,
     });
   } catch (err) {
     if (diagnostics) {
@@ -1910,8 +2520,10 @@ function computeVertexNormals(positions: Float32Array, indices: Uint32Array): Fl
 function projectVertexColorsFromViews(
   positions: Float32Array,
   normals: Float32Array,
+  indices: Uint32Array,
   views: OrbitScanView[],
   masks: Uint8Array[],
+  normRgbas: Uint8ClampedArray[],
   field: Float32Array,
   px: number,
   py: number,
@@ -1926,7 +2538,12 @@ function projectVertexColorsFromViews(
 ): Float32Array {
   const nVerts = positions.length / 3;
   const colors = new Float32Array(nVerts * 3);
+  const hasColor = new Uint8Array(nVerts);
   const camCenters = views.map((v) => getCameraCenterInBoard(v.pose));
+  const poseQualities = views.map((v) => {
+    const err = Number.isFinite(v.pose.reprojErrorPx) ? v.pose.reprojErrorPx : 0.5;
+    return 1 / (1 + (err / 0.75) ** 2);
+  });
   const stepDist = Math.min(dx, dy, dz) * 1.35;
 
   // Build 1-px eroded interior masks so edge anti-aliasing against coaster/paper never bleeds onto the mesh.
@@ -1969,10 +2586,10 @@ function projectVertexColorsFromViews(
     let bSum = 0;
     let wSum = 0;
 
-    let fbR = 0;
-    let fbG = 0;
-    let fbB = 0;
-    let fbW = 0;
+    let nearR = 0;
+    let nearG = 0;
+    let nearB = 0;
+    let nearW = 0;
 
     for (let k = 0; k < views.length; k++) {
       const cam = camCenters[k];
@@ -1996,24 +2613,39 @@ function projectVertexColorsFromViews(
 
       if (isOccluded(vx, vy, vz, ux, uy, uz, dist)) continue;
 
-      const pIdx = (vp * v.width + u) * 4;
-      const lr = srgbToLinear(v.rgba[pIdx] / 255);
-      const lg = srgbToLinear(v.rgba[pIdx + 1] / 255);
-      const lb = srgbToLinear(v.rgba[pIdx + 2] / 255);
-      const baseW = cosAngle * cosAngle;
-
+      const baseW = cosAngle * cosAngle * poseQualities[k];
+      const rgba = normRgbas[k];
       const mIdx = vp * v.width + u;
+
       if (masks[k][mIdx] > 0) {
+        const pIdx = mIdx * 4;
+        const lr = srgbToLinear(rgba[pIdx] / 255);
+        const lg = srgbToLinear(rgba[pIdx + 1] / 255);
+        const lb = srgbToLinear(rgba[pIdx + 2] / 255);
         const w = baseW * (erodedMasks[k][mIdx] > 0 ? 1.0 : 0.15);
         rSum += lr * w;
         gSum += lg * w;
         bSum += lb * w;
         wSum += w;
       } else {
-        fbR += lr * baseW;
-        fbG += lg * baseW;
-        fbB += lb * baseW;
-        fbW += baseW;
+        // Check 1-px neighborhood for a foreground pixel (never sample background coaster/table!).
+        let foundNb = -1;
+        for (const [ox, oy] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
+          const nIdx = (vp + oy) * v.width + (u + ox);
+          if (erodedMasks[k][nIdx] > 0) {
+            foundNb = nIdx;
+            break;
+          }
+          if (foundNb < 0 && masks[k][nIdx] > 0) foundNb = nIdx;
+        }
+        if (foundNb >= 0) {
+          const pIdx = foundNb * 4;
+          const w = baseW * 0.25;
+          nearR += srgbToLinear(rgba[pIdx] / 255) * w;
+          nearG += srgbToLinear(rgba[pIdx + 1] / 255) * w;
+          nearB += srgbToLinear(rgba[pIdx + 2] / 255) * w;
+          nearW += w;
+        }
       }
     }
 
@@ -2021,14 +2653,56 @@ function projectVertexColorsFromViews(
       colors[i * 3] = rSum / wSum;
       colors[i * 3 + 1] = gSum / wSum;
       colors[i * 3 + 2] = bSum / wSum;
-    } else if (fbW > 1e-5) {
-      colors[i * 3] = fbR / fbW;
-      colors[i * 3 + 1] = fbG / fbW;
-      colors[i * 3 + 2] = fbB / fbW;
-    } else {
-      colors[i * 3] = 0.25;
-      colors[i * 3 + 1] = 0.27;
-      colors[i * 3 + 2] = 0.3;
+      hasColor[i] = 1;
+    } else if (nearW > 1e-5) {
+      colors[i * 3] = nearR / nearW;
+      colors[i * 3 + 1] = nearG / nearW;
+      colors[i * 3 + 2] = nearB / nearW;
+      hasColor[i] = 1;
+    }
+  }
+
+  // Diffuse colors into unseen underside/crevice vertices from neighboring mesh vertices.
+  const neighbors: number[][] = Array.from({ length: nVerts }, () => []);
+  for (let i = 0; i < indices.length; i += 3) {
+    const a = indices[i], b = indices[i + 1], c = indices[i + 2];
+    neighbors[a].push(b, c);
+    neighbors[b].push(a, c);
+    neighbors[c].push(a, b);
+  }
+
+  for (let pass = 0; pass < 6; pass++) {
+    let updated = 0;
+    const newlyColored: number[] = [];
+    for (let i = 0; i < nVerts; i++) {
+      if (hasColor[i]) continue;
+      const nbs = neighbors[i];
+      let sr = 0, sg = 0, sb = 0, cnt = 0;
+      for (let j = 0; j < nbs.length; j++) {
+        const nb = nbs[j];
+        if (!hasColor[nb]) continue;
+        sr += colors[nb * 3];
+        sg += colors[nb * 3 + 1];
+        sb += colors[nb * 3 + 2];
+        cnt++;
+      }
+      if (cnt > 0) {
+        colors[i * 3] = (sr / cnt) * 0.88;
+        colors[i * 3 + 1] = (sg / cnt) * 0.88;
+        colors[i * 3 + 2] = (sb / cnt) * 0.88;
+        newlyColored.push(i);
+        updated++;
+      }
+    }
+    for (const i of newlyColored) hasColor[i] = 1;
+    if (updated === 0) break;
+  }
+
+  for (let i = 0; i < nVerts; i++) {
+    if (!hasColor[i]) {
+      colors[i * 3] = 0.14;
+      colors[i * 3 + 1] = 0.14;
+      colors[i * 3 + 2] = 0.16;
     }
   }
 

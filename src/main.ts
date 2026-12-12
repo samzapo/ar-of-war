@@ -59,12 +59,14 @@ import {
   Correspondence2D3D,
   estimateCameraIntrinsics,
   getCameraCenterInBoard,
+  projectBoardPoint,
   solveBoardPoseFromTags,
 } from './vision/pnpSolver';
 import { PoseTrackerFilter } from './vision/poseFilter';
 import { SlamFeatureViz, VisualFeatureSlam } from './vision/visualSlam';
 
 type ActiveTool = 'none' | 'measure' | 'place-unit' | 'place-terrain';
+type OrbitScanPhase = 'ready' | 'capturing' | 'awaiting-swap';
 
 interface OrbitScanSession {
   kind: ScanTargetKind;
@@ -73,7 +75,8 @@ interface OrbitScanSession {
   sectors: Map<number, OrbitScanView>;
   currentSector: number;
   lastCaptureMs: number;
-  awaitingSwap: boolean;
+  phase: OrbitScanPhase;
+  captureStartedAtMs: number;
   prevFrameLuma: Uint8Array | null;
 }
 
@@ -176,6 +179,7 @@ class ArOfWarApp {
   private verticalFovDeg = 60;
   private showTagOverlay = true;
   private cameraStream: MediaStream | null = null;
+  private cameraStartedAtMs = 0;
   private detectTimer = 0;
   private toastTimer = 0;
   private latestRawPose: BoardCameraPose | null = null;
@@ -557,7 +561,8 @@ class ArOfWarApp {
     el<HTMLButtonElement>('btn-print-mini-coaster').addEventListener('click', () => openPrintableScanCoaster('mini'));
     el<HTMLButtonElement>('btn-print-terrain-coaster').addEventListener('click', () => openPrintableScanCoaster('terrain'));
 
-    // Live AR 360-degree Orbit Scanner HUD controls (minimal zero-knob UI + instant Scan Next).
+    // Live AR 360-degree Orbit Scanner HUD controls (aim first -> tap Start Scan -> auto-build on 12/12).
+    el<HTMLButtonElement>('btn-scan-start').addEventListener('click', () => this.startOrbitScanCapture());
     el<HTMLButtonElement>('btn-scan-next').addEventListener('click', () => this.startNextQueuedScan());
     el<HTMLButtonElement>('btn-scan-reconstruct').addEventListener('click', () => this.enqueueCurrentOrbitScan());
     el<HTMLButtonElement>('btn-scan-print-coaster').addEventListener('click', () => {
@@ -745,6 +750,7 @@ class ArOfWarApp {
       }
       this.videoEl.srcObject = this.cameraStream;
       await this.videoEl.play();
+      this.cameraStartedAtMs = performance.now();
       this.trackerFilter.reset();
       this.visualSlam.reset();
       this.startDetectionLoop();
@@ -1495,7 +1501,8 @@ class ArOfWarApp {
       sectors: new Map(),
       currentSector: -1,
       lastCaptureMs: 0,
-      awaitingSwap: false,
+      phase: 'ready',
+      captureStartedAtMs: 0,
       prevFrameLuma: null,
     };
 
@@ -1504,21 +1511,52 @@ class ArOfWarApp {
     el<HTMLElement>('bottom-bar').classList.add('hidden');
     el<HTMLElement>('scan-hud').classList.remove('hidden');
 
-    this.prepareScanHudForCapture(kind);
+    this.prepareScanHudForReady(kind);
     this.renderScanCompassRing();
-    this.toast('Point at the printed Coaster (or Tag) and slowly orbit 360° — auto-capturing!');
+    this.toast('Point at the printed Coaster (or Tag), frame the model, then tap Start Scan!');
+  }
+
+  private prepareScanHudForReady(kind: ScanTargetKind): void {
+    const label = kind === 'mini' ? 'Miniature' : 'Terrain';
+    el<HTMLElement>('scan-hud-title').textContent = `Ready to Scan ${label} (0/12)`;
+    el<HTMLElement>('scan-hud-sub').textContent =
+      'Aim at the printed Coaster at a medium-low (~25–45°) angle so the whole model fits comfortably in view, hold steady, then tap Start Scan.';
+    el<HTMLInputElement>('input-scan-name').value =
+      kind === 'mini' ? `Scanned Mini ${this.scanSequenceNum}` : `Scanned Terrain ${this.scanSequenceNum}`;
+    el<HTMLButtonElement>('btn-scan-start').classList.remove('hidden');
+    el<HTMLButtonElement>('btn-scan-next').classList.add('hidden');
+    el<HTMLButtonElement>('btn-scan-reconstruct').classList.add('hidden');
+    el<HTMLButtonElement>('btn-scan-reconstruct').disabled = true;
   }
 
   private prepareScanHudForCapture(kind: ScanTargetKind): void {
     const title = kind === 'mini' ? 'Scanning Miniature (Auto 360°)' : 'Scanning Terrain (Auto 360°)';
     el<HTMLElement>('scan-hud-title').textContent = title;
     el<HTMLElement>('scan-hud-sub').textContent =
-      'Orbit smoothly at a medium-low (~25–45°) angle keeping the coaster tags visible. At 12/12 it builds in the background so you can immediately scan the next model.';
+      'Slowly spin the Coaster (or orbit around it) keeping tags visible and the model centered. Auto-builds in the background at 12/12.';
     el<HTMLInputElement>('input-scan-name').value =
       kind === 'mini' ? `Scanned Mini ${this.scanSequenceNum}` : `Scanned Terrain ${this.scanSequenceNum}`;
+    el<HTMLButtonElement>('btn-scan-start').classList.add('hidden');
     el<HTMLButtonElement>('btn-scan-next').classList.add('hidden');
     el<HTMLButtonElement>('btn-scan-reconstruct').classList.remove('hidden');
     el<HTMLButtonElement>('btn-scan-reconstruct').disabled = true;
+  }
+
+  private startOrbitScanCapture(): void {
+    const sess = this.scanSession;
+    if (!sess) return;
+    sess.sectors.clear();
+    sess.lastCaptureMs = 0;
+    sess.phase = 'capturing';
+    sess.captureStartedAtMs = performance.now();
+    sess.prevFrameLuma = null;
+    this.prepareScanHudForCapture(sess.kind);
+    this.renderScanCompassRing();
+    this.debugRecorder.recordEvent('scan_started', `User started scan capture for "${el<HTMLInputElement>('input-scan-name').value}"`, {
+      kind: sess.kind,
+      usingCoaster: sess.usingCoaster,
+    });
+    this.toast('Scanning started — keep steady and slowly rotate 360°!');
   }
 
   private startNextQueuedScan(): void {
@@ -1527,11 +1565,12 @@ class ArOfWarApp {
     sess.sectors.clear();
     sess.currentSector = -1;
     sess.lastCaptureMs = 0;
-    sess.awaitingSwap = false;
+    sess.phase = 'ready';
+    sess.captureStartedAtMs = 0;
     sess.prevFrameLuma = null;
-    this.prepareScanHudForCapture(sess.kind);
+    this.prepareScanHudForReady(sess.kind);
     this.renderScanCompassRing();
-    this.toast(`Scanning "${el<HTMLInputElement>('input-scan-name').value}" — slowly orbit 360°!`);
+    this.toast(`Aim at "${el<HTMLInputElement>('input-scan-name').value}" and tap Start Scan when ready!`);
   }
 
   private async closeOrbitScanner(): Promise<void> {
@@ -1553,23 +1592,7 @@ class ArOfWarApp {
     nowMs: number,
   ): void {
     const sess = this.scanSession;
-    if (!sess || sess.awaitingSwap) return;
-
-    // Low-motion sharpness gate: skip blurry mid-jerk frames!
-    const sampleStride = 16;
-    const sampleLen = Math.floor((K.width * K.height) / sampleStride);
-    const curLuma = new Uint8Array(sampleLen);
-    for (let i = 0; i < sampleLen; i++) {
-      const p = i * sampleStride * 4;
-      curLuma[i] = (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2]) >> 8;
-    }
-    let motionDelta = 0;
-    if (sess.prevFrameLuma && sess.prevFrameLuma.length === sampleLen) {
-      let diff = 0;
-      for (let i = 0; i < sampleLen; i++) diff += Math.abs(curLuma[i] - sess.prevFrameLuma[i]);
-      motionDelta = diff / sampleLen;
-    }
-    sess.prevFrameLuma = curLuma;
+    if (!sess || sess.phase === 'awaiting-swap') return;
 
     const cam = getCameraCenterInBoard(instantPose);
     const dx = cam[0] - sess.volume.centerXM;
@@ -1583,14 +1606,73 @@ class ArOfWarApp {
     const sector = Math.floor(azDeg / 30) % 12;
     sess.currentSector = sector;
 
+    // While in 'ready' (aiming) phase, update live sector compass preview without capturing frames!
+    if (sess.phase !== 'capturing') {
+      this.renderScanCompassRing();
+      return;
+    }
+
+    // Wait briefly after camera start (auto-exposure settle) and Start button tap (finger-tap vibration settle).
+    if (nowMs - this.cameraStartedAtMs < 550 || nowMs - sess.captureStartedAtMs < 260) {
+      this.renderScanCompassRing();
+      return;
+    }
+
+    // Low-motion sharpness gate: skip blurry mid-jerk frames!
+    const sampleStride = 16;
+    const sampleLen = Math.floor((K.width * K.height) / sampleStride);
+    const curLuma = new Uint8Array(sampleLen);
+    for (let i = 0; i < sampleLen; i++) {
+      const p = i * sampleStride * 4;
+      curLuma[i] = (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2]) >> 8;
+    }
+    let motionDelta = Infinity;
+    if (sess.prevFrameLuma && sess.prevFrameLuma.length === sampleLen) {
+      let diff = 0;
+      for (let i = 0; i < sampleLen; i++) diff += Math.abs(curLuma[i] - sess.prevFrameLuma[i]);
+      motionDelta = diff / sampleLen;
+    }
+    sess.prevFrameLuma = curLuma;
+
+    // Require at least one prior frame comparison and crisp low-motion stability (stricter on very first frame).
+    const maxMotion = sess.sectors.size === 0 ? 8.5 : 12.5;
     const poseQualityOk = sess.usingCoaster
-      ? hasLiveTagLock && instantPose.reprojErrorPx < 2.2
-      : instantPose.reprojErrorPx < 2.2;
+      ? hasLiveTagLock && instantPose.visibleTagIds.length >= 2 && instantPose.reprojErrorPx < 1.8
+      : instantPose.reprojErrorPx < 1.8;
+
+    // Framing check: ensure scan center and nominal base ring stay inside the viewport with margin.
+    const centerMid = projectBoardPoint(instantPose, K, [
+      sess.volume.centerXM,
+      sess.volume.centerYM,
+      sess.volume.baseZM + sess.volume.heightM * 0.4,
+    ]);
+    const centerBase = projectBoardPoint(instantPose, K, [sess.volume.centerXM, sess.volume.centerYM, sess.volume.baseZM]);
+    const centerTop = projectBoardPoint(instantPose, K, [
+      sess.volume.centerXM,
+      sess.volume.centerYM,
+      sess.volume.baseZM + sess.volume.heightM,
+    ]);
+    const framingOk =
+      centerMid.zCam > 0.14 &&
+      centerMid.u >= K.width * 0.14 &&
+      centerMid.u <= K.width * 0.86 &&
+      centerMid.v >= K.height * 0.12 &&
+      centerMid.v <= K.height * 0.88 &&
+      centerBase.v <= K.height * 0.94 &&
+      centerTop.v >= K.height * 0.04;
+
+    const existing = sess.sectors.get(sector);
+    const canUpgradeExisting =
+      existing !== undefined &&
+      existing.pose.reprojErrorPx > 0.85 &&
+      instantPose.reprojErrorPx < existing.pose.reprojErrorPx * 0.65 &&
+      instantPose.visibleTagIds.length >= existing.pose.visibleTagIds.length;
 
     if (
-      !sess.sectors.has(sector) &&
+      (!existing || canUpgradeExisting) &&
       poseQualityOk &&
-      motionDelta < 18 &&
+      framingOk &&
+      motionDelta < maxMotion &&
       elevDeg > 10 &&
       elevDeg < 72 &&
       nowMs - sess.lastCaptureMs > 280
@@ -1625,42 +1707,52 @@ class ArOfWarApp {
       sess.lastCaptureMs = nowMs;
       el<HTMLButtonElement>('btn-scan-reconstruct').disabled = sess.sectors.size < 6;
       this.renderScanCompassRing();
-      this.debugRecorder.recordEvent('scan_sector_captured', `Captured sector ${sector} (${sess.sectors.size}/12)`, {
-        sector,
-        capturedCount: sess.sectors.size,
-        azDeg: Math.round(azDeg * 10) / 10,
-        elevDeg: Math.round(elevDeg * 10) / 10,
-        motionDelta: Math.round(motionDelta * 100) / 100,
-        reprojErrorPx: Math.round(instantPose.reprojErrorPx * 100) / 100,
-        visibleTagIds: instantPose.visibleTagIds,
-        hasLiveTagLock,
-        camCenterM: cam.map((c) => Math.round(c * 10000) / 10000),
-      });
+      this.debugRecorder.recordEvent(
+        existing ? 'scan_sector_upgraded' : 'scan_sector_captured',
+        `${existing ? 'Upgraded' : 'Captured'} sector ${sector} (${sess.sectors.size}/12)`,
+        {
+          sector,
+          capturedCount: sess.sectors.size,
+          azDeg: Math.round(azDeg * 10) / 10,
+          elevDeg: Math.round(elevDeg * 10) / 10,
+          motionDelta: Math.round(motionDelta * 100) / 100,
+          reprojErrorPx: Math.round(instantPose.reprojErrorPx * 100) / 100,
+          visibleTagIds: instantPose.visibleTagIds,
+          hasLiveTagLock,
+          camCenterM: cam.map((c) => Math.round(c * 10000) / 10000),
+        },
+      );
 
       if (sess.sectors.size >= 12) {
         // Auto-conclude capture & queue model generation in the background Web Worker!
         this.enqueueCurrentOrbitScan();
         return;
       }
-      this.toast(`Captured ${sess.sectors.size}/12 angles — keep orbiting smoothly...`);
+      if (!existing) {
+        this.toast(`Captured ${sess.sectors.size}/12 angles — keep rotating smoothly...`);
+      }
     } else {
-      if (this.debugRecorder.enabled && !sess.sectors.has(sector)) {
+      if (this.debugRecorder.enabled && !existing) {
         const skipReason = !poseQualityOk
           ? !hasLiveTagLock && sess.usingCoaster
             ? 'no_live_coaster_tag'
-            : 'reproj_too_high'
-          : motionDelta >= 18
-            ? 'motion_blur'
-            : elevDeg <= 10 || elevDeg >= 72
-              ? 'elevation_out_of_range'
-              : 'cooldown';
+            : sess.usingCoaster && instantPose.visibleTagIds.length < 2
+              ? 'fewer_than_2_tags'
+              : 'reproj_too_high'
+          : !framingOk
+            ? 'bad_framing_or_too_close'
+            : motionDelta >= maxMotion
+              ? 'motion_blur'
+              : elevDeg <= 10 || elevDeg >= 72
+                ? 'elevation_out_of_range'
+                : 'cooldown';
         this.debugRecorder.recordFrameTelemetry({
           scanning: true,
           sector,
           skipReason,
           azDeg: Math.round(azDeg * 10) / 10,
           elevDeg: Math.round(elevDeg * 10) / 10,
-          motionDelta: Math.round(motionDelta * 100) / 100,
+          motionDelta: Number.isFinite(motionDelta) ? Math.round(motionDelta * 100) / 100 : null,
           reprojErrorPx: Math.round(instantPose.reprojErrorPx * 100) / 100,
           visibleTagIds: instantPose.visibleTagIds,
           hasLiveTagLock,
@@ -1690,7 +1782,7 @@ class ArOfWarApp {
       const y1 = cy + Math.sin(a1) * r;
 
       const captured = sess.sectors.has(s);
-      const isCurr = !sess.awaitingSwap && s === sess.currentSector;
+      const isCurr = sess.phase !== 'awaiting-swap' && s === sess.currentSector;
       const color = captured ? '#22c55e' : isCurr ? '#f5b441' : 'rgba(148,163,184,0.28)';
       parts.push(
         `<path d="M ${x0.toFixed(1)} ${y0.toFixed(1)} A ${r} ${r} 0 0 1 ${x1.toFixed(1)} ${y1.toFixed(1)}" fill="none" stroke="${color}" stroke-width="${isCurr ? 9 : 7}" stroke-linecap="round"/>`,
@@ -1706,7 +1798,7 @@ class ArOfWarApp {
    */
   private enqueueCurrentOrbitScan(): void {
     const sess = this.scanSession;
-    if (!sess || sess.awaitingSwap) return;
+    if (!sess || sess.phase === 'awaiting-swap') return;
     const allViews = [...sess.sectors.values()];
     if (allViews.length < 4) {
       this.toast('Need at least 4 angles around the model.');
@@ -1720,7 +1812,8 @@ class ArOfWarApp {
     const { baseId, baseRotationDeg } = this.readNewBaseConfig();
 
     // Pause capture immediately so the old model isn't re-scanned while being swapped off the coaster.
-    sess.awaitingSwap = true;
+    sess.phase = 'awaiting-swap';
+    el<HTMLButtonElement>('btn-scan-start').classList.add('hidden');
     el<HTMLButtonElement>('btn-scan-reconstruct').classList.add('hidden');
     el<HTMLButtonElement>('btn-scan-next').classList.remove('hidden');
     el<HTMLElement>('scan-hud-title').textContent = `Queued "${rawName}" in Background!`;

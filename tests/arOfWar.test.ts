@@ -769,6 +769,214 @@ describe('360-degree fiducial orbit 3D scanner', () => {
     expect(heightMm).toBeLessThan(126);
   });
 
+  it('isolates turntable scans against cluttered wood/fruit backgrounds, warm shadows, and exposure jumps', async () => {
+    const coasterTags = getScanCoasterTags('mini');
+    const W = 240;
+    const H = 360;
+    const K = estimateCameraIntrinsics(W, H, 60);
+
+    // Warm indoor lighting: paper [205, 191, 180], cast shadow ~65%, cluttered room above z=0 (tablecloth + wood + fruit).
+    const views: OrbitScanView[] = [];
+    for (let k = 0; k < 12; k++) {
+      const azDeg = k * 30;
+      const az = (azDeg * Math.PI) / 180;
+      const elev = (36 * Math.PI) / 180;
+      const dist = 0.34;
+      const eye: [number, number, number] = [
+        Math.cos(az) * Math.cos(elev) * dist,
+        Math.sin(az) * Math.cos(elev) * dist,
+        0.035 + Math.sin(elev) * dist,
+      ];
+      const pose = lookAtBoardPose(eye, [0, 0, 0.035]);
+      // Simulate View 0 underexposed + high PnP reproj outlier.
+      const expoScale = k === 0 ? 0.72 : 1.0;
+      pose.reprojErrorPx = k === 0 ? 1.85 : 0.4;
+
+      const rgba = new Uint8ClampedArray(W * H * 4);
+      for (let v = 0; v < H; v++) {
+        for (let u = 0; u < W; u++) {
+          let r = 136, g = 84, b = 60; // brown wood table
+          if (v < H * 0.16) {
+            r = 212; g = 205; b = 198; // white tablecloth at top border
+          } else if (v < H * 0.42 && u > W * 0.62) {
+            r = u > W * 0.78 ? 208 : 138;
+            g = u > W * 0.78 ? 124 : 158;
+            b = u > W * 0.78 ? 48 : 82; // orange & green apple behind upper carapace
+          }
+
+          const pt = unprojectPixelToPlaneZ(pose, K, u + 0.5, v + 0.5, 0);
+          if (pt) {
+            const [wx, wy] = pt;
+            if (Math.abs(wx) <= 0.088 && Math.abs(wy) <= 0.096) {
+              r = 205; g = 191; b = 180; // warm-lit white paper coaster
+              // Moving cast shadow on paper directed away from camera
+              const dotCam = wx * Math.cos(az) + wy * Math.sin(az);
+              if (Math.hypot(wx, wy) < 0.055 && dotCam < 0.01) {
+                r = 142; g = 130; b = 121;
+              }
+            }
+            for (const tag of coasterTags) {
+              if (Math.abs(wx - tag.xM) <= 0.017 && Math.abs(wy - tag.yM) <= 0.017) {
+                r = 212; g = 198; b = 188;
+                if (Math.abs(wx - tag.xM) <= 0.013 && Math.abs(wy - tag.yM) <= 0.013) {
+                  r = 22; g = 22; b = 24;
+                }
+              }
+            }
+          }
+
+          const idx = (v * W + u) * 4;
+          rgba[idx] = Math.round(r * expoScale);
+          rgba[idx + 1] = Math.round(g * expoScale);
+          rgba[idx + 2] = Math.round(b * expoScale);
+          rgba[idx + 3] = 255;
+        }
+      }
+
+      // Render a two-legged orange-carapace miniature (height 94 mm, width ~52 mm).
+      const splat = (wx: number, wy: number, wz: number, cr: number, cg: number, cb: number) => {
+        const p = projectBoardPoint(pose, K, [wx, wy, wz]);
+        const px = Math.round(p.u), py = Math.round(p.v);
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = px + dx, ny = py + dy;
+            if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+              const idx = (ny * W + nx) * 4;
+              rgba[idx] = Math.round(cr * expoScale);
+              rgba[idx + 1] = Math.round(cg * expoScale);
+              rgba[idx + 2] = Math.round(cb * expoScale);
+            }
+          }
+        }
+      };
+
+      for (let z = 0.002; z <= 0.044; z += 0.003) {
+        for (const side of [-0.014, 0.014]) {
+          for (let x = -0.007; x <= 0.007; x += 0.0035) {
+            for (let y = side - 0.007; y <= side + 0.007; y += 0.0035) {
+              splat(x, y, z, 96, 36, 78); // purple legs
+            }
+          }
+        }
+      }
+      for (let z = 0.044; z <= 0.094; z += 0.003) {
+        const rx = z > 0.07 ? 0.026 : 0.018;
+        const ry = z > 0.07 ? 0.022 : 0.018;
+        const isDome = z > 0.068;
+        for (let x = -rx; x <= rx; x += 0.004) {
+          for (let y = -ry; y <= ry; y += 0.004) {
+            if ((x / rx) ** 2 + (y / ry) ** 2 <= 1.0) {
+              splat(x, y, z, isDome ? 230 : 108, isDome ? 105 : 38, isDome ? 54 : 84);
+            }
+          }
+        }
+      }
+
+      const detectedTags: DetectedAprilTag[] = coasterTags.map((tag) => {
+        const wc = getTagBoardCorners(tag);
+        const corners = wc.map((pt) => {
+          const p = projectBoardPoint(pose, K, pt);
+          return { x: p.u, y: p.v };
+        }) as DetectedAprilTag['corners'];
+        return { id: tag.id, corners, center: { x: 0, y: 0 }, hamming: 0, decisionMargin: 90 };
+      });
+
+      views.push({ azimuthDeg: azDeg, elevationDeg: 36, width: W, height: H, rgba, intrinsics: K, pose, detectedTags });
+    }
+
+    const res = await runOrbitScanReconstruction(
+      views,
+      { centerXM: 0, centerYM: 0, baseZM: 0, radiusM: 0.044, heightM: 0.092 },
+      'mini',
+      'knight-turntable',
+      { tagSpecs: coasterTags, collectDiagnostics: true },
+    );
+
+    const maxHorizMm = Math.max(res.meshData.sizeM[0], res.meshData.sizeM[1]) * 1000;
+    const heightMm = res.meshData.sizeM[2] * 1000;
+    // Must stay tight (~52 mm wide x ~94 mm tall), never bloating into a 184 mm mushroom cloud!
+    expect(maxHorizMm).toBeGreaterThan(36);
+    expect(maxHorizMm).toBeLessThan(70);
+    expect(heightMm).toBeGreaterThan(78);
+    expect(heightMm).toBeLessThan(110);
+    // Warm-paper shadows and wood background must stay rejected across Views 1..11 (< 15% foreground).
+    for (let k = 1; k < 12; k++) {
+      expect(res.diagnostics!.views[k].maskRle.fgFraction).toBeLessThan(0.15);
+    }
+  });
+
+  it('handles non-turntable hand-orbit scans when left and right room backgrounds differ', async () => {
+    const coasterTags = getScanCoasterTags('mini');
+    const W = 200;
+    const H = 260;
+    const K = estimateCameraIntrinsics(W, H, 58);
+
+    const views: OrbitScanView[] = [];
+    for (let k = 0; k < 8; k++) {
+      const azDeg = k * 45;
+      const az = (azDeg * Math.PI) / 180;
+      const elev = (30 * Math.PI) / 180;
+      const dist = 0.28;
+      const eye: [number, number, number] = [
+        Math.cos(az) * Math.cos(elev) * dist,
+        Math.sin(az) * Math.cos(elev) * dist,
+        0.03 + Math.sin(elev) * dist,
+      ];
+      const pose = lookAtBoardPose(eye, [0, 0, 0.03]);
+
+      // Vary left/right wall hues per viewpoint so camera-space turntable alignment does NOT trigger.
+      const leftWall: [number, number, number] = [40 + ((k * 37) % 120), 65 + ((k * 23) % 90), 80 + ((k * 41) % 110)];
+      const rightWall: [number, number, number] = [170 + ((k * 29) % 70), 160 + ((k * 19) % 75), 145 + ((k * 31) % 85)];
+
+      const rgba = new Uint8ClampedArray(W * H * 4);
+      for (let v = 0; v < H; v++) {
+        for (let u = 0; u < W; u++) {
+          let [r, g, b] = u < W * 0.5 ? leftWall : rightWall;
+          const pt = unprojectPixelToPlaneZ(pose, K, u + 0.5, v + 0.5, 0);
+          if (pt && Math.abs(pt[0]) <= 0.14 && Math.abs(pt[1]) <= 0.14) {
+            r = 236; g = 234; b = 230;
+          }
+          const idx = (v * W + u) * 4;
+          rgba[idx] = r; rgba[idx + 1] = g; rgba[idx + 2] = b; rgba[idx + 3] = 255;
+        }
+      }
+
+      // Blue pillar 32 mm diameter x 64 mm tall
+      for (let z = 0.002; z <= 0.064; z += 0.003) {
+        for (let r = 0; r <= 0.016; r += 0.003) {
+          for (let a = 0; a < 12; a++) {
+            const th = (2 * Math.PI * a) / 12;
+            const p = projectBoardPoint(pose, K, [Math.cos(th) * r, Math.sin(th) * r, z]);
+            const px = Math.round(p.u), py = Math.round(p.v);
+            for (let dy = -1; dy <= 1; dy++) {
+              for (let dx = -1; dx <= 1; dx++) {
+                const nx = px + dx, ny = py + dy;
+                if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+                  const idx = (ny * W + nx) * 4;
+                  rgba[idx] = 35; rgba[idx + 1] = 115; rgba[idx + 2] = 235;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      views.push({ azimuthDeg: azDeg, elevationDeg: 30, width: W, height: H, rgba, intrinsics: K, pose });
+    }
+
+    const res = await runOrbitScanReconstruction(
+      views,
+      { centerXM: 0, centerYM: 0, baseZM: 0, radiusM: 0.044, heightM: 0.092 },
+      'mini',
+      'hand-orbit-pillar',
+      { tagSpecs: coasterTags },
+    );
+
+    expect(Math.abs(res.meshData.sizeM[0] - 0.032) * 1000).toBeLessThan(10);
+    expect(Math.abs(res.meshData.sizeM[1] - 0.032) * 1000).toBeLessThan(10);
+    expect(Math.abs(res.meshData.sizeM[2] - 0.064) * 1000).toBeLessThan(10);
+  });
+
   it('generates ink-saver US Letter / A4 printable 360-degree scan coasters for miniatures and terrain', () => {
     for (const kind of ['mini', 'terrain'] as const) {
       const html = buildScanCoasterHtml(kind);

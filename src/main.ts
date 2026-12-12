@@ -66,6 +66,12 @@ import {
 } from './types/game';
 import { detectAprilTags36h11, DetectedAprilTag } from './vision/apriltagDetector';
 import {
+  applyOptimalCameraConstraints,
+  computeScaledSweepTarget,
+  inspectCameraOptics,
+  triggerSingleShotAutofocus,
+} from './vision/cameraTuning';
+import {
   Correspondence2D3D,
   estimateCameraIntrinsics,
   getCameraCenterInBoard,
@@ -196,6 +202,7 @@ class ArOfWarApp {
   private peerRole: PeerRole = 'player';
   private activeTool: ActiveTool = 'none';
   private verticalFovDeg = 60;
+  private cameraExposureBiasPct = -15;
   private showTagOverlay = true;
   private cameraStream: MediaStream | null = null;
   private cameraStartedAtMs = 0;
@@ -211,6 +218,8 @@ class ArOfWarApp {
   // Offscreen canvas for AprilTag detection + sweep keyframe capture.
   private readonly detCanvas = document.createElement('canvas');
   private readonly detCtx = this.detCanvas.getContext('2d', { willReadFrequently: true });
+  private readonly sweepCanvas = document.createElement('canvas');
+  private readonly sweepCtx = this.sweepCanvas.getContext('2d');
 
   constructor() {
     const initialColor = randomFactionColor();
@@ -375,6 +384,19 @@ class ArOfWarApp {
     }
 
     this.setNewBaseShape('none');
+
+    try {
+      const savedBias = window.localStorage.getItem('arw-camera-exposure-bias');
+      if (savedBias !== null && Number.isFinite(Number(savedBias))) {
+        this.cameraExposureBiasPct = Math.max(-50, Math.min(50, Number(savedBias)));
+      }
+    } catch {
+      // Ignore storage access errors in private contexts.
+    }
+    el<HTMLInputElement>('input-exposure-bias').value = String(this.cameraExposureBiasPct);
+    el<HTMLElement>('exposure-bias-value').textContent =
+      `${this.cameraExposureBiasPct > 0 ? '+' : ''}${this.cameraExposureBiasPct}%`;
+    this.syncCameraOpticsUi();
   }
 
   private setNewBaseShape(shape: CustomBaseConfig['shape']): void {
@@ -576,6 +598,26 @@ class ArOfWarApp {
     el<HTMLInputElement>('chk-tag-overlay').addEventListener('change', (ev) => {
       this.showTagOverlay = (ev.target as HTMLInputElement).checked;
       if (!this.showTagOverlay) this.clearTagOverlay();
+    });
+    el<HTMLInputElement>('input-exposure-bias').addEventListener('input', (ev) => {
+      this.cameraExposureBiasPct = Number((ev.target as HTMLInputElement).value);
+      el<HTMLElement>('exposure-bias-value').textContent =
+        `${this.cameraExposureBiasPct > 0 ? '+' : ''}${this.cameraExposureBiasPct}%`;
+      try {
+        window.localStorage.setItem('arw-camera-exposure-bias', String(this.cameraExposureBiasPct));
+      } catch {
+        // Ignore storage errors.
+      }
+      const track = this.cameraStream?.getVideoTracks()[0];
+      void applyOptimalCameraConstraints(track, this.cameraExposureBiasPct).then(() => {
+        this.syncCameraOpticsUi();
+      });
+    });
+    el<HTMLButtonElement>('btn-camera-refocus').addEventListener('click', async () => {
+      const track = this.cameraStream?.getVideoTracks()[0];
+      const res = await triggerSingleShotAutofocus(track);
+      this.syncCameraOpticsUi();
+      this.toast(res.message);
     });
     el<HTMLButtonElement>('btn-enable-gyro').addEventListener('click', async () => {
       const ok = await this.trackerFilter.enableGyro();
@@ -802,8 +844,9 @@ class ArOfWarApp {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: 'environment' },
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+          frameRate: { ideal: 30 },
         },
         audio: false,
       });
@@ -824,11 +867,17 @@ class ArOfWarApp {
       }
       this.videoEl.srcObject = this.cameraStream;
       await this.videoEl.play();
+      const videoTrack = stream.getVideoTracks()[0];
+      await applyOptimalCameraConstraints(videoTrack, this.cameraExposureBiasPct);
+      this.syncCameraOpticsUi();
       this.cameraStartedAtMs = performance.now();
       this.trackerFilter.reset();
       this.visualSlam.reset();
       this.startDetectionLoop();
-      this.log(`Camera started (${this.videoEl.videoWidth}x${this.videoEl.videoHeight}).`);
+      const optics = inspectCameraOptics(videoTrack);
+      this.log(
+        `Camera started (${this.videoEl.videoWidth}x${this.videoEl.videoHeight}${optics?.frameRate ? ` @ ${optics.frameRate}fps` : ''}, AF=${optics?.supportsContinuousFocus ? 'continuous' : 'fixed'}).`,
+      );
       return true;
     } catch (err) {
       this.toast(`Camera access failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -848,6 +897,34 @@ class ArOfWarApp {
     this.videoEl.srcObject = null;
     this.latestRawPose = null;
     this.latestInstantPose = null;
+    this.syncCameraOpticsUi();
+  }
+
+  private syncCameraOpticsUi(): void {
+    const statusEl = el<HTMLParagraphElement>('camera-optics-status');
+    const refocusBtn = el<HTMLButtonElement>('btn-camera-refocus');
+    const track = this.cameraStream?.getVideoTracks()[0];
+    const optics = inspectCameraOptics(track);
+    if (!optics) {
+      statusEl.textContent = 'Start Live AR to inspect camera resolution, exposure, and focus hardware.';
+      refocusBtn.disabled = true;
+      refocusBtn.textContent = 'Refocus Lens';
+      return;
+    }
+    const focusText = optics.supportsContinuousFocus
+      ? `AF: ${optics.focusMode ?? 'continuous'}`
+      : 'Focus: Fixed lens (no AF motor)';
+    const expText = optics.supportsExposureComp
+      ? 'EV comp'
+      : optics.supportsBrightness
+        ? 'Brightness ctrl'
+        : 'Auto exp';
+    const wbText = optics.supportsContinuousWb ? 'Auto WB' : 'Fixed WB';
+    const w = optics.width || this.videoEl.videoWidth;
+    const h = optics.height || this.videoEl.videoHeight;
+    statusEl.textContent = `Active: ${w}×${h}${optics.frameRate ? ` @ ${optics.frameRate}fps` : ''} · ${focusText} · ${expText} · ${wbText}`;
+    refocusBtn.disabled = !optics.supportsSingleShotFocus && !optics.supportsContinuousFocus;
+    refocusBtn.textContent = optics.supportsSingleShotFocus || optics.supportsContinuousFocus ? 'Refocus Lens' : 'Fixed-Focus Lens';
   }
 
   private startDetectionLoop(): void {
@@ -864,8 +941,8 @@ class ArOfWarApp {
       const vh = this.videoEl.videoHeight;
       if (vw === 0 || vh === 0) return;
 
-      // Use slightly higher capture resolution during 3D scanning for crisp vertex colors and fine edges.
-      const targetW = Math.min(this.scanSession ? 640 : 560, vw);
+      // Capture at crisp tabletop resolution (896px scan / 800px AR tracking) for reliable tag & SLAM accuracy.
+      const targetW = Math.min(this.scanSession ? 896 : 800, vw);
       const targetH = Math.round((vh * targetW) / vw);
       if (this.detCanvas.width !== targetW || this.detCanvas.height !== targetH) {
         this.detCanvas.width = targetW;
@@ -1244,18 +1321,37 @@ class ArOfWarApp {
       const pose = this.latestInstantPose ?? this.latestRawPose;
       if (pose && this.latestDetIntrinsics && this.detCanvas.width > 0 && now - lastCapturedMs >= minSpacingMs) {
         lastCapturedMs = now;
+        const scaled = computeScaledSweepTarget(
+          this.videoEl.videoWidth,
+          this.videoEl.videoHeight,
+          this.detCanvas.width,
+          this.detCanvas.height,
+          this.latestDetIntrinsics,
+          1280,
+        );
+        let frameDataUrl: string;
+        if (this.sweepCtx && scaled.width > this.detCanvas.width && this.videoEl.readyState >= 2) {
+          if (this.sweepCanvas.width !== scaled.width || this.sweepCanvas.height !== scaled.height) {
+            this.sweepCanvas.width = scaled.width;
+            this.sweepCanvas.height = scaled.height;
+          }
+          this.sweepCtx.drawImage(this.videoEl, 0, 0, scaled.width, scaled.height);
+          frameDataUrl = this.sweepCanvas.toDataURL('image/jpeg', 0.86);
+        } else {
+          frameDataUrl = this.detCanvas.toDataURL('image/jpeg', 0.86);
+        }
         frames.push({
           frameIndex: frames.length,
-          width: this.detCanvas.width,
-          height: this.detCanvas.height,
-          intrinsics: { ...this.latestDetIntrinsics },
+          width: scaled.width,
+          height: scaled.height,
+          intrinsics: scaled.intrinsics,
           pose: {
             ...pose,
             R: pose.R.slice(),
             t: [...pose.t] as [number, number, number],
             visibleTagIds: pose.visibleTagIds.slice(),
           },
-          jpegDataUrl: this.detCanvas.toDataURL('image/jpeg', 0.8),
+          jpegDataUrl: frameDataUrl,
         });
         if (label) {
           this.toast(`${label} (${frames.length}/${targetCount})...`);
@@ -1794,6 +1890,7 @@ class ArOfWarApp {
   private startOrbitScanCapture(): void {
     const sess = this.scanSession;
     if (!sess) return;
+    void triggerSingleShotAutofocus(this.cameraStream?.getVideoTracks()[0]);
     sess.sectors.clear();
     sess.lastCaptureMs = 0;
     sess.phase = 'capturing';

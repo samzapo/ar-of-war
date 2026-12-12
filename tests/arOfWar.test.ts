@@ -67,6 +67,11 @@ import {
 } from '../src/types/game';
 import { detectAprilTags36h11, DetectedAprilTag } from '../src/vision/apriltagDetector';
 import {
+  buildOptimalCameraConstraintSet,
+  computeScaledSweepTarget,
+  triggerSingleShotAutofocus,
+} from '../src/vision/cameraTuning';
+import {
   Correspondence2D3D,
   estimateCameraIntrinsics,
   getCameraCenterInBoard,
@@ -2587,5 +2592,57 @@ describe('Background scan queue, pure-math support planes, and wake-lock lifecyc
     expect(sk24x48.terrain[0].xM).toBeCloseTo(sk24x36.terrain[0].xM, 6);
     expect(sk24x48.terrain[0].yM).toBeCloseTo(sk24x36.terrain[0].yM, 6);
     expect(sk24x48.units[0].xM).toBeCloseTo(sk24x36.units[0].xM, 6);
+  });
+
+  it('builds capability-aware camera constraints for EV/AF phones vs fixed-focus UVC webcams and scales sweep intrinsics cleanly', async () => {
+    // 1. Fixed-focus UVC webcam (eMeet C960 profile): no focusMode or exposureCompensation, uses brightness + auto WB.
+    const webcamConstraints = buildOptimalCameraConstraintSet(
+      {
+        brightness: { min: 60, max: 225, step: 1 },
+        contrast: { min: 60, max: 225, step: 1 },
+        exposureMode: ['continuous'],
+        whiteBalanceMode: ['manual', 'continuous'],
+      },
+      -15,
+    );
+    expect(webcamConstraints.focusMode).toBeUndefined();
+    expect(webcamConstraints.whiteBalanceMode).toBe('continuous');
+    expect(webcamConstraints.exposureMode).toBe('continuous');
+    expect(webcamConstraints.brightness).toBe(109);
+    expect(webcamConstraints.contrast).toBe(147);
+
+    // 2. Android / motorized AF camera: sets continuous AF, continuous AE/WB, and quantized EV bias.
+    const phoneConstraints = buildOptimalCameraConstraintSet(
+      {
+        focusMode: ['manual', 'single-shot', 'continuous'],
+        exposureMode: ['manual', 'continuous'],
+        exposureCompensation: { min: -2, max: 2, step: 0.25 },
+        whiteBalanceMode: ['manual', 'continuous'],
+      },
+      -15,
+    );
+    expect(phoneConstraints.focusMode).toBe('continuous');
+    expect(phoneConstraints.exposureMode).toBe('continuous');
+    expect(phoneConstraints.whiteBalanceMode).toBe('continuous');
+    expect(phoneConstraints.exposureCompensation).toBe(-0.5);
+
+    // 3. Fixed-focus autofocus trigger cleanly reports unsupported without throwing.
+    const fixedTrack = {
+      readyState: 'live',
+      getCapabilities: () => ({ brightness: { min: 60, max: 225, step: 1 } }),
+      applyConstraints: async () => {},
+    } as unknown as MediaStreamTrack;
+    const afRes = await triggerSingleShotAutofocus(fixedTrack);
+    expect(afRes.ok).toBe(false);
+    expect(afRes.fixedFocus).toBe(true);
+
+    // 4. Scaled sweep captures preserve 1280x720 detail while keeping pinhole intrinsics consistent.
+    const detK = estimateCameraIntrinsics(800, 450, 60);
+    const scaled = computeScaledSweepTarget(1920, 1080, 800, 450, detK, 1280);
+    expect(scaled.width).toBe(1280);
+    expect(scaled.height).toBe(720);
+    expect(scaled.intrinsics.fx).toBeCloseTo(detK.fx * 1.6, 4);
+    expect(scaled.intrinsics.cx).toBeCloseTo(detK.cx * 1.6, 4);
+    expect(scaled.intrinsics.cy).toBeCloseTo(detK.cy * 1.6, 4);
   });
 });

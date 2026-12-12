@@ -261,7 +261,13 @@
                 <input id="chk-tag-overlay" type="checkbox" checked />
                 <span>Show oriented tag labels &amp; SLAM feature points</span>
               </label>
+              <label class="field" style="margin-top:6px;">
+                <span>Camera Exposure / Brightness: <strong id="exposure-bias-value">-15%</strong></span>
+                <input id="input-exposure-bias" type="range" min="-50" max="50" step="5" value="-15" />
+              </label>
+              <p id="camera-optics-status" class="hint">Start Live AR to inspect camera resolution, exposure, and focus hardware.</p>
               <div class="row">
+                <button id="btn-camera-refocus" class="btn btn-secondary">Refocus Lens</button>
                 <button id="btn-enable-gyro" class="btn btn-secondary">Enable Gyro Bridge</button>
                 <button id="btn-reset-slam" class="btn btn-secondary">Reset SLAM Map</button>
               </div>

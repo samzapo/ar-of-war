@@ -27,6 +27,7 @@ import {
   localizeMinisFromMasks,
   relocatePlacedUnits,
 } from '../src/pose/miniLocalizer';
+import { poolDINOv2Embedding } from '../src/pose/dinov2Matcher';
 import { createUnitObject, extractObjectColorSignature, parseGlbToBoardObject } from '../src/render/models';
 import {
   autoCalibrateViewsFromTags,
@@ -2244,5 +2245,19 @@ describe('Background scan queue, pure-math support planes, and wake-lock lifecyc
     expect(res.matchedCount).toBe(1);
     expect(res.units[0].xM).toBeCloseTo(0.5, 4);
     expect(res.units[0].yM).toBeCloseTo(0.11, 4);
+  });
+
+  it('pools unpooled 257x384 DINOv2 patch tensors down to a 384-d L2-normalized embedding', () => {
+    const raw = new Float32Array(257 * 384);
+    for (let t = 0; t < 257; t++) {
+      raw[t * 384 + 0] = 3.0;
+      raw[t * 384 + 5] = 4.0;
+    }
+    const pooled = poolDINOv2Embedding(raw);
+    expect(pooled.length).toBe(384);
+    expect(pooled[0]).toBeCloseTo(0.6, 5);
+    expect(pooled[5]).toBeCloseTo(0.8, 5);
+    const norm = Math.hypot(...pooled);
+    expect(norm).toBeCloseTo(1.0, 5);
   });
 });

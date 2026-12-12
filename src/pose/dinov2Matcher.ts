@@ -58,13 +58,34 @@ export class DinoV2Matcher {
       };
 
       if (hasWebGpu) {
-        for (const dtype of ['q4f16', 'fp16']) {
-          try {
-            await tryLoad('webgpu', dtype);
-            onProgress?.(`DINOv2-ViT-S ready on WebGPU (${dtype}).`);
-            return;
-          } catch (err) {
-            onProgress?.(`WebGPU ${dtype} fallback (${err instanceof Error ? err.message : String(err)})`);
+        let supportsF16 = false;
+        let hasAdapter = false;
+        try {
+          const gpuApi = (
+            navigator as unknown as {
+              gpu?: { requestAdapter: () => Promise<{ features?: { has: (f: string) => boolean } } | null> };
+            }
+          ).gpu;
+          const adapter = gpuApi ? await gpuApi.requestAdapter() : null;
+          hasAdapter = adapter !== null;
+          supportsF16 = Boolean(adapter?.features?.has('shader-f16'));
+        } catch {
+          hasAdapter = false;
+          supportsF16 = false;
+        }
+
+        if (hasAdapter) {
+          // Never attempt q4f16/fp16 when the GPU lacks WebGPU `shader-f16`: ORT shader compilation fails
+          // and can poison subsequent session creation.
+          const gpuDtypes = supportsF16 ? ['q4f16', 'fp16', 'q8', 'fp32'] : ['q8', 'fp32'];
+          for (const dtype of gpuDtypes) {
+            try {
+              await tryLoad('webgpu', dtype);
+              onProgress?.(`DINOv2-ViT-S ready on WebGPU (${dtype}).`);
+              return;
+            } catch (err) {
+              onProgress?.(`WebGPU ${dtype} fallback (${err instanceof Error ? err.message : String(err)})`);
+            }
           }
         }
       }
@@ -89,7 +110,7 @@ export class DinoV2Matcher {
     const { RawImage } = await import('@huggingface/transformers');
     const rawImage = RawImage.fromCanvas(canvas);
     const out = await this.extractor!(rawImage, { pooling: 'mean', normalize: true });
-    return normalizeVector(Array.from(out.data));
+    return poolDINOv2Embedding(out.data);
   }
 
   /**
@@ -135,7 +156,11 @@ export class DinoV2Matcher {
           const relAz = wrapAngle2Pi(obs.cameraAzimuthRad - yawHyp);
           const tmpl = findNearestTemplate(templates, obs.cameraElevationDeg, relAz);
           if (tmpl) {
-            simSum += dotProduct(obs.embedding, tmpl.embedding);
+            const tmplVec =
+              tmpl.embedding.length > 384 && tmpl.embedding.length % 384 === 0
+                ? poolDINOv2Embedding(tmpl.embedding)
+                : tmpl.embedding;
+            simSum += dotProduct(obs.embedding, tmplVec);
           }
         }
         const meanSim = simSum / cropObservations.length;
@@ -173,6 +198,31 @@ function findNearestTemplate(
     }
   }
   return best;
+}
+
+/**
+ * Pools a flattened ViT hidden-state tensor `[tokens, dim]` (e.g., `257 * 384 = 98,688` floats when
+ * Transformers.js returns unpooled patch tokens) into a compact L2-normalized `dim`-d descriptor.
+ */
+export function poolDINOv2Embedding(data: Float32Array | number[], dim = 384): number[] {
+  const len = data.length;
+  if (len === 0) return [];
+  if (len <= dim || len % dim !== 0) {
+    return normalizeVector(Array.from(data));
+  }
+  const tokens = len / dim;
+  const pooled = new Array<number>(dim).fill(0);
+  for (let t = 0; t < tokens; t++) {
+    const off = t * dim;
+    for (let d = 0; d < dim; d++) {
+      pooled[d] += data[off + d];
+    }
+  }
+  const invTokens = 1 / tokens;
+  for (let d = 0; d < dim; d++) {
+    pooled[d] *= invTokens;
+  }
+  return normalizeVector(pooled);
 }
 
 export function normalizeVector(v: number[]): number[] {

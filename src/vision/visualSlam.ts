@@ -337,21 +337,42 @@ export class VisualFeatureSlam {
           : slamStrong && (tagPose.reprojErrorPx > 1.35 || camJumpM > 0.075 || rotJumpDeg > 9.5);
 
         if (isTagSpike) {
-          // Only pull gradually if clean tag waypoints consistently disagree across many frames (real drift).
-          if (!isMultiTag && tagPose.reprojErrorPx <= 1.0 && camJumpM <= 0.25 && rotJumpDeg <= 22) {
+          // If clean AprilTag detections consistently disagree across consecutive frames (real drift,
+          // planar-branch mismatch, or resuming after a camera pause), snap/relocalize instead of ignoring forever.
+          const cleanTag = isMultiTag ? tagPose.reprojErrorPx <= 1.8 : tagPose.reprojErrorPx <= 1.15;
+          if (cleanTag) {
             this.waypointDriftFrames++;
           } else {
             this.waypointDriftFrames = 0;
           }
 
-          if (this.waypointDriftFrames >= 8 && slamInlierCorrs.length >= 10) {
+          const relocalizeThreshold = isMultiTag ? 2 : 4;
+          if (this.waypointDriftFrames >= relocalizeThreshold && (camJumpM > 0.15 || rotJumpDeg > 14)) {
+            this.waypointDriftFrames = 0;
+            this.tracks = [];
+            this.keyframes = [];
+            this.prevPyr = pyr;
+            this.prevPrevPose = null;
+            this.prevPose = { ...tagPose, timestampMs: nowMs };
+            this.seedNewTracks(pyr.levels[0], K, this.prevPose);
+            this.recordKeyframe(this.prevPose, tagCorrs.length >= 4, tagCorrs);
+            return {
+              pose: this.prevPose,
+              mode: 'tag-lock',
+              trackedFeatures: this.toVizList(),
+              inlierCount: this.tracks.length,
+              mapPointCount: this.mapPoints.size,
+              keyframeCount: this.keyframes.length,
+              bundleAdjusted: false,
+            };
+          } else if (this.waypointDriftFrames >= 6 && slamInlierCorrs.length >= 10) {
             const fused = [...slamInlierCorrs, ...slamInlierCorrs, ...tagCorrs];
             const refined = refinePoseLM(fused, K, slamPose.R, slamPose.t, 10);
-            const pulled = blendPoses(slamPose, refined, 0.16, tagPose.visibleTagIds, nowMs);
+            const pulled = blendPoses(slamPose, refined, 0.25, tagPose.visibleTagIds, nowMs);
             currentPose = pulled;
             mode = 'tag+slam';
             inlierCount = slamInlierCorrs.length;
-            this.waypointDriftFrames = 4;
+            this.waypointDriftFrames = 3;
           } else {
             currentPose = slamPose;
             mode = 'slam';

@@ -233,8 +233,8 @@ export function solveBoardPoseFromTags(
       const priorAngleDeg = rotationAngleDeg(fromPrior.R, priorPose.R);
       const planarFlipRisk = visibleTagIds.length === 1 && refAngleDeg > 12 && priorAngleDeg < refAngleDeg * 0.6;
       const comparableResidual =
-        fromPrior.reprojErrorPx <= Math.max(2.4, refined.reprojErrorPx + 0.45) ||
-        (planarFlipRisk && fromPrior.reprojErrorPx <= Math.max(2.8, refined.reprojErrorPx * 2.2));
+        fromPrior.reprojErrorPx <= Math.min(2.2, refined.reprojErrorPx + 0.45) ||
+        (planarFlipRisk && fromPrior.reprojErrorPx <= Math.min(2.6, refined.reprojErrorPx * 2.2 + 0.3));
       if (
         refined.t[2] <= 0.02 ||
         fromPrior.reprojErrorPx < refined.reprojErrorPx ||

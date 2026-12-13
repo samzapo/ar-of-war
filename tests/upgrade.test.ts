@@ -1014,5 +1014,76 @@ describe('Upgrade C: 3D terrain occlusion, FoundPose 2D-3D patch PnP, Render-and
     expect(outAnchor.xM).toBe(-0.25);
     expect(outAnchor.yM).toBe(0.2);
   });
+
+  it('recovers VisualFeatureSlam onto clean consistent AprilTag after large camera jump / lock pause', () => {
+    const preset = getBoardPreset('banner-24x48');
+    const tag0 = getBoardTrackingTags(preset)[0];
+    const slam = new VisualFeatureSlam();
+    slam.setBoardPreset(preset);
+
+    const W = 320;
+    const H = 240;
+    const K = estimateCameraIntrinsics(W, H, 60);
+
+    const renderBoard = (pose: BoardCameraPose): Uint8ClampedArray => {
+      const rgba = new Uint8ClampedArray(W * H * 4);
+      for (let v = 0; v < H; v++) {
+        for (let u = 0; u < W; u++) {
+          const pt = unprojectPixelToPlaneZ(pose, K, u + 0.5, v + 0.5, 0);
+          let lum = 90;
+          if (pt) {
+            const gx = Math.floor((pt[0] + 2) / 0.025);
+            const gy = Math.floor((pt[1] + 2) / 0.025);
+            const h = ((gx * 73856093) ^ (gy * 19349663)) & 31;
+            lum = h < 10 ? 225 : h < 20 ? 45 : 130;
+          }
+          const idx = (v * W + u) * 4;
+          rgba[idx] = lum;
+          rgba[idx + 1] = lum;
+          rgba[idx + 2] = lum;
+          rgba[idx + 3] = 255;
+        }
+      }
+      return rgba;
+    };
+
+    const corners = getTagBoardCorners(tag0);
+    const makeCorrs = (pose: BoardCameraPose): Correspondence2D3D[] =>
+      corners.map((wc) => {
+        const p = projectBoardPoint(pose, K, wc);
+        return { X: wc[0], Y: wc[1], Z: wc[2], u: p.u, v: p.v };
+      });
+
+    // 1. Initial lock at poseA
+    const poseA = makeLookAtPose([tag0.xM - 0.1, tag0.yM - 0.35, 0.38], [tag0.xM, tag0.yM, 0]);
+    const rInit = slam.processFrame(
+      renderBoard(poseA),
+      W,
+      H,
+      K,
+      { ...poseA, visibleTagIds: [tag0.id], reprojErrorPx: 0.2 },
+      makeCorrs(poseA),
+      0,
+    );
+    expect(rInit.mode).toBe('tag-lock');
+
+    // 2. Camera jumps > 35 cm & rotates > 25 deg (simulating moving while frame was locked)
+    const poseB = makeLookAtPose([tag0.xM + 0.28, tag0.yM - 0.22, 0.44], [tag0.xM, tag0.yM, 0]);
+    const imgB = renderBoard(poseB);
+    const tagB: BoardCameraPose = { ...poseB, visibleTagIds: [tag0.id], reprojErrorPx: 0.2 };
+    const corrsB = makeCorrs(poseB);
+
+    let lastRes = rInit;
+    for (let f = 1; f <= 6; f++) {
+      lastRes = slam.processFrame(imgB, W, H, K, tagB, corrsB, f * 50);
+    }
+
+    expect(lastRes.pose).not.toBeNull();
+    expect(lastRes.mode === 'tag-lock' || lastRes.mode === 'tag+slam').toBe(true);
+    expect(lastRes.pose!.visibleTagIds).toContain(tag0.id);
+    const estCam = getCameraCenterInBoard(lastRes.pose!);
+    const trueCam = getCameraCenterInBoard(poseB);
+    expect(Math.hypot(estCam[0] - trueCam[0], estCam[1] - trueCam[1], estCam[2] - trueCam[2])).toBeLessThan(0.02);
+  });
 });
 

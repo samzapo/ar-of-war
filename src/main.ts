@@ -419,6 +419,8 @@ class ArOfWarApp {
   private readonly remoteLocalizedFrames = new Map<string, LocalizedFrameSnapshot>();
   private prevProcessLuma: Uint8Array | null = null;
   private prevProcessAtMs = 0;
+  private lastVisionProcessMs = 0;
+  private seekStartedAtMs = 0;
   private seekValidStreak = 0;
   private latestLocQuality: LocalizationQualityResult | null = null;
   private hasLocalBoardEdits = false;
@@ -821,12 +823,19 @@ class ArOfWarApp {
         this.beginSeekLockedFrame();
         return;
       }
+      if (this.arDisplayMode === 'live' && this.activeArViewSource === 'local') {
+        if (this.latestLocQuality?.valid && this.latestInstantPose) {
+          this.snapCurrentValidLockedFrame();
+        } else {
+          this.beginSeekLockedFrame();
+        }
+        return;
+      }
       this.arDisplayMode = 'locked';
       this.activeArViewSource = 'local';
       if (!this.localWellLocalizedFrame) {
-        this.awaitingFreshLocalFrame = true;
-        this.seekValidStreak = 0;
-        void this.ensureLocalCameraForAr();
+        this.beginSeekLockedFrame();
+        return;
       }
       this.updateArViewportDisplay();
     });
@@ -1237,8 +1246,16 @@ class ArOfWarApp {
     this.activeArViewSource = 'local';
     this.awaitingFreshLocalFrame = true;
     this.seekValidStreak = 0;
+    this.seekStartedAtMs = performance.now();
     this.prevProcessLuma = null;
     this.prevProcessAtMs = 0;
+    this.lastVisionProcessMs = 0;
+    this.lastValidLivePose = null;
+    this.latestInstantPose = null;
+    this.latestRawPose = null;
+    this.latestLocQuality = null;
+    this.visualSlam.reset();
+    this.trackerFilter.reset();
     void this.ensureLocalCameraForAr();
     this.updateArViewportDisplay();
   }
@@ -1443,6 +1460,7 @@ class ArOfWarApp {
     this.videoEl.srcObject = null;
     this.latestRawPose = null;
     this.latestInstantPose = null;
+    this.lastVisionProcessMs = 0;
     if (this.holdSyncSession) {
       this.holdSyncSession = null;
       el<HTMLButtonElement>('btn-sync-sweep').classList.remove('is-recording');
@@ -1515,6 +1533,16 @@ class ArOfWarApp {
       const imgData = this.detCtx.getImageData(0, 0, targetW, targetH);
 
       const nowMs = performance.now();
+      if (this.lastVisionProcessMs > 0 && nowMs - this.lastVisionProcessMs > 450) {
+        // Vision paused (e.g. while displaying a Locked frame or remote view); reset KLT state before resuming.
+        this.visualSlam.reset();
+        this.trackerFilter.reset();
+        this.lastValidLivePose = null;
+        this.seekValidStreak = 0;
+        this.prevProcessLuma = null;
+        this.prevProcessAtMs = 0;
+      }
+      this.lastVisionProcessMs = nowMs;
 
       // Measure frame-to-frame luma change normalized by elapsed frame interval so slower mobile CPUs aren't penalized.
       const sampleStride = 16;
@@ -1686,10 +1714,14 @@ class ArOfWarApp {
 
           if (seekingLock) {
             this.seekValidStreak++;
-            const warmReady = nowMs - this.cameraStartedAtMs >= 150;
+            const warmReady =
+              nowMs - this.cameraStartedAtMs >= 320 &&
+              nowMs - this.seekStartedAtMs >= 260;
+            const steadyEnough = motionDelta <= 6.5 || locQuality.confidencePct >= 68;
             const autoLockReady =
-              locQuality.confidencePct >= LOCKED_FRAME_CONFIDENCE_THRESHOLD ||
-              (locQuality.confidencePct >= 42 && this.seekValidStreak >= 3);
+              steadyEnough &&
+              (locQuality.confidencePct >= LOCKED_FRAME_CONFIDENCE_THRESHOLD ||
+                (locQuality.confidencePct >= 42 && this.seekValidStreak >= 3));
             if (warmReady && autoLockReady) {
               const snap = this.captureWellLocalizedSnapshot(instantPose, detK, locQuality);
               this.localWellLocalizedFrame = snap;
@@ -1755,6 +1787,13 @@ class ArOfWarApp {
           tagReprojPx: tagPose ? Math.round(tagPose.reprojErrorPx * 100) / 100 : null,
           slamMode: slam.mode,
           slamInliers: slam.inlierCount,
+          slamReprojPx: slam.pose ? Math.round(slam.pose.reprojErrorPx * 100) / 100 : null,
+          locValid: locQuality.valid,
+          locReason: locQuality.reason,
+          locPct: locQuality.confidencePct,
+          seekingLock:
+            this.arDisplayMode === 'locked' &&
+            (this.awaitingFreshLocalFrame || !this.localWellLocalizedFrame),
           scanning: false,
         });
       }

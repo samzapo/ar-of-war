@@ -17,8 +17,24 @@ import {
   unpackDepthBufferToXyz,
   unpackDepthRenderTargetPixels,
 } from '../src/render/arScene';
-import { extractObjectColorSignature, parseGlbToBoardObject } from '../src/render/models';
+import {
+  cloneBoardObjectHierarchy,
+  extractObjectColorSignature,
+  extractSupportPlanesFromMesh,
+  parseGlbToBoardObject,
+} from '../src/render/models';
+import {
+  extractGaussianSplatBuffersFromObject,
+  hasGaussianSplatChild,
+  rasterizeGaussianSplatBuffers,
+} from '../src/render/splatRasterizer';
+import { refineSplatPoseIComMa } from '../src/pose/splatPoseRefiner';
 import { alignRelativeDepthToMetricPlane } from '../src/scan/depthEstimator';
+import {
+  encodeGaussianSplatGlb,
+  extractSupportPlanesFromSplatData,
+  GaussianSplatModelData,
+} from '../src/scan/gaussianSplatGlb';
 import { computeDeterministicAlphaMatte } from '../src/scan/neuralMatting';
 import {
   getScanCoasterTags,
@@ -1112,6 +1128,262 @@ describe('Upgrade C: 3D terrain occlusion, FoundPose 2D-3D patch PnP, Render-and
     expect(html).toContain('id="input-new-base-diam"');
     expect(html).not.toContain('id="input-viewer-base-radius"');
     expect(html).not.toContain('id="input-new-base-radius"');
+  });
+
+  it('round-trips KHR_gaussian_splatting .glb models, cloning modes, color signature & support planes', async () => {
+    const nx = 6;
+    const ny = 6;
+    const count = nx * ny * 2;
+    const centers = new Float32Array(count * 3);
+    const scales = new Float32Array(count * 3);
+    const rotations = new Float32Array(count * 4);
+    const opacities = new Float32Array(count);
+    const colorsLinear = new Float32Array(count * 3);
+
+    let idx = 0;
+    for (const z of [0.004, 0.042]) {
+      for (let iy = 0; iy < ny; iy++) {
+        for (let ix = 0; ix < nx; ix++) {
+          const x = (ix - (nx - 1) * 0.5) * 0.01;
+          const y = (iy - (ny - 1) * 0.5) * 0.01;
+          centers[idx * 3] = x;
+          centers[idx * 3 + 1] = y;
+          centers[idx * 3 + 2] = z;
+          scales[idx * 3] = 0.006;
+          scales[idx * 3 + 1] = 0.006;
+          scales[idx * 3 + 2] = 0.0012;
+          rotations[idx * 4 + 3] = 1;
+          opacities[idx] = 0.92;
+          // Distinct crimson-orange paint for color signature checks.
+          colorsLinear[idx * 3] = 0.78;
+          colorsLinear[idx * 3 + 1] = 0.14;
+          colorsLinear[idx * 3 + 2] = 0.06;
+          idx++;
+        }
+      }
+    }
+
+    const splatModel: GaussianSplatModelData = {
+      count,
+      centers,
+      scales,
+      rotations,
+      opacities,
+      colorsLinear,
+      sizeM: [0.062, 0.062, 0.04],
+    };
+
+    const planesDirect = extractSupportPlanesFromSplatData(splatModel, 'splat-test', 0.0005);
+    expect(planesDirect.length).toBeGreaterThanOrEqual(1);
+    expect(Math.abs(planesDirect[0].zM - 0.042)).toBeLessThan(0.006);
+
+    const glbBuf = encodeGaussianSplatGlb(splatModel, 'ruin-splat');
+    const parsed = await parseGlbToBoardObject(glbBuf);
+    expect(hasGaussianSplatChild(parsed.object)).toBe(true);
+    expect(parsed.sizeM[0]).toBeGreaterThan(0.045);
+    expect(parsed.sizeM[2]).toBeGreaterThan(0.032);
+    expect(parsed.supportPlanes.length).toBeGreaterThanOrEqual(1);
+
+    const sig = extractObjectColorSignature(parsed.object);
+    expect(sig).toBeDefined();
+    expect(sig!.meanRgb[0]).toBeGreaterThan(sig!.meanRgb[2] + 0.3);
+
+    const solidClone = cloneBoardObjectHierarchy(parsed.object, 'solid', new THREE.MeshBasicMaterial());
+    expect(hasGaussianSplatChild(solidClone)).toBe(true);
+    const ghostClone = cloneBoardObjectHierarchy(parsed.object, 'ghost', new THREE.MeshBasicMaterial());
+    expect(hasGaussianSplatChild(ghostClone)).toBe(true);
+    const occludeClone = cloneBoardObjectHierarchy(
+      parsed.object,
+      'occlude',
+      new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: true }),
+    );
+    expect(hasGaussianSplatChild(occludeClone)).toBe(false);
+
+    const meshPlanes = extractSupportPlanesFromMesh(parsed.object, 'mesh-splat', 0.0005);
+    expect(meshPlanes.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('reconstructs asymmetric painted miniature as KHR_gaussian_splatting .glb and localizes (x, y, yaw) via iComMa splat refinement', async () => {
+    const coasterTags = getScanCoasterTags('mini');
+    const W = 128;
+    const H = 128;
+    const K = estimateCameraIntrinsics(W, H, 42);
+    const volume: ScanVolume = { centerXM: 0, centerYM: 0, baseZM: 0, radiusM: 0.036, heightM: 0.075 };
+
+    // Asymmetric 2-tone miniature: box torso [-14..14mm, -10..10mm, 0..56mm], crimson front (+X) & blue back (-X),
+    // plus an outstretched weapon arm at +Y.
+    const intersectMini = (
+      ox: number,
+      oy: number,
+      oz: number,
+      dx: number,
+      dy: number,
+      dz: number,
+    ): { t: number; x: number; y: number; z: number } | null => {
+      const hitBox = (minX: number, maxX: number, minY: number, maxY: number, minZ: number, maxZ: number) => {
+        const tx0 = (minX - ox) / (dx || 1e-9);
+        const tx1 = (maxX - ox) / (dx || 1e-9);
+        const ty0 = (minY - oy) / (dy || 1e-9);
+        const ty1 = (maxY - oy) / (dy || 1e-9);
+        const tz0 = (minZ - oz) / (dz || 1e-9);
+        const tz1 = (maxZ - oz) / (dz || 1e-9);
+        const tmin = Math.max(Math.min(tx0, tx1), Math.min(ty0, ty1), Math.min(tz0, tz1));
+        const tmax = Math.min(Math.max(tx0, tx1), Math.max(ty0, ty1), Math.max(tz0, tz1));
+        if (tmax >= Math.max(0.05, tmin)) return tmin;
+        return null;
+      };
+      const tBody = hitBox(-0.013, 0.013, -0.01, 0.01, 0.002, 0.056);
+      const tArm = hitBox(-0.004, 0.018, 0.008, 0.022, 0.028, 0.044);
+      const tBest =
+        tBody !== null && tArm !== null ? Math.min(tBody, tArm) : tBody ?? tArm;
+      if (tBest === null) return null;
+      return { t: tBest, x: ox + tBest * dx, y: oy + tBest * dy, z: oz + tBest * dz };
+    };
+
+    const views: OrbitScanView[] = [];
+    for (let vi = 0; vi < 12; vi++) {
+      const azDeg = vi * 30;
+      const az = (azDeg * Math.PI) / 180;
+      const elev = 32 * (Math.PI / 180);
+      const dist = 0.24;
+      const eye: [number, number, number] = [
+        Math.cos(az) * Math.cos(elev) * dist,
+        Math.sin(az) * Math.cos(elev) * dist,
+        0.025 + Math.sin(elev) * dist,
+      ];
+      const pose = makeLookAtPose(eye, [0, 0, 0.025]);
+      const rgba = new Uint8ClampedArray(W * H * 4);
+      const mask = new Uint8Array(W * H);
+      const depthMap = new Float32Array(W * H);
+
+      const { R } = pose;
+      for (let py = 0; py < H; py++) {
+        for (let px = 0; px < W; px++) {
+          const pIdx = py * W + px;
+          const vx = (px + 0.5 - K.cx) / K.fx;
+          const vy = (py + 0.5 - K.cy) / K.fy;
+          const invLen = 1 / Math.hypot(vx, vy, 1);
+          const cx = vx * invLen;
+          const cy = vy * invLen;
+          const cz = invLen;
+          const dx = R[0] * cx + R[3] * cy + R[6] * cz;
+          const dy = R[1] * cx + R[4] * cy + R[7] * cz;
+          const dz = R[2] * cx + R[5] * cy + R[8] * cz;
+
+          const hit = intersectMini(eye[0], eye[1], eye[2], dx, dy, dz);
+          if (hit) {
+            mask[pIdx] = 1;
+            const zCam = R[6] * (hit.x - eye[0]) + R[7] * (hit.y - eye[1]) + R[8] * (hit.z - eye[2]);
+            depthMap[pIdx] = zCam;
+            // Bright red front (+X), vivid blue back (-X), gold weapon arm (+Y)
+            if (hit.y > 0.011) {
+              rgba[pIdx * 4] = 235;
+              rgba[pIdx * 4 + 1] = 190;
+              rgba[pIdx * 4 + 2] = 45;
+            } else if (hit.x >= 0) {
+              rgba[pIdx * 4] = 220;
+              rgba[pIdx * 4 + 1] = 40;
+              rgba[pIdx * 4 + 2] = 40;
+            } else {
+              rgba[pIdx * 4] = 40;
+              rgba[pIdx * 4 + 1] = 115;
+              rgba[pIdx * 4 + 2] = 235;
+            }
+            rgba[pIdx * 4 + 3] = 255;
+          } else {
+            const pFloor = unprojectPixelToPlaneZ(pose, K, px + 0.5, py + 0.5, 0);
+            if (pFloor) {
+              const zCam = R[6] * (pFloor[0] - eye[0]) + R[7] * (pFloor[1] - eye[1]) + R[8] * (pFloor[2] - eye[2]);
+              depthMap[pIdx] = Math.max(0.05, zCam);
+            }
+            rgba[pIdx * 4] = 24;
+            rgba[pIdx * 4 + 1] = 28;
+            rgba[pIdx * 4 + 2] = 34;
+            rgba[pIdx * 4 + 3] = 255;
+          }
+        }
+      }
+
+      views.push({ azimuthDeg: azDeg, elevationDeg: 32, width: W, height: H, rgba, mask, depthMap, intrinsics: K, pose });
+    }
+
+    // 1. Scan directly to KHR_gaussian_splatting .glb
+    const res = await runOrbitScanReconstruction(views, volume, 'mini', 'crimson-knight-splat', {
+      outputFormat: 'gaussian-splat',
+      tagSpecs: coasterTags,
+      adaptiveResolution: false,
+      gridXY: 40,
+      gridZ: 48,
+      maxSplats: 2600,
+      optimizeEpochs: 4,
+    });
+
+    expect(res.reconstructionMode).toBe('gaussian-splat');
+    expect(res.splatData).toBeDefined();
+    expect(res.splatData!.count).toBeGreaterThan(250);
+    expect(res.meshData.sizeM[2]).toBeGreaterThan(0.042);
+
+    // 2. Parse GLB and verify GaussianSplat buffers extract cleanly
+    const parsed = await parseGlbToBoardObject(res.glbBuffer);
+    const splatBuf = extractGaussianSplatBuffersFromObject(parsed.object);
+    expect(splatBuf).not.toBeNull();
+    expect(splatBuf!.count).toBe(res.splatData!.count);
+
+    // 3. Place the scanned splat model at ground-truth pose and recover (x, y, yaw) via iComMa refinement
+    const trueX = 0.085;
+    const trueY = -0.045;
+    const trueYaw = 1.95; // ~112 deg
+    const sweepFrames = [0, 75, 165, 250].map((deg) => {
+      const a = (deg * Math.PI) / 180;
+      const eye: [number, number, number] = [
+        trueX + Math.cos(a) * 0.22,
+        trueY + Math.sin(a) * 0.22,
+        0.16,
+      ];
+      const pose = makeLookAtPose(eye, [trueX, trueY, 0.025]);
+      const rendered = rasterizeGaussianSplatBuffers(splatBuf!, {
+        width: W,
+        height: H,
+        pose,
+        intrinsics: K,
+        objectPose: { xM: trueX, yM: trueY, zM: 0, yawRad: trueYaw },
+        backgroundRgba: [24, 28, 34, 255],
+        outputSrgb: true,
+      });
+      const mask = new Uint8Array(W * H);
+      for (let i = 0; i < mask.length; i++) {
+        mask[i] = rendered.alphaMask[i] > 0.35 ? 1 : 0;
+      }
+      return {
+        width: W,
+        height: H,
+        rgba: rendered.rgba,
+        mask,
+        alphaMask: rendered.alphaMask,
+        intrinsics: K,
+        pose,
+      };
+    });
+
+    // Perturb XY by 10 mm and start near opposite yaw (180° wrong!)
+    const refined = refineSplatPoseIComMa(splatBuf!, sweepFrames, {
+      initialX: trueX + 0.009,
+      initialY: trueY - 0.008,
+      zM: 0,
+      initialYawRad: trueYaw + Math.PI,
+      widthM: res.meshData.sizeM[0],
+      depthM: res.meshData.sizeM[1],
+      heightM: res.meshData.sizeM[2],
+      maxShiftM: 0.025,
+      maxYawDeltaRad: Math.PI,
+      iterations: 16,
+    });
+
+    const posErrM = Math.hypot(refined.xM - trueX, refined.yM - trueY);
+    const yawErr = Math.abs(Math.atan2(Math.sin(refined.yawRad - trueYaw), Math.cos(refined.yawRad - trueYaw)));
+    expect(posErrM).toBeLessThan(0.009);
+    expect(yawErr).toBeLessThan(0.35);
+    expect(refined.photometricScore).toBeGreaterThan(0.6);
   });
 });
 

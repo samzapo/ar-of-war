@@ -1,15 +1,18 @@
 import * as THREE from 'three';
+import * as THREE_WEBGPU from 'three/webgpu';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { PlacedUnit, TerrainPiece, UnitAssetMeta } from '../types/game';
 import { createTerrainObject, createUnitObject } from './models';
 
 /**
  * Lightweight studio turntable 3D inspector for inspecting scanned, imported, or built-in
- * miniature and terrain models up close before deploying, indexing, renaming, or deleting them.
+ * miniature and terrain models (meshes and native Gaussian Splats) up close before deploying,
+ * indexing, renaming, or deleting them.
  */
 export class ModelPreviewViewer {
   private readonly container: HTMLElement;
-  private renderer: THREE.WebGLRenderer | null = null;
+  private renderer: THREE_WEBGPU.WebGPURenderer | null = null;
+  private rendererReady = false;
   private readonly scene = new THREE.Scene();
   private readonly camera = new THREE.PerspectiveCamera(40, 1, 0.004, 10);
   private controls: OrbitControls | null = null;
@@ -45,7 +48,7 @@ export class ModelPreviewViewer {
 
   private ensureRenderer(): void {
     if (this.renderer) return;
-    this.renderer = new THREE.WebGLRenderer({ antialias: true });
+    this.renderer = new THREE_WEBGPU.WebGPURenderer({ antialias: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
@@ -58,6 +61,16 @@ export class ModelPreviewViewer {
     this.controls.addEventListener('start', () => {
       this.autoRotate = false;
     });
+
+    void this.renderer
+      .init()
+      .then(() => {
+        this.rendererReady = true;
+        this.resize();
+      })
+      .catch(() => {
+        this.rendererReady = false;
+      });
   }
 
   showUnitAsset(
@@ -147,7 +160,9 @@ export class ModelPreviewViewer {
         this.subjectGroup.rotation.z += 0.008;
       }
       this.controls?.update();
-      this.renderer?.render(this.scene, this.camera);
+      if (this.renderer && this.rendererReady) {
+        this.renderer.render(this.scene, this.camera);
+      }
     };
     tick();
   }

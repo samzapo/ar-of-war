@@ -1,5 +1,8 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { GLTFGaussianSplatLoaderExtension } from 'three/examples/jsm/loaders/GLTFGaussianSplatLoaderExtension.js';
+import { GaussianSplat } from 'three/examples/jsm/objects/GaussianSplat.js';
+import { createGaussianSplatGeometry, GaussianSplatSphericalHarmonics } from 'three/examples/jsm/utils/GaussianSplatUtils.js';
 import { TAG36H11_BLACK_CELLS, TAG36H11_TOTAL_CELLS } from '../board/apriltag36h11';
 import { computeTagDimensionSegments, getBoardOriginOffset } from '../board/boardConfig';
 import { normalizeGlbArrayBuffer } from '../storage/localStore';
@@ -16,6 +19,91 @@ import {
 } from '../types/game';
 
 const gltfLoader = new GLTFLoader();
+gltfLoader.register((parser) => new GLTFGaussianSplatLoaderExtension(parser));
+
+function isGaussianSplatNode(obj: THREE.Object3D): obj is THREE.Object3D & GaussianSplat {
+  return Boolean((obj as unknown as { isGaussianSplat?: boolean }).isGaussianSplat);
+}
+
+function cloneGaussianSplatNode(
+  src: THREE.Object3D & GaussianSplat,
+  mode: OcclusionRenderMode,
+  fallbackMat: THREE.Material,
+): THREE.Object3D {
+  if (mode === 'occlude') {
+    if (!src.boundingBox) src.computeBoundingBox();
+    const box = src.boundingBox ?? new THREE.Box3(new THREE.Vector3(-0.015, -0.015, 0), new THREE.Vector3(0.015, 0.015, 0.04));
+    const size = new THREE.Vector3();
+    const center = new THREE.Vector3();
+    box.getSize(size);
+    box.getCenter(center);
+    const proxy = new THREE.Mesh(
+      new THREE.BoxGeometry(Math.max(0.008, size.x * 0.8), Math.max(0.008, size.y * 0.8), Math.max(0.01, size.z * 0.92)),
+      fallbackMat,
+    );
+    proxy.position.copy(src.position).add(center.applyQuaternion(src.quaternion).multiply(src.scale));
+    proxy.rotation.copy(src.rotation);
+    proxy.renderOrder = src.renderOrder;
+    return proxy;
+  }
+
+  let splatGeo = src.splatGeometry;
+  if (mode === 'ghost') {
+    const pos = src.splatGeometry.getAttribute('position') as THREE.BufferAttribute;
+    const cov = src.splatGeometry.getAttribute('covariance') as THREE.BufferAttribute;
+    const col = src.splatGeometry.getAttribute('color') as THREE.BufferAttribute;
+    const srcCol = col.array as Uint8ClampedArray | Uint8Array;
+    const faded = new Uint8ClampedArray(srcCol.length);
+    for (let i = 0; i < faded.length; i += 4) {
+      faded[i] = srcCol[i];
+      faded[i + 1] = srcCol[i + 1];
+      faded[i + 2] = srcCol[i + 2];
+      faded[i + 3] = Math.round(srcCol[i + 3] * 0.35);
+    }
+    const sh: GaussianSplatSphericalHarmonics = {};
+    const sh1 = src.splatGeometry.getAttribute('sphericalHarmonics1')?.array as Uint32Array | undefined;
+    const sh2 = src.splatGeometry.getAttribute('sphericalHarmonics2')?.array as Uint32Array | undefined;
+    const sh3 = src.splatGeometry.getAttribute('sphericalHarmonics3')?.array as Uint32Array | undefined;
+    if (sh1) sh.sh1 = sh1;
+    if (sh2) sh.sh2 = sh2;
+    if (sh3) sh.sh3 = sh3;
+    splatGeo = createGaussianSplatGeometry(
+      pos.array as Float32Array,
+      cov.array as Float32Array,
+      faded,
+      sh,
+    );
+  }
+
+  const cloned = new GaussianSplat(splatGeo, { autoSort: src.autoSort }) as unknown as THREE.Object3D;
+  cloned.name = src.name;
+  cloned.position.copy(src.position);
+  cloned.rotation.copy(src.rotation);
+  cloned.scale.copy(src.scale);
+  cloned.userData = { ...src.userData };
+  return cloned;
+}
+
+/**
+ * Safely clones cached board GLB subtrees containing standard `Mesh` and/or `GaussianSplat` nodes.
+ */
+export function cloneBoardObjectHierarchy(
+  src: THREE.Object3D,
+  mode: OcclusionRenderMode,
+  overrideMat: THREE.Material,
+): THREE.Object3D {
+  if (isGaussianSplatNode(src)) {
+    return cloneGaussianSplatNode(src, mode, overrideMat);
+  }
+  const copy = src.clone(false);
+  if (mode !== 'solid' && (copy as THREE.Mesh).isMesh) {
+    (copy as THREE.Mesh).material = overrideMat;
+  }
+  for (const child of src.children) {
+    copy.add(cloneBoardObjectHierarchy(child, mode, overrideMat));
+  }
+  return copy;
+}
 
 /**
  * Builds the cutting mat mesh (Z = 0) with 1-inch grid lines, 44x60" battlefield boundary,
@@ -325,14 +413,7 @@ export function createTerrainObject(
   const mat = makeTerrainMaterial(siteColorHex, mode);
 
   if (customGlbScene) {
-    const clone = customGlbScene.clone(true);
-    if (mode !== 'solid') {
-      clone.traverse((child) => {
-        if ((child as THREE.Mesh).isMesh) {
-          (child as THREE.Mesh).material = mat;
-        }
-      });
-    }
+    const clone = cloneBoardObjectHierarchy(customGlbScene, mode, mat);
     if (mode === 'occlude') {
       clone.renderOrder = -10;
     }
@@ -557,17 +638,10 @@ export function createUnitObject(
     root.add(baseGroup);
   }
 
-  // 2. Miniature body (either custom GLB scan or stylized 40k silhouette).
+  // 2. Miniature body (either custom GLB scan/splat or stylized 40k silhouette).
   if (customGlbScene) {
-    const clone = customGlbScene.clone(true);
+    const clone = cloneBoardObjectHierarchy(customGlbScene, mode, bodyMat);
     clone.position.z += baseHeight;
-    if (mode !== 'solid') {
-      clone.traverse((child) => {
-        if ((child as THREE.Mesh).isMesh) {
-          (child as THREE.Mesh).material = bodyMat;
-        }
-      });
-    }
     if (mode === 'occlude') clone.renderOrder = -9;
     root.add(clone);
   } else {
@@ -1083,6 +1157,19 @@ export function extractObjectColorSignature(root: THREE.Object3D): ColorSignatur
   };
 
   root.traverse((obj) => {
+    if (isGaussianSplatNode(obj)) {
+      const colAttr = obj.splatGeometry?.getAttribute('color') as THREE.BufferAttribute | undefined;
+      if (colAttr && colAttr.count > 0) {
+        const arr = colAttr.array as Uint8ClampedArray | Uint8Array;
+        const step = Math.max(1, Math.floor(colAttr.count / 1200));
+        for (let i = 0; i < colAttr.count; i += step) {
+          const o = i * 4;
+          if (arr[o + 3] < 38) continue;
+          recordSample(toSrgb(arr[o] / 255), toSrgb(arr[o + 1] / 255), toSrgb(arr[o + 2] / 255));
+        }
+      }
+      return;
+    }
     const mesh = obj as THREE.Mesh;
     if (!mesh.isMesh || !mesh.geometry) return;
     const beforeCount = count;
@@ -1201,6 +1288,45 @@ export function extractSupportPlanesFromMesh(
   const cross = new THREE.Vector3();
 
   root.traverse((obj) => {
+    if (isGaussianSplatNode(obj)) {
+      const posAttr = obj.splatGeometry?.getAttribute('position') as THREE.BufferAttribute | undefined;
+      const covAttr = obj.splatGeometry?.getAttribute('covariance') as THREE.BufferAttribute | undefined;
+      const colAttr = obj.splatGeometry?.getAttribute('color') as THREE.BufferAttribute | undefined;
+      if (!posAttr || !covAttr) return;
+      const matW = obj.matrixWorld;
+      const n = posAttr.count;
+      for (let i = 0; i < n; i++) {
+        if (colAttr && colAttr.array[i * 4 + 3] < 48) continue;
+        vA.fromBufferAttribute(posAttr, i).applyMatrix4(matW);
+        if (vA.z < 0.015) continue;
+
+        const c00 = covAttr.getComponent(i, 0);
+        const c11 = covAttr.getComponent(i, 3);
+        const c22 = covAttr.getComponent(i, 5);
+        const sx2 = vB.set(1, 0, 0).transformDirection(matW);
+        const sy2 = vC.set(0, 1, 0).transformDirection(matW);
+        const sz2 = ab.set(0, 0, 1).transformDirection(matW);
+        const varZ = sx2.z * sx2.z * c00 + sy2.z * sy2.z * c11 + sz2.z * sz2.z * c22;
+        const maxVar = Math.max(c00, c11, c22, 1e-9);
+        if (n > 200 && varZ > maxVar * 0.65) continue;
+
+        const bin = Math.round(vA.z / 0.012);
+        const area = Math.PI * Math.sqrt(Math.max(1e-12, (c00 + c11 + c22 - varZ) * 0.5)) * 0.5;
+        const clampedArea = Math.max(1e-7, Math.min(0.002, area));
+        const cur = bands.get(bin);
+        if (!cur) {
+          bands.set(bin, { zSum: vA.z * clampedArea, area: clampedArea, minX: vA.x, maxX: vA.x, minY: vA.y, maxY: vA.y });
+        } else {
+          cur.zSum += vA.z * clampedArea;
+          cur.area += clampedArea;
+          cur.minX = Math.min(cur.minX, vA.x);
+          cur.maxX = Math.max(cur.maxX, vA.x);
+          cur.minY = Math.min(cur.minY, vA.y);
+          cur.maxY = Math.max(cur.maxY, vA.y);
+        }
+      }
+      return;
+    }
     const mesh = obj as THREE.Mesh;
     if (!mesh.isMesh || !mesh.geometry) return;
     const pos = mesh.geometry.getAttribute('position');

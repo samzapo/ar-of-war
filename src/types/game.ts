@@ -523,6 +523,7 @@ export interface RemoteScanRequest {
   tagSpecs: BoardTagSpec[];
   views: RemoteScanViewPayload[];
   options?: {
+    outputFormat?: 'gaussian-splat' | 'mesh';
     adaptiveResolution?: boolean;
     useNeuralMatting?: boolean;
     useDepthEstimation?: boolean;
@@ -549,7 +550,7 @@ export interface RemoteScanResult {
   occupiedVoxels: number;
   calibratedFovDeg: number;
   elapsedMs: number;
-  reconstructionMode?: 'tsdf' | 'photometric-vh' | 'visual-hull';
+  reconstructionMode?: 'gaussian-splat' | 'tsdf' | 'photometric-vh' | 'visual-hull';
 }
 
 export interface LocalizationResult {

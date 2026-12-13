@@ -12,6 +12,8 @@ import {
   solveBoardPoseFromTags,
 } from '../vision/pnpSolver';
 import { precomputeDepthMapsForViews } from './depthEstimator';
+import { GaussianSplatModelData } from './gaussianSplatGlb';
+import { exportGaussianSplatToGlb, reconstructGaussianSplatFromOrbitViews } from './gaussianSplatScanner';
 import { precomputeNeuralMattesForViews } from './neuralMatting';
 import {
   buildFastViewProjectors,
@@ -85,16 +87,19 @@ export interface ReconstructedMeshData {
 
 export interface OrbitScanResult {
   meshData: ReconstructedMeshData;
+  splatData?: GaussianSplatModelData;
   glbBuffer: ArrayBuffer;
   supportPlanes: SupportPlane[];
   calibratedFovDeg: number;
   elapsedMs: number;
   diagnostics?: ScanReconstructionDiagnostics;
-  reconstructionMode?: 'tsdf' | 'photometric-vh' | 'visual-hull';
+  reconstructionMode?: 'gaussian-splat' | 'tsdf' | 'photometric-vh' | 'visual-hull';
   carvedConcavityVoxels?: number;
 }
 
 export interface OrbitScanOptions {
+  /** Output geometry format (`'gaussian-splat'` exports KHR_gaussian_splatting GLB; `'mesh'` exports TSDF UV mesh). */
+  outputFormat?: 'gaussian-splat' | 'mesh';
   tagSpecs?: BoardTagSpec[];
   onProgress?: (msg: string) => void;
   collectDiagnostics?: boolean;
@@ -112,6 +117,10 @@ export interface OrbitScanOptions {
   bakeUvTexture?: boolean;
   /** Target square UV texture atlas size in pixels (default 256, or 384 in adaptive/depth/16+ view mode). */
   textureSize?: number;
+  /** Maximum splats in `gaussian-splat` output mode (default 20000). */
+  maxSplats?: number;
+  /** Number of masked multi-view differentiable 2DGS optimization epochs (default 6). */
+  optimizeEpochs?: number;
 }
 
 export class OrbitScanError extends Error {
@@ -2512,6 +2521,54 @@ export async function runOrbitScanReconstruction(
 
   // 2-pass tight auto-fit: locate exact object bounds in a fast coarse pass, then carve at high resolution!
   const tightVolume = findTightObjectVolume(inlierViews, inlierMasks, searchVolume, consensusThreshold) ?? searchVolume;
+
+  if (options.outputFormat === 'gaussian-splat') {
+    try {
+      const activeViews = inlierViews.length >= 3 ? inlierViews : views;
+      const activeMasks = inlierViews.length >= 3 ? inlierMasks : masks;
+      const activeRgbas = inlierViews.length >= 3 ? inlierIdxs.map((i) => prepared.normRgbas[i]) : prepared.normRgbas;
+      const splatData = reconstructGaussianSplatFromOrbitViews(activeViews, tightVolume, {
+        kind,
+        gridXY,
+        gridZ,
+        consensusThreshold,
+        tagSpecs: resolvedTagSpecs,
+        precomputedMasks: activeMasks,
+        normalizedRgbas: activeRgbas,
+        adaptiveResolution: options.adaptiveResolution,
+        usePhotometricCarving: options.usePhotometricCarving,
+        maxSplats: options.maxSplats,
+        optimizeEpochs: options.optimizeEpochs,
+        onProgress: options.onProgress,
+      });
+      const { glbBuffer, supportPlanes } = await exportGaussianSplatToGlb(splatData, name);
+      const summaryMeshData: ReconstructedMeshData = {
+        positions: splatData.centers,
+        normals: new Float32Array(0),
+        colors: splatData.colorsLinear,
+        indices: new Uint32Array(0),
+        vertexCount: splatData.count,
+        triangleCount: 0,
+        sizeM: splatData.sizeM,
+        occupiedVoxels: splatData.count,
+      };
+      return {
+        meshData: summaryMeshData,
+        splatData,
+        glbBuffer,
+        supportPlanes,
+        calibratedFovDeg,
+        elapsedMs: Math.round(performance.now() - t0),
+        diagnostics,
+        reconstructionMode: 'gaussian-splat',
+      };
+    } catch (err) {
+      if (diagnostics) {
+        throw new OrbitScanError(err instanceof Error ? err.message : String(err), diagnostics);
+      }
+      throw err;
+    }
+  }
 
   let meshData: ReconstructedMeshData;
   try {

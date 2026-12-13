@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import * as THREE_WEBGPU from 'three/webgpu';
+import * as TSL from 'three/tsl';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import {
   BoardCameraPose,
@@ -21,6 +23,11 @@ import {
   OcclusionRenderMode,
   parseGlbToBoardObject,
 } from './models';
+import {
+  extractGaussianSplatBuffersFromObject,
+  rasterizeGaussianSplatBuffers,
+  RawGaussianSplatBuffers,
+} from './splatRasterizer';
 
 export type ViewMode = 'orbit' | 'ar';
 export type LocalRenderStyle = 'occlude' | 'ghost' | 'solid';
@@ -160,12 +167,13 @@ export function unpackDepthRenderTargetPixels(
   height: number,
   maxDepthM: number,
   backgroundDepthM = 0,
+  bottomUp = true,
 ): { alphaMask: Float32Array; depthM: Float32Array } {
   const total = width * height;
   const alphaMask = new Float32Array(total);
   const depthM = new Float32Array(total);
   for (let y = 0; y < height; y++) {
-    const srcRow = (height - 1 - y) * width;
+    const srcRow = (bottomUp ? height - 1 - y : y) * width;
     const dstRow = y * width;
     for (let x = 0; x < width; x++) {
       const sOff = (srcRow + x) * 4;
@@ -286,40 +294,25 @@ export function samplePatch3dCentroids(
   return { patchPoints, patchForegroundFrac };
 }
 
-function createLinearDepthMaterial(maxDepthM: number): THREE.ShaderMaterial {
-  return new THREE.ShaderMaterial({
-    uniforms: {
-      uMaxDepthM: { value: maxDepthM },
-    },
-    vertexShader: `
-      varying float vViewDepth;
-      void main() {
-        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
-        vViewDepth = -mvPosition.z;
-        gl_Position = projectionMatrix * mvPosition;
-      }
-    `,
-    fragmentShader: `
-      precision highp float;
-      uniform float uMaxDepthM;
-      varying float vViewDepth;
-      void main() {
-        float d = clamp(vViewDepth / uMaxDepthM, 0.0, 1.0);
-        float scaled = floor(d * 65535.0 + 0.5);
-        float r = floor(scaled / 256.0);
-        float g = scaled - r * 256.0;
-        gl_FragColor = vec4(r / 255.0, g / 255.0, 0.0, 1.0);
-      }
-    `,
-    side: THREE.DoubleSide,
-    depthTest: true,
-    depthWrite: true,
-  });
+function createLinearDepthNodeMaterial(maxDepthM: number): THREE_WEBGPU.MeshBasicNodeMaterial {
+  const mat = new THREE_WEBGPU.MeshBasicNodeMaterial();
+  const d = TSL.clamp(TSL.positionView.z.negate().div(maxDepthM), 0, 1);
+  const scaled = TSL.floor(d.mul(65535).add(0.5));
+  const r = TSL.floor(scaled.div(256));
+  const g = scaled.sub(r.mul(256));
+  mat.fragmentNode = TSL.vec4(r.div(255), g.div(255), TSL.float(0), TSL.float(1));
+  mat.side = THREE.DoubleSide;
+  mat.depthTest = true;
+  mat.depthWrite = true;
+  return mat;
 }
 
 export class ArTabletopRenderer {
   private readonly container: HTMLElement;
-  private readonly renderer: THREE.WebGLRenderer;
+  private readonly renderer: THREE_WEBGPU.WebGPURenderer;
+  private rendererReady = false;
+  private offscreenRenderer: THREE_WEBGPU.WebGPURenderer | null = null;
+  private offscreenInitPromise: Promise<void> | null = null;
   private readonly scene = new THREE.Scene();
   private readonly orbitCamera: THREE.PerspectiveCamera;
   private readonly arCamera: THREE.PerspectiveCamera;
@@ -338,6 +331,7 @@ export class ArTabletopRenderer {
 
   private readonly glbCache = new Map<string, THREE.Group>();
   private readonly glbColorCache = new Map<string, ColorSignature>();
+  private readonly splatBufferCache = new Map<string, RawGaussianSplatBuffers | null>();
   private readonly raycaster = new THREE.Raycaster();
 
   private viewMode: ViewMode = 'orbit';
@@ -359,7 +353,7 @@ export class ArTabletopRenderer {
     this.localSiteId = localSiteId;
     this.webgpuAvailable = typeof navigator !== 'undefined' && 'gpu' in navigator;
 
-    this.renderer = new THREE.WebGLRenderer({
+    this.renderer = new THREE_WEBGPU.WebGPURenderer({
       antialias: true,
       alpha: true,
       powerPreference: 'high-performance',
@@ -367,7 +361,7 @@ export class ArTabletopRenderer {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(container.clientWidth || 640, container.clientHeight || 480);
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
     container.appendChild(this.renderer.domElement);
@@ -402,6 +396,17 @@ export class ArTabletopRenderer {
 
     this.setBoardPreset(preset);
     this.startLoop();
+
+    void this.renderer
+      .init()
+      .then(() => {
+        this.rendererReady = true;
+        this.updateVisibilityForMode();
+        this.resize();
+      })
+      .catch(() => {
+        this.rendererReady = false;
+      });
   }
 
   get isWebGpuSupported(): boolean {
@@ -497,6 +502,7 @@ export class ArTabletopRenderer {
     if (this.glbCache.has(hash)) return;
     const parsed = await parseGlbToBoardObject(buffer, targetHeightM);
     this.glbCache.set(hash, parsed.object);
+    this.splatBufferCache.set(hash, extractGaussianSplatBuffersFromObject(parsed.object));
     const sig = extractObjectColorSignature(parsed.object);
     if (sig) this.glbColorCache.set(hash, sig);
     this.rebuildSceneObjects();
@@ -504,6 +510,16 @@ export class ArTabletopRenderer {
 
   getRegisteredGlb(hash: string): THREE.Group | null {
     return this.glbCache.get(hash) ?? null;
+  }
+
+  getRegisteredSplatBuffers(hash: string): RawGaussianSplatBuffers | null {
+    const cached = this.splatBufferCache.get(hash);
+    if (cached !== undefined) return cached;
+    const grp = this.glbCache.get(hash);
+    if (!grp) return null;
+    const extracted = extractGaussianSplatBuffersFromObject(grp);
+    this.splatBufferCache.set(hash, extracted);
+    return extracted;
   }
 
   getGlbColorSignature(hash: string): ColorSignature | undefined {
@@ -520,11 +536,16 @@ export class ArTabletopRenderer {
     const grp = this.glbCache.get(hash);
     if (!grp) return;
     grp.traverse((obj) => {
+      const gObj = obj as unknown as { isGaussianSplat?: boolean; splatGeometry?: THREE.BufferGeometry };
+      if (gObj.isGaussianSplat) {
+        gObj.splatGeometry?.dispose();
+      }
       const m = obj as THREE.Mesh;
       if (m.isMesh) m.geometry?.dispose();
     });
     this.glbCache.delete(hash);
     this.glbColorCache.delete(hash);
+    this.splatBufferCache.delete(hash);
     this.rebuildSceneObjects();
   }
 
@@ -910,17 +931,33 @@ export class ArTabletopRenderer {
     this.syncFocusGroup.add(grp);
   }
 
+  private async ensureOffscreenRenderer(): Promise<THREE_WEBGPU.WebGPURenderer> {
+    if (!this.offscreenRenderer) {
+      this.offscreenRenderer = new THREE_WEBGPU.WebGPURenderer({
+        antialias: false,
+        alpha: true,
+        powerPreference: 'high-performance',
+      });
+      this.offscreenInitPromise = this.offscreenRenderer.init().then(() => undefined);
+    }
+    if (this.offscreenInitPromise) {
+      await this.offscreenInitPromise;
+    }
+    return this.offscreenRenderer;
+  }
+
   /**
    * Renders offscreen canonical RGBA snapshots of a unit on `#111418` background alongside
    * exact foreground alpha mask, metric Z-buffer depth, and unit-local 3D XYZ coordinates
    * (for FoundPose patch-level 2D-3D pose estimation & DINOv2 template indexing).
+   * Supports regular triangle meshes, native `GaussianSplat` assets, and hybrid mesh+splat models.
    */
-  renderAssetTemplateViews(
+  async renderAssetTemplateViews(
     unitPreview: PlacedUnit,
     elevationsDeg: number[],
     yawSteps: number,
     sizePx = 160,
-  ): RenderedAssetTemplateView[] {
+  ): Promise<RenderedAssetTemplateView[]> {
     const tmpScene = new THREE.Scene();
     const bgColor = new THREE.Color(0x111418);
     tmpScene.background = bgColor;
@@ -938,31 +975,51 @@ export class ArTabletopRenderer {
       glb,
     );
     tmpScene.add(unitObj);
+    unitObj.updateMatrixWorld(true);
 
-    // Track helper lines so they don't pollute solid foreground silhouette / depth masks.
+    const splatBuffers = extractGaussianSplatBuffersFromObject(unitObj);
+    const splatNodes: THREE.Object3D[] = [];
     const helperLines: THREE.Object3D[] = [];
+    let hasMesh = false;
     unitObj.traverse((obj) => {
-      if ((obj as THREE.Line).isLine) helperLines.push(obj);
+      if ((obj as unknown as { isGaussianSplat?: boolean }).isGaussianSplat) {
+        splatNodes.push(obj);
+      } else if ((obj as THREE.Line).isLine) {
+        helperLines.push(obj);
+      } else if ((obj as THREE.Mesh).isMesh) {
+        hasMesh = true;
+      }
     });
 
     const fovDeg = 35;
     const cam = new THREE.PerspectiveCamera(fovDeg, 1, 0.005, 5);
     cam.up.set(0, 0, 1);
-
-    const offRenderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
-    offRenderer.setSize(sizePx, sizePx);
+    const intrinsics = computePinholeIntrinsics(fovDeg, sizePx, sizePx);
 
     const maxDepthM = 2.5;
-    const depthMat = createLinearDepthMaterial(maxDepthM);
-    const depthTarget = new THREE.WebGLRenderTarget(sizePx, sizePx, {
-      minFilter: THREE.NearestFilter,
-      magFilter: THREE.NearestFilter,
-      format: THREE.RGBAFormat,
-      type: THREE.UnsignedByteType,
-      depthBuffer: true,
-    });
-    const rawDepthPixels = new Uint8Array(sizePx * sizePx * 4);
-    const intrinsics = computePinholeIntrinsics(fovDeg, sizePx, sizePx);
+    const offRenderer = hasMesh ? await this.ensureOffscreenRenderer() : null;
+    const isWebGL = Boolean(
+      (offRenderer?.backend as unknown as { isWebGLBackend?: boolean } | undefined)?.isWebGLBackend,
+    );
+    const depthMat = hasMesh ? createLinearDepthNodeMaterial(maxDepthM) : null;
+    const rgbTarget = hasMesh
+      ? new THREE.RenderTarget(sizePx, sizePx, {
+          minFilter: THREE.LinearFilter,
+          magFilter: THREE.LinearFilter,
+          format: THREE.RGBAFormat,
+          type: THREE.UnsignedByteType,
+          depthBuffer: true,
+        })
+      : null;
+    const depthTarget = hasMesh
+      ? new THREE.RenderTarget(sizePx, sizePx, {
+          minFilter: THREE.NearestFilter,
+          magFilter: THREE.NearestFilter,
+          format: THREE.RGBAFormat,
+          type: THREE.UnsignedByteType,
+          depthBuffer: true,
+        })
+      : null;
 
     const maxSpanM = Math.max(
       unitPreview.heightM,
@@ -987,31 +1044,6 @@ export class ArTabletopRenderer {
           cam.lookAt(0, 0, targetZ);
           cam.updateMatrixWorld(true);
 
-          // 1. Canonical RGB render on #111418 background.
-          tmpScene.background = bgColor;
-          tmpScene.overrideMaterial = null;
-          for (const line of helperLines) line.visible = true;
-          offRenderer.setRenderTarget(null);
-          offRenderer.setClearColor(0x111418, 1);
-          offRenderer.render(tmpScene, cam);
-
-          const copy = document.createElement('canvas');
-          copy.width = sizePx;
-          copy.height = sizePx;
-          const ctx = copy.getContext('2d');
-          ctx?.drawImage(offRenderer.domElement, 0, 0);
-
-          // 2. Exact foreground mask + metric linear Z-buffer pass.
-          tmpScene.background = null;
-          tmpScene.overrideMaterial = depthMat;
-          for (const line of helperLines) line.visible = false;
-          offRenderer.setRenderTarget(depthTarget);
-          offRenderer.setClearColor(0x000000, 0);
-          offRenderer.clear(true, true, false);
-          offRenderer.render(tmpScene, cam);
-          offRenderer.readRenderTargetPixels(depthTarget, 0, 0, sizePx, sizePx, rawDepthPixels);
-          offRenderer.setRenderTarget(null);
-
           const { R, t } = computeOpenCvExtrinsicsFromMatrixWorld(cam.matrixWorld);
           const pose: BoardCameraPose = {
             R,
@@ -1020,13 +1052,84 @@ export class ArTabletopRenderer {
             visibleTagIds: [],
             timestampMs: 0,
           };
-          const { alphaMask, depthM } = unpackDepthRenderTargetPixels(
-            rawDepthPixels,
-            sizePx,
-            sizePx,
-            maxDepthM,
-            0,
-          );
+
+          let outRgba: Uint8ClampedArray;
+          let alphaMask: Float32Array;
+          let depthM: Float32Array;
+
+          if (hasMesh && offRenderer && depthMat && rgbTarget && depthTarget) {
+            offRenderer.setSize(sizePx, sizePx);
+            for (const sn of splatNodes) sn.visible = false;
+
+            // 1. Canonical RGB render of triangle meshes on #111418 background.
+            tmpScene.background = bgColor;
+            tmpScene.overrideMaterial = null;
+            for (const line of helperLines) line.visible = true;
+            offRenderer.setRenderTarget(rgbTarget);
+            offRenderer.setClearColor(0x111418, 1);
+            offRenderer.clear(true, true, false);
+            offRenderer.render(tmpScene, cam);
+            const rawRgbView = await offRenderer.readRenderTargetPixelsAsync(rgbTarget, 0, 0, sizePx, sizePx);
+            const rawRgb = new Uint8Array(rawRgbView.buffer, rawRgbView.byteOffset, rawRgbView.byteLength);
+
+            // 2. Exact foreground mask + metric linear Z-buffer pass.
+            tmpScene.background = null;
+            tmpScene.overrideMaterial = depthMat as unknown as THREE.Material;
+            for (const line of helperLines) line.visible = false;
+            offRenderer.setRenderTarget(depthTarget);
+            offRenderer.setClearColor(0x000000, 0);
+            offRenderer.clear(true, true, false);
+            offRenderer.render(tmpScene, cam);
+            const rawDepthView = await offRenderer.readRenderTargetPixelsAsync(depthTarget, 0, 0, sizePx, sizePx);
+            const rawDepth = new Uint8Array(rawDepthView.buffer, rawDepthView.byteOffset, rawDepthView.byteLength);
+            offRenderer.setRenderTarget(null);
+
+            outRgba = isWebGL ? flipWebGlRgbaRows(rawRgb, sizePx, sizePx) : new Uint8ClampedArray(rawRgb);
+            const unpacked = unpackDepthRenderTargetPixels(
+              rawDepth,
+              sizePx,
+              sizePx,
+              maxDepthM,
+              0,
+              isWebGL,
+            );
+            alphaMask = unpacked.alphaMask;
+            depthM = unpacked.depthM;
+          } else {
+            outRgba = new Uint8ClampedArray(sizePx * sizePx * 4);
+            for (let p = 0; p < outRgba.length; p += 4) {
+              outRgba[p] = 17;
+              outRgba[p + 1] = 20;
+              outRgba[p + 2] = 24;
+              outRgba[p + 3] = 255;
+            }
+            alphaMask = new Float32Array(sizePx * sizePx);
+            depthM = new Float32Array(sizePx * sizePx);
+          }
+
+          // 3. Composite GaussianSplat layers on top with metric depth occlusion.
+          if (splatBuffers && splatBuffers.count > 0) {
+            const splatOut = rasterizeGaussianSplatBuffers(splatBuffers, {
+              width: sizePx,
+              height: sizePx,
+              pose,
+              intrinsics,
+              initialRgba: outRgba,
+              initialDepthM: depthM,
+              backgroundDepthM: 0,
+              outputSrgb: true,
+            });
+            outRgba = splatOut.rgba;
+            alphaMask = splatOut.alphaMask;
+            depthM = splatOut.depthM;
+          }
+
+          const copy = document.createElement('canvas');
+          copy.width = sizePx;
+          copy.height = sizePx;
+          const ctx = copy.getContext('2d');
+          ctx?.putImageData(new ImageData(new Uint8ClampedArray(outRgba), sizePx, sizePx), 0, 0);
+
           const xyzLocalM = unpackDepthBufferToXyz(
             depthM,
             alphaMask,
@@ -1050,10 +1153,11 @@ export class ArTabletopRenderer {
       }
     } finally {
       tmpScene.overrideMaterial = null;
+      for (const sn of splatNodes) sn.visible = true;
       for (const line of helperLines) line.visible = true;
-      depthTarget.dispose();
-      depthMat.dispose();
-      offRenderer.dispose();
+      rgbTarget?.dispose();
+      depthTarget?.dispose();
+      depthMat?.dispose();
     }
 
     return views;
@@ -1063,11 +1167,12 @@ export class ArTabletopRenderer {
    * Renders the local site's static `TerrainPiece`s into a sequence of calibrated sweep
    * camera views `(pose, intrinsics)` producing metric `Float32Array` Z-buffer depth maps
    * (`Infinity` on open mat/sky) and expected RGBA renders (alpha = 0 where no static terrain exists).
+   * Supports triangle meshes, procedural terrain, and native `GaussianSplat` terrain scans.
    */
-  renderTerrainDepthAndRgbViews(
+  async renderTerrainDepthAndRgbViews(
     views: TerrainRenderViewInput[],
     siteIdOrOptions?: string | { siteId?: string; terrainPieces?: TerrainPiece[]; siteColorHex?: string },
-  ): RenderedTerrainView[] {
+  ): Promise<RenderedTerrainView[]> {
     if (views.length === 0) return [];
     const opts = typeof siteIdOrOptions === 'string' ? { siteId: siteIdOrOptions } : (siteIdOrOptions ?? {});
     const targetSiteId = opts.siteId ?? this.localSiteId;
@@ -1098,84 +1203,147 @@ export class ArTabletopRenderer {
     dl.position.set(1.2, -0.8, 2.4);
     tmpScene.add(dl);
 
+    const splatPieces: Array<{ piece: TerrainPiece; buffers: RawGaussianSplatBuffers }> = [];
+    let hasMesh = false;
     for (const piece of pieces) {
       const glb = piece.glbHash ? this.glbCache.get(piece.glbHash) : null;
-      tmpScene.add(createTerrainObject(piece, siteColorHex, 'solid', glb));
+      const obj = createTerrainObject(piece, siteColorHex, 'solid', glb);
+      tmpScene.add(obj);
+      const splatBuf = piece.glbHash ? this.getRegisteredSplatBuffers(piece.glbHash) : null;
+      if (splatBuf && splatBuf.count > 0) {
+        splatPieces.push({ piece, buffers: splatBuf });
+      }
+      obj.traverse((child) => {
+        if (!(child as unknown as { isGaussianSplat?: boolean }).isGaussianSplat && (child as THREE.Mesh).isMesh) {
+          hasMesh = true;
+        }
+      });
     }
 
     const cam = new THREE.PerspectiveCamera(60, 1, 0.02, 15.0);
     cam.matrixAutoUpdate = false;
 
     const maxDepthM = 8.0;
-    const depthMat = createLinearDepthMaterial(maxDepthM);
-    const offRenderer = new THREE.WebGLRenderer({ antialias: false, alpha: true, preserveDrawingBuffer: false });
+    const offRenderer = hasMesh ? await this.ensureOffscreenRenderer() : null;
+    const isWebGL = Boolean(
+      (offRenderer?.backend as unknown as { isWebGLBackend?: boolean } | undefined)?.isWebGLBackend,
+    );
+    const depthMat = hasMesh ? createLinearDepthNodeMaterial(maxDepthM) : null;
 
     let curW = 0;
     let curH = 0;
-    let rgbTarget: THREE.WebGLRenderTarget | null = null;
-    let depthTarget: THREE.WebGLRenderTarget | null = null;
+    let rgbTarget: THREE.RenderTarget | null = null;
+    let depthTarget: THREE.RenderTarget | null = null;
     const results: RenderedTerrainView[] = [];
 
     try {
       for (const v of views) {
         const w = Math.max(1, Math.round(v.width));
         const h = Math.max(1, Math.round(v.height));
-        if (w !== curW || h !== curH || !rgbTarget || !depthTarget) {
-          rgbTarget?.dispose();
-          depthTarget?.dispose();
-          offRenderer.setSize(w, h);
-          rgbTarget = new THREE.WebGLRenderTarget(w, h, {
-            minFilter: THREE.LinearFilter,
-            magFilter: THREE.LinearFilter,
-            format: THREE.RGBAFormat,
-            type: THREE.UnsignedByteType,
-            depthBuffer: true,
+        const total = w * h;
+
+        let terrainRgb: Uint8ClampedArray;
+        let depthM: Float32Array;
+        let alphaMask: Float32Array;
+
+        if (hasMesh && offRenderer && depthMat) {
+          if (w !== curW || h !== curH || !rgbTarget || !depthTarget) {
+            rgbTarget?.dispose();
+            depthTarget?.dispose();
+            offRenderer.setSize(w, h);
+            rgbTarget = new THREE.RenderTarget(w, h, {
+              minFilter: THREE.LinearFilter,
+              magFilter: THREE.LinearFilter,
+              format: THREE.RGBAFormat,
+              type: THREE.UnsignedByteType,
+              depthBuffer: true,
+            });
+            depthTarget = new THREE.RenderTarget(w, h, {
+              minFilter: THREE.NearestFilter,
+              magFilter: THREE.NearestFilter,
+              format: THREE.RGBAFormat,
+              type: THREE.UnsignedByteType,
+              depthBuffer: true,
+            });
+            curW = w;
+            curH = h;
+          }
+
+          applyOpenCvPoseToThreeCamera(cam, v.pose, v.intrinsics, 0.02, 15.0);
+
+          // Hide any GaussianSplat nodes during mesh pass.
+          const hiddenSplats: THREE.Object3D[] = [];
+          tmpScene.traverse((obj) => {
+            if ((obj as unknown as { isGaussianSplat?: boolean }).isGaussianSplat && obj.visible) {
+              obj.visible = false;
+              hiddenSplats.push(obj);
+            }
           });
-          depthTarget = new THREE.WebGLRenderTarget(w, h, {
-            minFilter: THREE.NearestFilter,
-            magFilter: THREE.NearestFilter,
-            format: THREE.RGBAFormat,
-            type: THREE.UnsignedByteType,
-            depthBuffer: true,
-          });
-          curW = w;
-          curH = h;
+
+          tmpScene.overrideMaterial = null;
+          offRenderer.setRenderTarget(rgbTarget);
+          offRenderer.setClearColor(0x000000, 0);
+          offRenderer.clear(true, true, false);
+          offRenderer.render(tmpScene, cam);
+          const rawRgbView = await offRenderer.readRenderTargetPixelsAsync(rgbTarget, 0, 0, w, h);
+          const rawRgb = new Uint8Array(rawRgbView.buffer, rawRgbView.byteOffset, rawRgbView.byteLength);
+
+          tmpScene.overrideMaterial = depthMat as unknown as THREE.Material;
+          offRenderer.setRenderTarget(depthTarget);
+          offRenderer.setClearColor(0x000000, 0);
+          offRenderer.clear(true, true, false);
+          offRenderer.render(tmpScene, cam);
+          const rawDepthView = await offRenderer.readRenderTargetPixelsAsync(depthTarget, 0, 0, w, h);
+          const rawDepth = new Uint8Array(rawDepthView.buffer, rawDepthView.byteOffset, rawDepthView.byteLength);
+          offRenderer.setRenderTarget(null);
+
+          for (const hs of hiddenSplats) hs.visible = true;
+
+          terrainRgb = isWebGL ? flipWebGlRgbaRows(rawRgb, w, h) : new Uint8ClampedArray(rawRgb);
+          const unpacked = unpackDepthRenderTargetPixels(
+            rawDepth,
+            w,
+            h,
+            maxDepthM,
+            Number.POSITIVE_INFINITY,
+            isWebGL,
+          );
+          alphaMask = unpacked.alphaMask;
+          depthM = unpacked.depthM;
+        } else {
+          terrainRgb = new Uint8ClampedArray(total * 4);
+          alphaMask = new Float32Array(total);
+          depthM = new Float32Array(total).fill(Number.POSITIVE_INFINITY);
         }
 
-        applyOpenCvPoseToThreeCamera(cam, v.pose, v.intrinsics, 0.02, 15.0);
+        // Composite splat terrain pieces with depth occlusion.
+        for (const sp of splatPieces) {
+          const out = rasterizeGaussianSplatBuffers(sp.buffers, {
+            width: w,
+            height: h,
+            pose: v.pose,
+            intrinsics: v.intrinsics,
+            objectPose: {
+              xM: sp.piece.xM,
+              yM: sp.piece.yM,
+              zM: sp.piece.zM,
+              yawRad: sp.piece.yawRad,
+            },
+            initialRgba: terrainRgb,
+            initialDepthM: depthM,
+            backgroundDepthM: Number.POSITIVE_INFINITY,
+            outputSrgb: true,
+          });
+          terrainRgb = out.rgba;
+          depthM = out.depthM;
+          for (let i = 0; i < total; i++) {
+            if (out.alphaMask[i] > alphaMask[i]) alphaMask[i] = out.alphaMask[i];
+          }
+        }
 
-        const rawRgb = new Uint8Array(w * h * 4);
-        const rawDepth = new Uint8Array(w * h * 4);
-
-        // 1. Expected RGB of static terrain (alpha = 0 on mat/background).
-        tmpScene.overrideMaterial = null;
-        offRenderer.setRenderTarget(rgbTarget);
-        offRenderer.setClearColor(0x000000, 0);
-        offRenderer.clear(true, true, false);
-        offRenderer.render(tmpScene, cam);
-        offRenderer.readRenderTargetPixels(rgbTarget, 0, 0, w, h, rawRgb);
-
-        // 2. Metric Z-buffer depth map (`Infinity` where alpha == 0).
-        tmpScene.overrideMaterial = depthMat;
-        offRenderer.setRenderTarget(depthTarget);
-        offRenderer.setClearColor(0x000000, 0);
-        offRenderer.clear(true, true, false);
-        offRenderer.render(tmpScene, cam);
-        offRenderer.readRenderTargetPixels(depthTarget, 0, 0, w, h, rawDepth);
-
-        offRenderer.setRenderTarget(null);
-
-        const terrainRgb = flipWebGlRgbaRows(rawRgb, w, h);
-        const { alphaMask, depthM } = unpackDepthRenderTargetPixels(
-          rawDepth,
-          w,
-          h,
-          maxDepthM,
-          Number.POSITIVE_INFINITY,
-        );
-        const terrainMask = new Uint8Array(w * h);
-        for (let i = 0; i < alphaMask.length; i++) {
-          terrainMask[i] = alphaMask[i] > 0.5 ? 1 : 0;
+        const terrainMask = new Uint8Array(total);
+        for (let i = 0; i < total; i++) {
+          terrainMask[i] = alphaMask[i] > 0.35 ? 1 : 0;
         }
 
         results.push({
@@ -1190,8 +1358,7 @@ export class ArTabletopRenderer {
       tmpScene.overrideMaterial = null;
       rgbTarget?.dispose();
       depthTarget?.dispose();
-      depthMat.dispose();
-      offRenderer.dispose();
+      depthMat?.dispose();
     }
 
     return results;
@@ -1211,6 +1378,7 @@ export class ArTabletopRenderer {
       if (this.syncFocusSpinRing) {
         this.syncFocusSpinRing.rotation.z += 0.02;
       }
+      if (!this.rendererReady) return;
       if (this.viewMode === 'orbit') {
         this.controls.update();
         this.renderer.render(this.scene, this.orbitCamera);
@@ -1226,6 +1394,7 @@ export class ArTabletopRenderer {
   dispose(): void {
     cancelAnimationFrame(this.rafId);
     this.controls.dispose();
+    this.offscreenRenderer?.dispose();
     this.renderer.dispose();
     this.renderer.domElement.remove();
   }

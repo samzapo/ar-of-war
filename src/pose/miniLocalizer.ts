@@ -19,12 +19,14 @@ import {
   TerrainPiece,
   UnitAssetMeta,
 } from '../types/game';
+import { RawGaussianSplatBuffers } from '../render/splatRasterizer';
 import { getCameraCenterInBoard, projectBoardPoint, unprojectPixelToPlaneZ } from '../vision/pnpSolver';
 import { DinoV2Matcher } from './dinov2Matcher';
 import { estimateFoundPose, FoundPoseAssetMeta, FoundPoseCropObservation } from './foundPose';
 import { solveMaxWeightBipartiteAssignment } from './hungarian';
 import { refineInstanceMatteFallback } from './instanceMatting';
 import { refinePoseRenderAndCompare, RenderSilhouetteCallback } from './renderCompare';
+import { refineSplatPoseIComMa } from './splatPoseRefiner';
 import {
   computeAdaptiveOrBaselineMask,
   computeGroundHomography3x3,
@@ -99,6 +101,8 @@ export interface ExecuteLocalizationOptions {
   depthMapByFrame?: Array<Float32Array | undefined>;
   alphaMaskByFrame?: Array<Float32Array | undefined>;
   renderSilhouette?: RenderSilhouetteCallback;
+  /** Optional Gaussian Splat buffers keyed by `glbHash` or `assetId` for iComMa photometric pose refinement. */
+  splatBuffersByKey?: ReadonlyMap<string, RawGaussianSplatBuffers>;
   useRenderCompare?: boolean;
   refineMasksWithMatting?: boolean;
 }
@@ -1459,26 +1463,7 @@ export async function executeLocalizationJob(
 
     if (options.useRenderCompare !== false && decodedSweeps.length > 0 && matchedIndices.length > 0) {
       for (const ui of matchedIndices) {
-        const u = units[ui];
-        const fp = getEffectiveFootprintM(u);
-        const rc = refinePoseRenderAndCompare(decodedSweeps, {
-          initialX: u.xM,
-          initialY: u.yM,
-          zM: u.zM,
-          initialYawRad: u.yawRad,
-          widthM: fp.widthM,
-          depthM: fp.depthM,
-          heightM: u.heightM,
-          silhouetteKind: u.silhouette,
-          renderSilhouette: options.renderSilhouette,
-          maxShiftM: 0.018,
-          maxYawDeltaRad: dinov2Used ? 0.35 : Math.PI,
-        });
-        if (rc.combinedScore > 0.05) {
-          u.xM = rc.xM;
-          u.yM = rc.yM;
-          u.yawRad = rc.yawRad;
-        }
+        refineLocalizedUnitPose(units[ui], decodedSweeps, dinov2Used, options);
       }
     }
 
@@ -1573,25 +1558,7 @@ export async function executeLocalizationJob(
     };
 
     if (options.useRenderCompare !== false && decodedSweeps.length > 0) {
-      const fp = getEffectiveFootprintM(candidateUnit);
-      const rc = refinePoseRenderAndCompare(decodedSweeps, {
-        initialX: candidateUnit.xM,
-        initialY: candidateUnit.yM,
-        zM: candidateUnit.zM,
-        initialYawRad: candidateUnit.yawRad,
-        widthM: fp.widthM,
-        depthM: fp.depthM,
-        heightM: candidateUnit.heightM,
-        silhouetteKind: candidateUnit.silhouette,
-        renderSilhouette: options.renderSilhouette,
-        maxShiftM: 0.018,
-        maxYawDeltaRad: dinov2Used ? 0.35 : Math.PI,
-      });
-      if (rc.combinedScore > 0.05) {
-        candidateUnit.xM = rc.xM;
-        candidateUnit.yM = rc.yM;
-        candidateUnit.yawRad = rc.yawRad;
-      }
+      refineLocalizedUnitPose(candidateUnit, decodedSweeps, dinov2Used, options);
     }
 
     units.push(candidateUnit);
@@ -1825,6 +1792,56 @@ function relocatePlacedUnitsCore(
   }
 
   return { units: out, matchedCount, matchedIndices };
+}
+
+function refineLocalizedUnitPose(
+  unit: PlacedUnit,
+  decodedSweeps: BinaryMaskFrame[],
+  dinov2Used: boolean,
+  options: ExecuteLocalizationOptions,
+): void {
+  const fp = getEffectiveFootprintM(unit);
+  const splatBuf =
+    (unit.glbHash ? options.splatBuffersByKey?.get(unit.glbHash) : undefined) ??
+    options.splatBuffersByKey?.get(unit.assetId);
+  if (splatBuf && splatBuf.count > 0) {
+    const sr = refineSplatPoseIComMa(splatBuf, decodedSweeps, {
+      initialX: unit.xM,
+      initialY: unit.yM,
+      zM: unit.zM,
+      initialYawRad: unit.yawRad,
+      widthM: fp.widthM,
+      depthM: fp.depthM,
+      heightM: unit.heightM,
+      maxShiftM: 0.022,
+      maxYawDeltaRad: dinov2Used ? 0.55 : Math.PI,
+    });
+    if (sr.combinedScore > 0.12) {
+      unit.xM = sr.xM;
+      unit.yM = sr.yM;
+      unit.yawRad = sr.yawRad;
+      return;
+    }
+  }
+
+  const rc = refinePoseRenderAndCompare(decodedSweeps, {
+    initialX: unit.xM,
+    initialY: unit.yM,
+    zM: unit.zM,
+    initialYawRad: unit.yawRad,
+    widthM: fp.widthM,
+    depthM: fp.depthM,
+    heightM: unit.heightM,
+    silhouetteKind: unit.silhouette,
+    renderSilhouette: options.renderSilhouette,
+    maxShiftM: 0.018,
+    maxYawDeltaRad: dinov2Used ? 0.35 : Math.PI,
+  });
+  if (rc.combinedScore > 0.05) {
+    unit.xM = rc.xM;
+    unit.yM = rc.yM;
+    unit.yawRad = rc.yawRad;
+  }
 }
 
 function compareColorSignatures(a: ColorSignature, b: ColorSignature): number {

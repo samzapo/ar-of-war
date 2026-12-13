@@ -22,7 +22,15 @@ export interface ScanWorkerRequest {
   collectDiagnostics?: boolean;
   options?: Pick<
     OrbitScanOptions,
-    'gridXY' | 'gridZ' | 'adaptiveResolution' | 'usePhotometricCarving' | 'bakeUvTexture' | 'textureSize'
+    | 'outputFormat'
+    | 'gridXY'
+    | 'gridZ'
+    | 'adaptiveResolution'
+    | 'usePhotometricCarving'
+    | 'bakeUvTexture'
+    | 'textureSize'
+    | 'maxSplats'
+    | 'optimizeEpochs'
   >;
 }
 
@@ -44,7 +52,7 @@ export interface ScanWorkerSuccess {
   calibratedFovDeg: number;
   elapsedMs: number;
   diagnostics?: ScanReconstructionDiagnostics;
-  reconstructionMode?: 'tsdf' | 'photometric-vh' | 'visual-hull';
+  reconstructionMode?: 'gaussian-splat' | 'tsdf' | 'photometric-vh' | 'visual-hull';
 }
 
 export interface ScanWorkerError {

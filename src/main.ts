@@ -50,6 +50,7 @@ import {
 } from './render/arScene';
 import { ModelPreviewViewer } from './render/modelViewer';
 import { computeProceduralSupportPlanes, parseGlbToBoardObject } from './render/models';
+import { RawGaussianSplatBuffers } from './render/splatRasterizer';
 import { getSharedDepthEstimator, precomputeDepthMapsForViews } from './scan/depthEstimator';
 import { precomputeNeuralMattesForViews } from './scan/neuralMatting';
 import {
@@ -2615,7 +2616,7 @@ class ArOfWarApp {
         this.log(`Sending localization job ${req.jobId} -> Desktop Compute Peer ${peer.siteName}`);
         result = await this.p2p.runRemoteCompute(req, peer.peerId);
       } else {
-        const renderedTerrain = this.renderer.renderTerrainDepthAndRgbViews(
+        const renderedTerrain = await this.renderer.renderTerrainDepthAndRgbViews(
           sweepFrames.map((sf) => ({
             width: sf.width,
             height: sf.height,
@@ -2625,6 +2626,7 @@ class ArOfWarApp {
           this.localState.siteId,
         );
         const neuralExtra = await this.computeOptionalSweepNeuralDepthAndMattes(sweepFrames);
+        const splatBuffersByKey = this.collectSplatBuffersMap(candidateAssets, existingSnapshot);
         result = await executeLocalizationJob(
           req,
           this.dinoMatcher,
@@ -2636,6 +2638,7 @@ class ArOfWarApp {
             terrainRgbByFrame: renderedTerrain.map((r) => r.terrainRgb),
             depthMapByFrame: neuralExtra?.depthMaps,
             alphaMaskByFrame: neuralExtra?.alphaMasks,
+            splatBuffersByKey,
             refineMasksWithMatting: true,
             useRenderCompare: true,
           },
@@ -2855,6 +2858,29 @@ class ArOfWarApp {
     return frames;
   }
 
+  private collectSplatBuffersMap(
+    candidateAssets: ReadonlyArray<{ id: string; glbHash?: string }>,
+    existingUnits?: ReadonlyArray<{ assetId: string; glbHash?: string }>,
+  ): Map<string, RawGaussianSplatBuffers> {
+    const out = new Map<string, RawGaussianSplatBuffers>();
+    const addKey = (key: string | undefined, hash: string | undefined) => {
+      if (!key || !hash) return;
+      const buf = this.renderer.getRegisteredSplatBuffers(hash);
+      if (buf && buf.count > 0) out.set(key, buf);
+    };
+    for (const a of candidateAssets) {
+      addKey(a.glbHash, a.glbHash);
+      addKey(a.id, a.glbHash);
+    }
+    if (existingUnits) {
+      for (const u of existingUnits) {
+        addKey(u.glbHash, u.glbHash);
+        addKey(u.assetId, u.glbHash);
+      }
+    }
+    return out;
+  }
+
   private async handleIncomingComputeJob(
     req: LocalizationRequest,
     peerId: string,
@@ -2863,7 +2889,7 @@ class ArOfWarApp {
     this.toast(`Processing remote sweep (${req.sweepFrames.length} frames) on this GPU...`);
     const terrainReq = req as TerrainAwareLocalizationRequest;
     const remoteTerrain = terrainReq.terrainPieces ?? this.remoteStates.get(req.siteId)?.terrain ?? [];
-    const renderedTerrain = this.renderer.renderTerrainDepthAndRgbViews(
+    const renderedTerrain = await this.renderer.renderTerrainDepthAndRgbViews(
       req.sweepFrames.map((sf) => ({
         width: sf.width,
         height: sf.height,
@@ -2876,6 +2902,7 @@ class ArOfWarApp {
         siteColorHex: this.remoteStates.get(req.siteId)?.colorHex ?? '#64748b',
       },
     );
+    const splatBuffersByKey = this.collectSplatBuffersMap(req.candidateAssets, req.existingUnits);
     const res = await executeLocalizationJob(
       terrainReq,
       this.dinoMatcher,
@@ -2885,6 +2912,7 @@ class ArOfWarApp {
         terrainPieces: remoteTerrain,
         terrainDepthByFrame: renderedTerrain.map((r) => r.terrainDepthM),
         terrainRgbByFrame: renderedTerrain.map((r) => r.terrainRgb),
+        splatBuffersByKey,
         refineMasksWithMatting: true,
         useRenderCompare: true,
       },
@@ -2915,6 +2943,7 @@ class ArOfWarApp {
       });
     }
     const result = await runOrbitScanReconstruction(views, req.volume, req.kind, req.name, {
+      outputFormat: req.options?.outputFormat ?? 'gaussian-splat',
       tagSpecs: req.tagSpecs,
       adaptiveResolution: req.options?.adaptiveResolution ?? true,
       useNeuralMatting: req.options?.useNeuralMatting ?? this.renderer.isWebGpuSupported,
@@ -2924,7 +2953,7 @@ class ArOfWarApp {
       textureSize: req.options?.textureSize,
       onProgress: (m) => this.log(`[Scan Compute] ${m}`),
     });
-    this.log(`Served 3D scan "${req.name}" in ${result.elapsedMs}ms (${result.reconstructionMode ?? 'mesh'}).`);
+    this.log(`Served 3D scan "${req.name}" in ${result.elapsedMs}ms (${result.reconstructionMode ?? 'gaussian-splat'}).`);
     this.toast(`Served remote 3D scan "${req.name}" in ${result.elapsedMs}ms.`);
     return {
       jobId: req.jobId,
@@ -3075,7 +3104,7 @@ class ArOfWarApp {
 
       reportProgress(`Rendering 16 canonical angles & depth maps for "${asset.name}"...`, false);
       await new Promise((r) => setTimeout(r, 20));
-      const views = this.renderer.renderAssetTemplateViews(previewUnit, [28, 56], 8, 160);
+      const views = await this.renderer.renderAssetTemplateViews(previewUnit, [28, 56], 8, 160);
       const templates = [];
       for (let i = 0; i < views.length; i++) {
         reportProgress(`Embedding FoundPose patches ${i + 1}/${views.length} for "${asset.name}"...`, false);
@@ -3925,6 +3954,7 @@ class ArOfWarApp {
         tagSpecs,
         views: payloadViews,
         options: {
+          outputFormat: 'gaussian-splat',
           adaptiveResolution: true,
           useNeuralMatting: true,
           useDepthEstimation: true,
@@ -4043,7 +4073,7 @@ class ArOfWarApp {
         }
       }
 
-      this.setPreparingJobStage(params.jobId, 'Saving & finalizing 3D mesh...');
+      this.setPreparingJobStage(params.jobId, 'Optimizing 3D Gaussian Splat model...');
       this.scanQueue.enqueue({
         jobId: params.jobId,
         kind: params.kind,
@@ -4056,6 +4086,7 @@ class ArOfWarApp {
         views: preparedViews,
         collectDiagnostics: this.debugRecorder.enabled,
         options: {
+          outputFormat: 'gaussian-splat',
           adaptiveResolution: true,
           usePhotometricCarving: true,
           bakeUvTexture: true,
@@ -4163,8 +4194,12 @@ class ArOfWarApp {
         this.activePlaceAssetId = newAsset.id;
         this.scheduleAutoIndex([newAsset.id]);
 
+        const geomSummary =
+          result.reconstructionMode === 'gaussian-splat'
+            ? `${result.occupiedVoxels} splats`
+            : `${result.triangleCount} tris`;
         this.log(
-          `Built mini "${result.name}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, ${result.triangleCount} tris, ${(result.sizeM[0] * 1000).toFixed(0)}x${(result.sizeM[1] * 1000).toFixed(0)}x${(heightM * 1000).toFixed(0)} mm).`,
+          `Built mini "${result.name}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, ${geomSummary}, ${(result.sizeM[0] * 1000).toFixed(0)}x${(result.sizeM[1] * 1000).toFixed(0)}x${(heightM * 1000).toFixed(0)} mm).`,
         );
         this.toast(`✓ Built "${result.name}" (${(heightM * 1000).toFixed(0)} mm, ${result.elapsedMs} ms) — saved in Models!`);
 
@@ -4203,8 +4238,12 @@ class ArOfWarApp {
         this.preparingScanJobs.delete(result.jobId);
         await this.commitLocalState();
         this.syncUiFromState();
+        const geomSummary =
+          result.reconstructionMode === 'gaussian-splat'
+            ? `${result.occupiedVoxels} splats`
+            : `${result.triangleCount} tris`;
         this.log(
-          `Built terrain "${result.name}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, ${result.triangleCount} tris, ${shiftedPlanes.length} elevated floors).`,
+          `Built terrain "${result.name}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, ${geomSummary}, ${shiftedPlanes.length} elevated floors).`,
         );
         this.toast(`✓ Built terrain "${result.name}" (${result.elapsedMs} ms, ${shiftedPlanes.length} elevated floors)!`);
 

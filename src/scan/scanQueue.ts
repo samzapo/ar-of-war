@@ -24,7 +24,15 @@ export interface QueuedScanJob {
   collectDiagnostics?: boolean;
   options?: Pick<
     OrbitScanOptions,
-    'gridXY' | 'gridZ' | 'adaptiveResolution' | 'usePhotometricCarving' | 'bakeUvTexture' | 'textureSize'
+    | 'outputFormat'
+    | 'gridXY'
+    | 'gridZ'
+    | 'adaptiveResolution'
+    | 'usePhotometricCarving'
+    | 'bakeUvTexture'
+    | 'textureSize'
+    | 'maxSplats'
+    | 'optimizeEpochs'
   >;
 }
 

@@ -20,6 +20,7 @@ import {
   createTerrainObject,
   createUnitObject,
   extractObjectColorSignature,
+  isGaussianSplatNode,
   OcclusionRenderMode,
   parseGlbToBoardObject,
 } from './models';
@@ -345,20 +346,53 @@ export class ArTabletopRenderer {
   private activePose: BoardCameraPose | null = null;
   private activeIntrinsics: CameraIntrinsics | null = null;
   private webgpuAvailable = false;
+  private readonly isMobileGpu: boolean;
+  private dirLight: THREE.DirectionalLight | null = null;
 
   private rafId = 0;
+  private paused = false;
+  private renderDirty = true;
+  private arPoseDirty = false;
+  private sortBudget = {
+    sortsThisFrame: 0,
+    maxSortsPerFrame: 4,
+    pendingSort: false,
+    activeMoving: false,
+  };
+  private readonly boundTick = () => this.tick();
+  private readonly onVisibilityChange = () => {
+    if (typeof document === 'undefined') return;
+    if (document.visibilityState === 'hidden') {
+      this.setPaused(true);
+    } else {
+      this.setPaused(false);
+    }
+  };
+  private readonly onPageHide = () => {
+    this.setPaused(true);
+  };
+  private readonly onPageShow = () => {
+    if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+      this.setPaused(false);
+    }
+  };
 
   constructor(container: HTMLElement, preset: BoardPreset, localSiteId: string) {
     this.container = container;
     this.localSiteId = localSiteId;
     this.webgpuAvailable = typeof navigator !== 'undefined' && 'gpu' in navigator;
+    this.isMobileGpu =
+      typeof window !== 'undefined' &&
+      (Boolean(window.matchMedia?.('(pointer: coarse)')?.matches) ||
+        Math.min(window.screen?.width || 9999, window.screen?.height || 9999) <= 768);
 
     this.renderer = new THREE_WEBGPU.WebGPURenderer({
-      antialias: true,
+      antialias: !this.isMobileGpu,
       alpha: true,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    const maxDpr = this.isMobileGpu ? 1.5 : 2;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
     this.renderer.setSize(container.clientWidth || 640, container.clientHeight || 480);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
@@ -382,6 +416,15 @@ export class ArTabletopRenderer {
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.08;
     this.controls.maxPolarAngle = Math.PI * 0.49;
+    this.controls.addEventListener('change', () => this.requestRender());
+    this.controls.addEventListener('start', () => {
+      this.sortBudget.activeMoving = true;
+      this.requestRender();
+    });
+    this.controls.addEventListener('end', () => {
+      this.sortBudget.activeMoving = false;
+      this.requestRender();
+    });
 
     this.setupLights();
     this.scene.add(
@@ -394,8 +437,17 @@ export class ArTabletopRenderer {
       this.selectionGroup,
     );
 
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.onVisibilityChange);
+      this.paused = document.visibilityState === 'hidden';
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', this.onPageHide);
+      window.addEventListener('pageshow', this.onPageShow);
+    }
+
     this.setBoardPreset(preset);
-    this.startLoop();
+    this.requestRender();
 
     void this.renderer
       .init()
@@ -403,6 +455,8 @@ export class ArTabletopRenderer {
         this.rendererReady = true;
         this.updateVisibilityForMode();
         this.resize();
+        if (this.dirLight) this.dirLight.shadow.needsUpdate = true;
+        this.requestRender();
       })
       .catch(() => {
         this.rendererReady = false;
@@ -417,6 +471,30 @@ export class ArTabletopRenderer {
     return this.renderer.domElement;
   }
 
+  /** Pauses/resumes all rendering immediately (e.g. when app enters background). */
+  setPaused(paused: boolean): void {
+    this.paused = paused;
+    if (paused) {
+      if (this.rafId !== 0) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = 0;
+      }
+      return;
+    }
+    this.requestRender();
+  }
+
+  /** Schedules a single frame on demand (no continuous idle loop when scene/camera are static). */
+  requestRender(): void {
+    this.renderDirty = true;
+    if (this.paused || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
+      return;
+    }
+    if (this.rafId === 0) {
+      this.rafId = requestAnimationFrame(this.boundTick);
+    }
+  }
+
   private setupLights(): void {
     const hemi = new THREE.HemisphereLight(0xeef5ff, 0x262c38, 0.95);
     hemi.position.set(0, 0, 3);
@@ -425,7 +503,10 @@ export class ArTabletopRenderer {
     const dir = new THREE.DirectionalLight(0xfff6e5, 1.35);
     dir.position.set(1.2, -0.8, 2.4);
     dir.castShadow = true;
-    dir.shadow.mapSize.set(1024, 1024);
+    const shadowSize = this.isMobileGpu ? 512 : 1024;
+    dir.shadow.mapSize.set(shadowSize, shadowSize);
+    dir.shadow.autoUpdate = false;
+    dir.shadow.needsUpdate = true;
     dir.shadow.camera.near = 0.2;
     dir.shadow.camera.far = 6;
     const d = 1.3;
@@ -433,6 +514,7 @@ export class ArTabletopRenderer {
     dir.shadow.camera.right = d;
     dir.shadow.camera.top = d;
     dir.shadow.camera.bottom = -d;
+    this.dirLight = dir;
     this.scene.add(dir);
   }
 
@@ -449,6 +531,8 @@ export class ArTabletopRenderer {
     this.controls.update();
 
     this.updateVisibilityForMode();
+    if (this.dirLight) this.dirLight.shadow.needsUpdate = true;
+    this.requestRender();
   }
 
   /** Smoothly frames a freshly scanned mini or terrain piece up close in 3D Table view. */
@@ -456,6 +540,7 @@ export class ArTabletopRenderer {
     this.orbitCamera.position.set(xM, yM - distanceM * 0.85, zM + distanceM * 0.6);
     this.controls.target.set(xM, yM, zM);
     this.controls.update();
+    this.requestRender();
   }
 
   setViewMode(mode: ViewMode): void {
@@ -463,6 +548,7 @@ export class ArTabletopRenderer {
     this.controls.enabled = mode === 'orbit';
     this.updateVisibilityForMode();
     this.rebuildSceneObjects();
+    this.requestRender();
   }
 
   setLocalRenderStyle(style: LocalRenderStyle): void {
@@ -565,8 +651,8 @@ export class ArTabletopRenderer {
   }
 
   private rebuildSceneObjects(): void {
-    clearGroup(this.terrainGroup);
-    clearGroup(this.unitsGroup);
+    clearGroup(this.terrainGroup, true);
+    clearGroup(this.unitsGroup, true);
 
     const activeOwnerId = this.arPerspectiveOwnerSiteId ?? this.localSiteId;
     for (const site of this.latestSites) {
@@ -586,7 +672,55 @@ export class ArTabletopRenderer {
         );
       }
     }
+    this.installSceneSplatBudget(this.terrainGroup);
+    this.installSceneSplatBudget(this.unitsGroup);
     this.updateSelectionHighlight();
+    if (this.dirLight) this.dirLight.shadow.needsUpdate = true;
+    this.requestRender();
+  }
+
+  private installSceneSplatBudget(group: THREE.Group): void {
+    const budget = this.sortBudget;
+    const mv = new THREE.Matrix4();
+    const curDir = new THREE.Vector3();
+
+    group.traverse((obj) => {
+      if (!isGaussianSplatNode(obj)) return;
+      const splat = obj as unknown as THREE.Object3D & {
+        autoSort: boolean;
+        onBeforeRender: (renderer: unknown, scene: unknown, camera: THREE.Camera, ...rest: unknown[]) => void;
+        updateSort?: (renderer: unknown, camera: THREE.Camera) => boolean;
+      };
+      const origOnBeforeRender = splat.onBeforeRender;
+      let sortedOnce = false;
+      const lastDir = new THREE.Vector3(0, 0, 1);
+
+      // Disable Three.js's unconditional 1.8° sort trigger on every instance so large armies stay smooth on mobile WebGPU.
+      splat.autoSort = false;
+      splat.onBeforeRender = (renderer, scene, camera, ...rest) => {
+        if (typeof origOnBeforeRender === 'function') {
+          origOnBeforeRender.call(splat, renderer, scene, camera, ...rest);
+        }
+        if (typeof splat.updateSort !== 'function') return;
+
+        splat.updateWorldMatrix(true, false);
+        mv.multiplyMatrices(camera.matrixWorldInverse, splat.matrixWorld);
+        const e = mv.elements;
+        curDir.set(e[2], e[6], e[10]).normalize();
+
+        const threshold = budget.activeMoving ? 0.985 : 0.9985;
+        if (!sortedOnce || curDir.dot(lastDir) < threshold) {
+          if (budget.sortsThisFrame < budget.maxSortsPerFrame) {
+            splat.updateSort(renderer, camera);
+            lastDir.copy(curDir);
+            sortedOnce = true;
+            budget.sortsThisFrame++;
+          } else {
+            budget.pendingSort = true;
+          }
+        }
+      };
+    });
   }
 
   /**
@@ -594,10 +728,19 @@ export class ArTabletopRenderer {
    * Converts OpenCV camera coordinates (+X right, +Y down, +Z forward) to Three.js (+X right, +Y up, -Z forward).
    */
   setArCameraPose(pose: BoardCameraPose | null, intrinsics: CameraIntrinsics | null): void {
+    const hadPose = Boolean(this.activePose);
     this.activePose = pose;
     this.activeIntrinsics = intrinsics;
-    if (!pose || !intrinsics) return;
+    if (!pose || !intrinsics) {
+      if (hadPose) {
+        this.arPoseDirty = true;
+        this.requestRender();
+      }
+      return;
+    }
     applyOpenCvPoseToThreeCamera(this.arCamera, pose, intrinsics, 0.02, 15.0);
+    this.arPoseDirty = true;
+    this.requestRender();
   }
 
   /**
@@ -614,6 +757,7 @@ export class ArTabletopRenderer {
     this.controls.target.set(view.target[0], view.target[1], view.target[2]);
     this.controls.update();
     this.controls.enableDamping = wasDamping;
+    this.requestRender();
     return true;
   }
 
@@ -690,6 +834,7 @@ export class ArTabletopRenderer {
   setSelectedPieces(selected: { kind: 'unit' | 'terrain'; id: string }[]): void {
     this.selectedPieces = selected.slice();
     this.updateSelectionHighlight();
+    this.requestRender();
   }
 
   private updateSelectionHighlight(): void {
@@ -747,10 +892,12 @@ export class ArTabletopRenderer {
     if (this.scanningIsolateActive !== nextIsolate) {
       this.scanningIsolateActive = nextIsolate;
       this.applyScanningIsolationVisibility();
+      this.requestRender();
     }
     if (!volume) {
       if (this.scanGuideGroup.children.length > 0) {
         clearGroup(this.scanGuideGroup);
+        this.requestRender();
       }
       this.scanGuideKey = '';
       return;
@@ -882,6 +1029,7 @@ export class ArTabletopRenderer {
     }
 
     this.scanGuideGroup.add(grp);
+    this.requestRender();
   }
 
   /** Highlights the pivot center & circular orbit zone to pan around while holding Sync. */
@@ -892,6 +1040,7 @@ export class ArTabletopRenderer {
     if (!focus) {
       if (this.syncFocusGroup.children.length > 0) {
         clearGroup(this.syncFocusGroup);
+        this.requestRender();
       }
       this.syncFocusSpinRing = null;
       this.syncFocusTone = null;
@@ -946,6 +1095,7 @@ export class ArTabletopRenderer {
     this.syncFocusSpinRing = spinLine;
 
     this.syncFocusGroup.add(grp);
+    this.requestRender();
   }
 
   private async ensureOffscreenRenderer(): Promise<THREE_WEBGPU.WebGPURenderer> {
@@ -1387,29 +1537,79 @@ export class ArTabletopRenderer {
     this.renderer.setSize(w, h);
     this.orbitCamera.aspect = w / h;
     this.orbitCamera.updateProjectionMatrix();
+    this.requestRender();
   }
 
-  private startLoop(): void {
-    const tick = () => {
-      this.rafId = requestAnimationFrame(tick);
-      if (this.syncFocusSpinRing) {
-        this.syncFocusSpinRing.rotation.z += 0.02;
-      }
-      if (!this.rendererReady) return;
-      if (this.viewMode === 'orbit') {
-        this.controls.update();
+  private tick(): void {
+    this.rafId = 0;
+    if (this.paused || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
+      return;
+    }
+
+    let keepRunning = false;
+    if (this.syncFocusSpinRing) {
+      this.syncFocusSpinRing.rotation.z += 0.02;
+      this.renderDirty = true;
+      keepRunning = true;
+    }
+
+    if (!this.rendererReady) {
+      this.rafId = requestAnimationFrame(this.boundTick);
+      return;
+    }
+
+    this.sortBudget.sortsThisFrame = 0;
+    this.sortBudget.pendingSort = false;
+
+    if (this.viewMode === 'orbit') {
+      const controlsMoved = this.controls.update();
+      if (controlsMoved || this.renderDirty) {
+        this.renderDirty = false;
         this.renderer.render(this.scene, this.orbitCamera);
-      } else if (this.activePose && this.activeIntrinsics) {
-        this.renderer.render(this.scene, this.arCamera);
-      } else {
-        this.renderer.clear();
       }
-    };
-    tick();
+      if (controlsMoved || this.renderDirty || this.sortBudget.pendingSort) {
+        keepRunning = true;
+      }
+    } else if (this.activePose && this.activeIntrinsics) {
+      if (this.arPoseDirty || this.renderDirty || this.sortBudget.pendingSort) {
+        this.arPoseDirty = false;
+        this.renderDirty = false;
+        this.renderer.render(this.scene, this.arCamera);
+      }
+      if (this.sortBudget.pendingSort || this.renderDirty) {
+        keepRunning = true;
+      }
+    } else if (this.arPoseDirty || this.renderDirty) {
+      this.arPoseDirty = false;
+      this.renderDirty = false;
+      this.renderer.clear();
+    }
+
+    if (keepRunning && !this.paused && this.rafId === 0) {
+      this.rafId = requestAnimationFrame(this.boundTick);
+    }
   }
 
   dispose(): void {
-    cancelAnimationFrame(this.rafId);
+    this.paused = true;
+    if (this.rafId !== 0) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = 0;
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pagehide', this.onPageHide);
+      window.removeEventListener('pageshow', this.onPageShow);
+    }
+    clearGroup(this.terrainGroup, true);
+    clearGroup(this.unitsGroup, true);
+    clearGroup(this.matGroup);
+    clearGroup(this.guideGroup);
+    clearGroup(this.scanGuideGroup);
+    clearGroup(this.syncFocusGroup);
+    clearGroup(this.selectionGroup);
     this.controls.dispose();
     this.offscreenRenderer?.dispose();
     this.renderer.dispose();
@@ -1417,8 +1617,37 @@ export class ArTabletopRenderer {
   }
 }
 
-function clearGroup(group: THREE.Group): void {
+function disposeObjectMaterials(mat: THREE.Material | THREE.Material[] | undefined): void {
+  if (!mat) return;
+  if (Array.isArray(mat)) {
+    for (const m of mat) m?.dispose();
+  } else {
+    mat.dispose();
+  }
+}
+
+function clearGroup(group: THREE.Group, preserveSharedCache = false): void {
+  const isEntityGroup =
+    preserveSharedCache || group.name === 'units' || group.name === 'terrain';
   while (group.children.length > 0) {
-    group.remove(group.children[0]);
+    const child = group.children[0];
+    group.remove(child);
+    child.traverse((obj) => {
+      if (isGaussianSplatNode(obj)) {
+        obj.geometry?.dispose();
+        disposeObjectMaterials(obj.material);
+        if (obj.userData?.__ownsSplatGeometry) {
+          obj.splatGeometry?.dispose();
+        }
+        return;
+      }
+      if (isEntityGroup) return;
+      const renderable = obj as unknown as {
+        geometry?: THREE.BufferGeometry;
+        material?: THREE.Material | THREE.Material[];
+      };
+      renderable.geometry?.dispose();
+      disposeObjectMaterials(renderable.material);
+    });
   }
 }

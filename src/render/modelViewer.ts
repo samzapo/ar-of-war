@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import * as THREE_WEBGPU from 'three/webgpu';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { PlacedUnit, TerrainPiece, UnitAssetMeta } from '../types/game';
-import { createTerrainObject, createUnitObject } from './models';
+import { createTerrainObject, createUnitObject, isGaussianSplatNode } from './models';
 
 /**
  * Lightweight studio turntable 3D inspector for inspecting scanned, imported, or built-in
@@ -20,6 +20,22 @@ export class ModelPreviewViewer {
   private readonly gridGroup = new THREE.Group();
   private rafId = 0;
   private autoRotate = true;
+  private active = false;
+  private paused = false;
+  private dirty = true;
+  private readonly boundTick = () => this.tick();
+  private readonly onVisibilityChange = () => {
+    if (typeof document === 'undefined') return;
+    this.setPaused(document.visibilityState === 'hidden');
+  };
+  private readonly onPageHide = () => {
+    this.setPaused(true);
+  };
+  private readonly onPageShow = () => {
+    if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+      this.setPaused(false);
+    }
+  };
 
   constructor(container: HTMLElement) {
     this.container = container;
@@ -44,12 +60,27 @@ export class ModelPreviewViewer {
     this.gridGroup.add(grid);
 
     this.scene.add(this.gridGroup, this.subjectGroup);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.onVisibilityChange);
+      this.paused = document.visibilityState === 'hidden';
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', this.onPageHide);
+      window.addEventListener('pageshow', this.onPageShow);
+    }
   }
 
   private ensureRenderer(): void {
     if (this.renderer) return;
-    this.renderer = new THREE_WEBGPU.WebGPURenderer({ antialias: true });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    const isMobile =
+      typeof window !== 'undefined' &&
+      (Boolean(window.matchMedia?.('(pointer: coarse)')?.matches) ||
+        Math.min(window.screen?.width || 9999, window.screen?.height || 9999) <= 768);
+    this.renderer = new THREE_WEBGPU.WebGPURenderer({
+      antialias: !isMobile,
+      powerPreference: 'high-performance',
+    });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isMobile ? 1.5 : 2));
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
     this.container.innerHTML = '';
@@ -60,6 +91,10 @@ export class ModelPreviewViewer {
     this.controls.dampingFactor = 0.08;
     this.controls.addEventListener('start', () => {
       this.autoRotate = false;
+      this.requestRender();
+    });
+    this.controls.addEventListener('change', () => {
+      this.requestRender();
     });
 
     void this.renderer
@@ -67,6 +102,7 @@ export class ModelPreviewViewer {
       .then(() => {
         this.rendererReady = true;
         this.resize();
+        this.requestRender();
       })
       .catch(() => {
         this.rendererReady = false;
@@ -118,9 +154,7 @@ export class ModelPreviewViewer {
   private mountSubject(obj: THREE.Object3D, preserveCamera: boolean): [number, number, number] {
     this.ensureRenderer();
     this.resize();
-    while (this.subjectGroup.children.length > 0) {
-      this.subjectGroup.remove(this.subjectGroup.children[0]);
-    }
+    this.clearSubject();
     this.subjectGroup.add(obj);
     obj.updateMatrixWorld(true);
 
@@ -138,9 +172,52 @@ export class ModelPreviewViewer {
       this.controls!.update();
       this.autoRotate = true;
     }
-    this.startLoop();
+    this.active = true;
+    this.requestRender();
 
     return [size.x, size.y, size.z];
+  }
+
+  private clearSubject(): void {
+    while (this.subjectGroup.children.length > 0) {
+      const child = this.subjectGroup.children[0];
+      this.subjectGroup.remove(child);
+      child.traverse((node) => {
+        if (isGaussianSplatNode(node)) {
+          node.geometry?.dispose();
+          const mat = node.material;
+          if (Array.isArray(mat)) mat.forEach((m) => m?.dispose());
+          else mat?.dispose();
+          if (node.userData?.__ownsSplatGeometry) {
+            node.splatGeometry?.dispose();
+          }
+        }
+      });
+    }
+  }
+
+  setPaused(paused: boolean): void {
+    this.paused = paused;
+    if (paused) {
+      if (this.rafId !== 0) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = 0;
+      }
+      return;
+    }
+    if (this.active) {
+      this.requestRender();
+    }
+  }
+
+  requestRender(): void {
+    this.dirty = true;
+    if (!this.active || this.paused || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
+      return;
+    }
+    if (this.rafId === 0) {
+      this.rafId = requestAnimationFrame(this.boundTick);
+    }
   }
 
   resize(): void {
@@ -150,26 +227,49 @@ export class ModelPreviewViewer {
     this.renderer.setSize(w, h);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    if (this.active) this.requestRender();
   }
 
-  private startLoop(): void {
-    cancelAnimationFrame(this.rafId);
-    const tick = () => {
-      this.rafId = requestAnimationFrame(tick);
-      if (this.autoRotate) {
-        this.subjectGroup.rotation.z += 0.008;
-      }
-      this.controls?.update();
-      if (this.renderer && this.rendererReady) {
-        this.renderer.render(this.scene, this.camera);
-      }
-    };
-    tick();
+  private tick(): void {
+    this.rafId = 0;
+    if (!this.active || this.paused || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
+      return;
+    }
+    if (this.autoRotate) {
+      this.subjectGroup.rotation.z += 0.008;
+      this.dirty = true;
+    }
+    const moved = Boolean(this.controls?.update());
+    if (this.renderer && this.rendererReady && (moved || this.dirty)) {
+      this.dirty = false;
+      this.renderer.render(this.scene, this.camera);
+    }
+    if ((this.autoRotate || moved || this.dirty || !this.rendererReady) && !this.paused && this.rafId === 0) {
+      this.rafId = requestAnimationFrame(this.boundTick);
+    }
   }
 
   stop(): void {
-    cancelAnimationFrame(this.rafId);
-    this.rafId = 0;
+    this.active = false;
+    if (this.rafId !== 0) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = 0;
+    }
     this.subjectGroup.rotation.z = 0;
+  }
+
+  dispose(): void {
+    this.stop();
+    this.clearSubject();
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pagehide', this.onPageHide);
+      window.removeEventListener('pageshow', this.onPageShow);
+    }
+    this.controls?.dispose();
+    this.renderer?.dispose();
+    this.renderer?.domElement.remove();
   }
 }

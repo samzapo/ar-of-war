@@ -14,7 +14,7 @@ import {
 import { precomputeDepthMapsForViews } from './depthEstimator';
 import { GaussianSplatModelData } from './gaussianSplatGlb';
 import { exportGaussianSplatToGlb, reconstructGaussianSplatFromOrbitViews } from './gaussianSplatScanner';
-import { precomputeNeuralMattesForViews } from './neuralMatting';
+import { buildTagExclusionMask, precomputeNeuralMattesForViews } from './neuralMatting';
 import {
   buildFastViewProjectors,
   carvePhotometricConcavities,
@@ -1016,7 +1016,11 @@ function computePerViewExposureGains(
   const refGs = viewWhites.filter((w): w is [number, number, number] => w !== null).map((w) => w[1]).sort((a, b) => a - b);
   const refBs = viewWhites.filter((w): w is [number, number, number] => w !== null).map((w) => w[2]).sort((a, b) => a - b);
   const mid = refRs.length >> 1;
-  const refWhite: [number, number, number] = [refRs[mid], refGs[mid], refBs[mid]];
+  const rawWhite: [number, number, number] = [refRs[mid], refGs[mid], refBs[mid]];
+  const maxW = Math.max(rawWhite[0], rawWhite[1], rawWhite[2], 40);
+  const lift = maxW < 195 ? Math.min(1.65, 210 / maxW) : 1.0;
+  const refWhite: [number, number, number] = [rawWhite[0] * lift, rawWhite[1] * lift, rawWhite[2] * lift];
+  const maxGain = lift > 1.0 ? 2.0 : 1.55;
 
   for (let k = 0; k < views.length; k++) {
     const w = viewWhites[k];
@@ -1026,9 +1030,9 @@ function computePerViewExposureGains(
       normRgbas.push(v.rgba);
       continue;
     }
-    const gR = Math.max(0.7, Math.min(1.55, refWhite[0] / Math.max(30, w[0])));
-    const gG = Math.max(0.7, Math.min(1.55, refWhite[1] / Math.max(30, w[1])));
-    const gB = Math.max(0.7, Math.min(1.55, refWhite[2] / Math.max(30, w[2])));
+    const gR = Math.max(0.7, Math.min(maxGain, refWhite[0] / Math.max(30, w[0])));
+    const gG = Math.max(0.7, Math.min(maxGain, refWhite[1] / Math.max(30, w[1])));
+    const gB = Math.max(0.7, Math.min(maxGain, refWhite[2] / Math.max(30, w[2])));
     gains.push([gR, gG, gB]);
 
     if (Math.max(Math.abs(gR - 1), Math.abs(gG - 1), Math.abs(gB - 1)) <= 0.04) {
@@ -1048,20 +1052,22 @@ function computePerViewExposureGains(
   return { gains, normRgbas };
 }
 
-interface TurntableCameraModel {
-  shifts: [number, number][];
-  isTtView: boolean[];
+interface TurntableBandRef {
+  shift: [number, number];
   medCamRgb: Float32Array;
   agreeCam: Float32Array;
+}
+
+interface TurntableCameraModel {
+  perView: (TurntableBandRef | null)[];
   refW: number;
   refH: number;
 }
 
 /**
  * Detects whether the scan was recorded with a mostly stationary/hand-held camera while spinning
- * a turntable/coaster. When true, builds an aligned camera-space background median + agreement map
- * so heterogeneous room clutter (wood tables, fruit, chairs, walls) directly behind the model
- * is cleanly isolated without carving into symmetric centered model domes.
+ * a turntable/coaster, clustering views by elevation band so two-ring captures align cleanly
+ * without mixing mismatched background perspectives.
  */
 function estimateTurntableCameraBackground(
   views: OrbitScanView[],
@@ -1081,154 +1087,180 @@ function estimateTurntableCameraBackground(
       c[2] - (volume.baseZM + volume.heightM * 0.35),
     );
   });
-  const sortedDists = camDists.slice().sort((a, b) => a - b);
-  const medDist = sortedDists[sortedDists.length >> 1];
 
-  let refIdx = 0;
-  let bestRefScore = Infinity;
-  for (let k = 0; k < views.length; k++) {
-    const err = Number.isFinite(views[k].pose.reprojErrorPx) ? views[k].pose.reprojErrorPx : 5;
-    const score = err + Math.abs(camDists[k] - medDist) * 14;
-    if (score < bestRefScore) {
-      bestRefScore = score;
-      refIdx = k;
+  // Cluster views by elevation angle (<= 12 deg) so multi-ring turntable scans match per ring.
+  const bands: number[][] = [];
+  const assigned = new Uint8Array(views.length);
+  for (let i = 0; i < views.length; i++) {
+    if (assigned[i]) continue;
+    const band = [i];
+    assigned[i] = 1;
+    for (let j = i + 1; j < views.length; j++) {
+      if (assigned[j]) continue;
+      if (Math.abs(views[j].elevationDeg - views[i].elevationDeg) <= 12) {
+        band.push(j);
+        assigned[j] = 1;
+      }
     }
+    if (band.length >= 4) bands.push(band);
+  }
+  if (bands.length === 0) {
+    bands.push(views.map((_, i) => i));
   }
 
-  // Border-mask coarse-to-fine 2D translation alignment (top 18% + outer left/right 12% strips).
   const borderYMax = Math.max(12, Math.floor(refH * 0.18));
   const borderXLeft = Math.max(8, Math.floor(refW * 0.12));
   const borderXRight = Math.min(refW - 8, Math.floor(refW * 0.88));
-  const refRgba = normRgbas[refIdx];
+  const maxShift = Math.min(68, Math.floor(Math.min(refW, refH) * 0.18));
+  const perView: (TurntableBandRef | null)[] = new Array(views.length).fill(null);
+  let matchedViews = 0;
 
-  const evalShift = (rgba: Uint8ClampedArray, dx: number, dy: number, stride: number): number => {
-    let sum = 0;
-    let cnt = 0;
-    for (let y = 0; y < refH; y += stride) {
-      const inTop = y < borderYMax;
-      const iy = y - dy;
-      if (iy < 0 || iy >= refH) continue;
-      for (let x = 0; x < refW; x += stride) {
-        if (!inTop && x >= borderXLeft && x <= borderXRight) continue;
-        const ix = x - dx;
-        if (ix < 0 || ix >= refW) continue;
-        const rIdx = (y * refW + x) * 4;
-        const iIdx = (iy * refW + ix) * 4;
-        sum +=
-          Math.abs(refRgba[rIdx] - rgba[iIdx]) +
-          Math.abs(refRgba[rIdx + 1] - rgba[iIdx + 1]) +
-          Math.abs(refRgba[rIdx + 2] - rgba[iIdx + 2]);
-        cnt += 3;
-      }
-    }
-    return cnt >= 120 ? sum / cnt : Infinity;
-  };
+  for (const band of bands) {
+    if (band.length < 4) continue;
+    const bandDists = band.map((k) => camDists[k]).sort((a, b) => a - b);
+    const medDist = bandDists[bandDists.length >> 1];
 
-  const shifts: [number, number][] = [];
-  const isTtView: boolean[] = new Array(views.length).fill(false);
-  const ttIndices: number[] = [];
-  const maxShift = Math.min(56, Math.floor(Math.min(refW, refH) * 0.16));
-
-  for (let k = 0; k < views.length; k++) {
-    if (k === refIdx) {
-      shifts.push([0, 0]);
-      isTtView[k] = true;
-      ttIndices.push(k);
-      continue;
-    }
-    const rgba = normRgbas[k];
-    let bestDx = 0;
-    let bestDy = 0;
-    let bestSad = Infinity;
-
-    for (let dy = -maxShift; dy <= maxShift; dy += 4) {
-      for (let dx = -maxShift; dx <= maxShift; dx += 4) {
-        const sad = evalShift(rgba, dx, dy, 6) + 1e-3 * (Math.abs(dx) + Math.abs(dy));
-        if (sad < bestSad) {
-          bestSad = sad;
-          bestDx = dx;
-          bestDy = dy;
-        }
+    let refIdx = band[0];
+    let bestRefScore = Infinity;
+    for (const k of band) {
+      const err = Number.isFinite(views[k].pose.reprojErrorPx) ? views[k].pose.reprojErrorPx : 5;
+      const score = err + Math.abs(camDists[k] - medDist) * 14;
+      if (score < bestRefScore) {
+        bestRefScore = score;
+        refIdx = k;
       }
     }
 
-    const baseDx = bestDx;
-    const baseDy = bestDy;
-    bestSad = Infinity;
-    for (let dy = baseDy - 4; dy <= baseDy + 4; dy += 2) {
-      for (let dx = baseDx - 4; dx <= baseDx + 4; dx += 2) {
-        const sad = evalShift(rgba, dx, dy, 3) + 1e-3 * (Math.abs(dx) + Math.abs(dy));
-        if (sad < bestSad) {
-          bestSad = sad;
-          bestDx = dx;
-          bestDy = dy;
-        }
-      }
-    }
-
-    shifts.push([bestDx, bestDy]);
-    const distOk = Math.abs(camDists[k] - medDist) <= Math.max(0.03, medDist * 0.22);
-    if (bestSad < 11.5 && distOk) {
-      isTtView[k] = true;
-      ttIndices.push(k);
-    }
-  }
-
-  if (ttIndices.length < Math.max(4, Math.ceil(views.length * 0.5))) {
-    return null;
-  }
-
-  const nTt = ttIndices.length;
-  const totalPx = refW * refH;
-  const medCamRgb = new Float32Array(totalPx * 3);
-  const agreeCam = new Float32Array(totalPx);
-
-  const rArr = new Float32Array(nTt);
-  const gArr = new Float32Array(nTt);
-  const bArr = new Float32Array(nTt);
-  const rTmp = new Float32Array(nTt);
-  const gTmp = new Float32Array(nTt);
-  const bTmp = new Float32Array(nTt);
-
-  for (let y = 0; y < refH; y++) {
-    for (let x = 0; x < refW; x++) {
+    const refRgba = normRgbas[refIdx];
+    const evalShift = (rgba: Uint8ClampedArray, dx: number, dy: number, stride: number): number => {
+      let sum = 0;
       let cnt = 0;
-      for (let t = 0; t < nTt; t++) {
-        const k = ttIndices[t];
-        const ix = x - shifts[k][0];
-        const iy = y - shifts[k][1];
-        if (ix < 0 || ix >= refW || iy < 0 || iy >= refH) continue;
-        const p = (iy * refW + ix) * 4;
-        const rgba = normRgbas[k];
-        rArr[cnt] = rgba[p];
-        gArr[cnt] = rgba[p + 1];
-        bArr[cnt] = rgba[p + 2];
-        cnt++;
+      for (let y = 0; y < refH; y += stride) {
+        const inTop = y < borderYMax;
+        const iy = y - dy;
+        if (iy < 0 || iy >= refH) continue;
+        for (let x = 0; x < refW; x += stride) {
+          if (!inTop && x >= borderXLeft && x <= borderXRight) continue;
+          const ix = x - dx;
+          if (ix < 0 || ix >= refW) continue;
+          const rIdx = (y * refW + x) * 4;
+          const iIdx = (iy * refW + ix) * 4;
+          sum +=
+            Math.abs(refRgba[rIdx] - rgba[iIdx]) +
+            Math.abs(refRgba[rIdx + 1] - rgba[iIdx + 1]) +
+            Math.abs(refRgba[rIdx + 2] - rgba[iIdx + 2]);
+          cnt += 3;
+        }
       }
-      if (cnt < 3) continue;
-      for (let i = 0; i < cnt; i++) {
-        rTmp[i] = rArr[i];
-        gTmp[i] = gArr[i];
-        bTmp[i] = bArr[i];
-      }
-      const mr = medianOfSmall(rTmp, cnt);
-      const mg = medianOfSmall(gTmp, cnt);
-      const mb = medianOfSmall(bTmp, cnt);
+      return cnt >= 120 ? sum / cnt : Infinity;
+    };
 
-      let agree = 0;
-      for (let i = 0; i < cnt; i++) {
-        if (Math.hypot(rArr[i] - mr, gArr[i] - mg, bArr[i] - mb) < 26) agree++;
+    const shifts = new Map<number, [number, number]>();
+    const ttIndices: number[] = [];
+
+    for (const k of band) {
+      if (k === refIdx) {
+        shifts.set(k, [0, 0]);
+        ttIndices.push(k);
+        continue;
+      }
+      const rgba = normRgbas[k];
+      let bestDx = 0;
+      let bestDy = 0;
+      let bestSad = Infinity;
+
+      for (let dy = -maxShift; dy <= maxShift; dy += 4) {
+        for (let dx = -maxShift; dx <= maxShift; dx += 4) {
+          const sad = evalShift(rgba, dx, dy, 6) + 1e-3 * (Math.abs(dx) + Math.abs(dy));
+          if (sad < bestSad) {
+            bestSad = sad;
+            bestDx = dx;
+            bestDy = dy;
+          }
+        }
       }
 
-      const pIdx = y * refW + x;
-      medCamRgb[pIdx * 3] = mr;
-      medCamRgb[pIdx * 3 + 1] = mg;
-      medCamRgb[pIdx * 3 + 2] = mb;
-      agreeCam[pIdx] = agree / cnt;
+      const baseDx = bestDx;
+      const baseDy = bestDy;
+      bestSad = Infinity;
+      for (let dy = baseDy - 4; dy <= baseDy + 4; dy += 2) {
+        for (let dx = baseDx - 4; dx <= baseDx + 4; dx += 2) {
+          const sad = evalShift(rgba, dx, dy, 3) + 1e-3 * (Math.abs(dx) + Math.abs(dy));
+          if (sad < bestSad) {
+            bestSad = sad;
+            bestDx = dx;
+            bestDy = dy;
+          }
+        }
+      }
+
+      shifts.set(k, [bestDx, bestDy]);
+      const distOk = Math.abs(camDists[k] - medDist) <= Math.max(0.03, medDist * 0.22);
+      if (bestSad < 13.5 && distOk) {
+        ttIndices.push(k);
+      }
+    }
+
+    if (ttIndices.length < Math.max(4, Math.ceil(band.length * 0.5))) continue;
+
+    const nTt = ttIndices.length;
+    const totalPx = refW * refH;
+    const medCamRgb = new Float32Array(totalPx * 3);
+    const agreeCam = new Float32Array(totalPx);
+
+    const rArr = new Float32Array(nTt);
+    const gArr = new Float32Array(nTt);
+    const bArr = new Float32Array(nTt);
+    const rTmp = new Float32Array(nTt);
+    const gTmp = new Float32Array(nTt);
+    const bTmp = new Float32Array(nTt);
+
+    for (let y = 0; y < refH; y++) {
+      for (let x = 0; x < refW; x++) {
+        let cnt = 0;
+        for (let t = 0; t < nTt; t++) {
+          const k = ttIndices[t];
+          const [sdx, sdy] = shifts.get(k)!;
+          const ix = x - sdx;
+          const iy = y - sdy;
+          if (ix < 0 || ix >= refW || iy < 0 || iy >= refH) continue;
+          const p = (iy * refW + ix) * 4;
+          const rgba = normRgbas[k];
+          rArr[cnt] = rgba[p];
+          gArr[cnt] = rgba[p + 1];
+          bArr[cnt] = rgba[p + 2];
+          cnt++;
+        }
+        if (cnt < 3) continue;
+        for (let i = 0; i < cnt; i++) {
+          rTmp[i] = rArr[i];
+          gTmp[i] = gArr[i];
+          bTmp[i] = bArr[i];
+        }
+        const mr = medianOfSmall(rTmp, cnt);
+        const mg = medianOfSmall(gTmp, cnt);
+        const mb = medianOfSmall(bTmp, cnt);
+
+        let agree = 0;
+        for (let i = 0; i < cnt; i++) {
+          if (Math.hypot(rArr[i] - mr, gArr[i] - mg, bArr[i] - mb) < 24) agree++;
+        }
+
+        const pIdx = y * refW + x;
+        medCamRgb[pIdx * 3] = mr;
+        medCamRgb[pIdx * 3 + 1] = mg;
+        medCamRgb[pIdx * 3 + 2] = mb;
+        agreeCam[pIdx] = agree / cnt;
+      }
+    }
+
+    for (const k of ttIndices) {
+      perView[k] = { shift: shifts.get(k)!, medCamRgb, agreeCam };
+      matchedViews++;
     }
   }
 
-  return { shifts, isTtView, medCamRgb, agreeCam, refW, refH };
+  return matchedViews >= 4 ? { perView, refW, refH } : null;
 }
 
 /**
@@ -1270,7 +1302,7 @@ function floodTurntableBackgroundMask(
       const refIdx = refRow + rx;
       const pIdx = row + x;
       hasCamRef[pIdx] = 1;
-      if (agreeCam[refIdx] < 0.55) continue;
+      if (agreeCam[refIdx] < 0.72) continue;
 
       const p4 = pIdx * 4;
       const m3 = refIdx * 3;
@@ -1279,7 +1311,7 @@ function floodTurntableBackgroundMask(
         rgba[p4 + 1] - medCamRgb[m3 + 1],
         rgba[p4 + 2] - medCamRgb[m3 + 2],
       );
-      if (diff >= 28) continue;
+      if (diff >= 19) continue;
 
       staticCand[pIdx] = 1;
       const isOutside = !inY || x < rx0 || x > rx1;
@@ -1305,7 +1337,7 @@ function floodTurntableBackgroundMask(
       if (inRoi) {
         const n4 = nb * 4;
         const stepDist = Math.hypot(rgba[n4] - cr, rgba[n4 + 1] - cg, rgba[n4 + 2] - cb);
-        if (stepDist >= 32) return;
+        if (stepDist >= 18) return;
       }
       bgFlood[nb] = 1;
       queue[qTail++] = nb;
@@ -1408,7 +1440,7 @@ export function extractMultiViewPlaneParallaxMasks(
         medianOfSmall(dArr, cnt);
         // Require ~65% cross-view agreement (tolerates moving shadows in up to 35% of views).
         const p65 = dArr[Math.min(cnt - 1, Math.floor((cnt - 1) * 0.65))];
-        if (p65 < 42) {
+        if (p65 < 56) {
           const mIdx = my * mapSize + mx;
           mapR[mIdx] = mr;
           mapG[mIdx] = mg;
@@ -1460,6 +1492,7 @@ export function extractMultiViewPlaneParallaxMasks(
   }
 
   let cleanedCenterWithPaper = false;
+  let paperRgb: [number, number, number] | null = null;
   const cleanR = isFullSheet ? 0.082 : kind === 'terrain' ? 0.05 : 0.035;
 
   if (pR.length >= 40) {
@@ -1476,8 +1509,9 @@ export function extractMultiViewPlaneParallaxMasks(
     }
     const meanDev = madSum / Math.max(1, Math.ceil(pR.length / 2));
 
-    if (meanDev < 38) {
+    if (meanDev < 46) {
       cleanedCenterWithPaper = true;
+      paperRgb = [medR, medG, medB];
       const sheetHalfX = isFullSheet ? 0.1397 : kind === 'terrain' ? 0.114 : 0.088;
       const sheetHalfY = isFullSheet ? 0.108 : kind === 'terrain' ? 0.091 : 0.096;
       const rB = new Float32Array(views.length);
@@ -1586,18 +1620,24 @@ export function extractMultiViewPlaneParallaxMasks(
     const y0 = Math.max(2, bounds.y0);
     const y1 = Math.min(height - 3, bounds.y1);
     const Hi = homos[k]!.Hinv;
+    const tagExcl = buildTagExclusionMask(v, tagSpecs);
+    const centerProj = projectBoardPoint(v.pose, v.intrinsics, [
+      volume.centerXM,
+      volume.centerYM,
+      volume.baseZM + Math.min(0.03, volume.heightM * 0.25),
+    ]);
 
-    const isTtView = ttModel !== null && ttModel.isTtView[k];
-    const ttResult = isTtView
+    const ttBand = ttModel?.perView[k] ?? null;
+    const ttResult = ttBand
       ? floodTurntableBackgroundMask(
           rgba,
           width,
           height,
           bounds,
-          ttModel!.shifts[k][0],
-          ttModel!.shifts[k][1],
-          ttModel!.medCamRgb,
-          ttModel!.agreeCam,
+          ttBand.shift[0],
+          ttBand.shift[1],
+          ttBand.medCamRgb,
+          ttBand.agreeCam,
         )
       : null;
     const bgFlood = ttResult?.bgFlood ?? null;
@@ -1655,6 +1695,8 @@ export function extractMultiViewPlaneParallaxMasks(
         const cr = rgba[pIdx];
         const cg = rgba[pIdx + 1];
         const cb = rgba[pIdx + 2];
+        const sat = Math.max(cr, cg, cb) - Math.min(cr, cg, cb);
+        if (tagExcl[pCenter] === 1 && sat < 26) continue;
 
         let minScore = Infinity;
         let matchedBr = 128;
@@ -1688,20 +1730,32 @@ export function extractMultiViewPlaneParallaxMasks(
             cg - matchedBg * scale,
             cb - matchedBb * scale,
           );
-          const isSoftShadow =
+          // Reject pure multiplicative shadows on tinted backgrounds (e.g. warm desk lamps) and gentle
+          // near-white penumbras (> 84% luminance) without eroding textured grey Citadel bases or silver metal.
+          const matchedBgSat =
+            Math.max(matchedBr, matchedBg, matchedBb) - Math.min(matchedBr, matchedBg, matchedBb);
+          const isTintedCastShadow =
             matchedBgLum > 140 &&
+            matchedBgSat >= 14 &&
             lum > matchedBgLum * 0.48 &&
-            lum < matchedBgLum &&
-            relErr < 18;
-          if (!isSoftShadow && minScore > 36) {
+            lum < matchedBgLum * 1.05 &&
+            relErr < 3.6;
+          const isGentleShadow =
+            matchedBgLum > 140 &&
+            lum > matchedBgLum * 0.84 &&
+            lum < matchedBgLum * 1.05 &&
+            relErr < 12;
+          if (!isTintedCastShadow && !isGentleShadow && minScore > 32) {
             mask[pCenter] = 1;
           }
         } else if (bgFlood && hasCamRef && hasCamRef[pCenter] === 1) {
           // Turntable mode: off-plane pixels covered by the camera reference that could not be
-          // reached by outer static background flood are foreground.
-          mask[pCenter] = 1;
+          // reached by outer static background flood are foreground (unless matching white coaster paper).
+          if (!paperRgb || colorChromaDiff(cr, cg, cb, paperRgb[0], paperRgb[1], paperRgb[2]) > 40) {
+            mask[pCenter] = 1;
+          }
         } else {
-          // Non-turntable (hand-orbit / zoomed): evaluate left & right outer cylinder margins independently.
+          // Non-turntable (hand-orbit / zoomed): evaluate left & right outer cylinder margins + uniform paper fallback.
           if (!stripComputed) {
             stripComputed = true;
             let sCnt = 0;
@@ -1745,6 +1799,7 @@ export function extractMultiViewPlaneParallaxMasks(
           let minDist = Infinity;
           if (hasLeft) minDist = Math.min(minDist, colorChromaDiff(cr, cg, cb, lR, lG, lB));
           if (hasRight) minDist = Math.min(minDist, colorChromaDiff(cr, cg, cb, rR, rG, rB));
+          if (paperRgb) minDist = Math.min(minDist, colorChromaDiff(cr, cg, cb, paperRgb[0], paperRgb[1], paperRgb[2]));
           if (minDist < Infinity && minDist > 40) {
             mask[pCenter] = 1;
           }
@@ -1769,6 +1824,8 @@ export function extractMultiViewPlaneParallaxMasks(
     const queue = new Int32Array((x1 - x0 + 3) * (y1 - y0 + 3));
     const out = new Uint8Array(width * height);
     const minCompPx = Math.max(24, Math.round((x1 - x0) * (y1 - y0) * 0.001));
+    const anchorRadius = Math.max(36, (x1 - x0) * 0.44);
+    const comps: { pixels: Int32Array; distToCenter: number }[] = [];
 
     for (let y = y0; y <= y1; y++) {
       for (let x = x0; x <= x1; x++) {
@@ -1776,20 +1833,30 @@ export function extractMultiViewPlaneParallaxMasks(
         if (clean[start] === 0 || visited[start] === 1) continue;
         let head = 0;
         let tail = 0;
+        let minD = Infinity;
         queue[tail++] = start;
         visited[start] = 1;
         while (head < tail) {
           const cur = queue[head++];
           const cy = (cur / width) | 0;
           const cx = cur - cy * width;
+          const d = Math.hypot(cx - centerProj.u, cy - centerProj.v);
+          if (d < minD) minD = d;
           if (cx > x0 && clean[cur - 1] === 1 && visited[cur - 1] === 0) { visited[cur - 1] = 1; queue[tail++] = cur - 1; }
           if (cx < x1 && clean[cur + 1] === 1 && visited[cur + 1] === 0) { visited[cur + 1] = 1; queue[tail++] = cur + 1; }
           if (cy > y0 && clean[cur - width] === 1 && visited[cur - width] === 0) { visited[cur - width] = 1; queue[tail++] = cur - width; }
           if (cy < y1 && clean[cur + width] === 1 && visited[cur + width] === 0) { visited[cur + width] = 1; queue[tail++] = cur + width; }
         }
         if (tail >= minCompPx) {
-          for (let i = 0; i < tail; i++) out[queue[i]] = 1;
+          comps.push({ pixels: queue.slice(0, tail), distToCenter: minD });
         }
+      }
+    }
+
+    const hasAnchored = comps.some((c) => c.distToCenter < anchorRadius);
+    for (const c of comps) {
+      if (!hasAnchored || c.distToCenter < anchorRadius * 1.3) {
+        for (let i = 0; i < c.pixels.length; i++) out[c.pixels[i]] = 1;
       }
     }
 
@@ -1836,7 +1903,7 @@ export function extractMultiViewPlaneParallaxMasks(
           if (cy > y0 && out[cur - width] === 0 && bgReach[cur - width] === 0) { bgReach[cur - width] = 1; queue[tail++] = cur - width; }
           if (cy < y1 && out[cur + width] === 0 && bgReach[cur + width] === 0) { bgReach[cur + width] = 1; queue[tail++] = cur + width; }
         }
-        if (tail <= 48) {
+        if (tail <= 160) {
           for (let i = 0; i < tail; i++) out[queue[i]] = 1;
         }
       }
@@ -1855,6 +1922,7 @@ function findTightObjectVolume(
   searchVolume: ScanVolume,
   consensusThreshold: number,
 ): ScanVolume | null {
+  const effThr = Math.min(consensusThreshold, 0.74);
   const nx = 32;
   const ny = 32;
   const nz = 36;
@@ -1894,7 +1962,7 @@ function findTightObjectVolume(
         }
         if (seen >= Math.min(4, views.length)) {
           const frac = hits / seen;
-          if (frac >= consensusThreshold) {
+          if (frac >= effThr) {
             field[idx3(ix + 1, iy + 1, iz + 1)] = frac;
           }
         }
@@ -1902,7 +1970,7 @@ function findTightObjectVolume(
     }
   }
 
-  keepLargestConnectedComponent3D(field, px, py, pz, consensusThreshold);
+  keepLargestConnectedComponent3D(field, px, py, pz, effThr);
 
   let minX = Infinity, maxX = -Infinity;
   let minY = Infinity, maxY = -Infinity;
@@ -1914,7 +1982,7 @@ function findTightObjectVolume(
     for (let iy = 1; iy <= ny; iy++) {
       const wy = yStart + (iy - 0.5) * dy;
       for (let ix = 1; ix <= nx; ix++) {
-        if (field[idx3(ix, iy, iz)] < consensusThreshold) continue;
+        if (field[idx3(ix, iy, iz)] < effThr) continue;
         const wx = xStart + (ix - 0.5) * dx;
         if (wx < minX) minX = wx;
         if (wx > maxX) maxX = wx;
@@ -2660,7 +2728,7 @@ function keepLargestConnectedComponent3D(
   }
 }
 
-function smoothScalarField3D(
+export function smoothScalarField3D(
   src: Float32Array,
   px: number,
   py: number,
@@ -2683,7 +2751,7 @@ function smoothScalarField3D(
   return dst;
 }
 
-function extractSurfaceNets(
+export function extractSurfaceNets(
   field: Float32Array,
   px: number,
   py: number,
@@ -2821,7 +2889,7 @@ function extractSurfaceNets(
   };
 }
 
-function taubinSmoothMesh(positions: Float32Array, indices: Uint32Array, iterations: number): void {
+export function taubinSmoothMesh(positions: Float32Array, indices: Uint32Array, iterations: number): void {
   const nVerts = positions.length / 3;
   const neighbors: Set<number>[] = Array.from({ length: nVerts }, () => new Set<number>());
   for (let i = 0; i < indices.length; i += 3) {

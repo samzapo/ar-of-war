@@ -87,7 +87,7 @@ export function computeScanRoiBox(
  * Marks pixels belonging to projected AprilTag black squares + inner white border so fiducials
  * never leak into foreground mattes.
  */
-function buildTagExclusionMask(
+export function buildTagExclusionMask(
   view: Pick<OrbitScanView, 'width' | 'height' | 'pose' | 'intrinsics'>,
   tagSpecs: readonly BoardTagSpec[],
 ): Uint8Array {
@@ -693,6 +693,12 @@ export async function precomputeNeuralMattesForViews(
   for (let i = 0; i < views.length; i++) {
     const v = views[i];
     if (v.alphaMask && v.alphaMask.length === v.width * v.height && !options.forceRecompute) {
+      out.push(v);
+      continue;
+    }
+    if (useNeural && backend === 'fallback') {
+      // Preserve clean multi-view plane-parallax masking when neural runtime is unavailable
+      // instead of writing a coarse single-view deterministic matte onto v.alphaMask.
       out.push(v);
       continue;
     }

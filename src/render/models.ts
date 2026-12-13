@@ -21,8 +21,47 @@ import {
 const gltfLoader = new GLTFLoader();
 gltfLoader.register((parser) => new GLTFGaussianSplatLoaderExtension(parser));
 
-function isGaussianSplatNode(obj: THREE.Object3D): obj is THREE.Object3D & GaussianSplat {
+export function isGaussianSplatNode(obj: THREE.Object3D): obj is THREE.Object3D & GaussianSplat {
   return Boolean((obj as unknown as { isGaussianSplat?: boolean }).isGaussianSplat);
+}
+
+const _splatInvMat = new THREE.Matrix4();
+const _splatRay = new THREE.Ray();
+const _splatSphere = new THREE.Sphere();
+const _splatHitLocal = new THREE.Vector3();
+
+/**
+ * Populates cached bounding volumes on a GaussianSplat and replaces the per-splat O(N) CPU raycast
+ * with an O(1) oriented bounding-box test so tapping/picking scales to dozens of splat models.
+ */
+export function installFastSplatBoundsAndRaycast(splat: THREE.Object3D & GaussianSplat): void {
+  const geo = splat.splatGeometry;
+  if (geo) {
+    if (!geo.boundingBox) geo.computeBoundingBox();
+    if (!geo.boundingSphere) geo.computeBoundingSphere();
+    if (!splat.boundingBox && geo.boundingBox) splat.boundingBox = geo.boundingBox.clone();
+    if (!splat.boundingSphere && geo.boundingSphere) splat.boundingSphere = geo.boundingSphere.clone();
+  }
+  if (!splat.boundingBox) splat.computeBoundingBox();
+  if (!splat.boundingSphere) splat.computeBoundingSphere();
+  splat.frustumCulled = true;
+
+  splat.raycast = (raycaster: THREE.Raycaster, intersects: THREE.Intersection[]) => {
+    const matrixWorld = splat.matrixWorld;
+    if (splat.boundingSphere) {
+      _splatSphere.copy(splat.boundingSphere).applyMatrix4(matrixWorld);
+      if (!raycaster.ray.intersectsSphere(_splatSphere)) return;
+    }
+    if (!splat.boundingBox) return;
+    _splatInvMat.copy(matrixWorld).invert();
+    _splatRay.copy(raycaster.ray).applyMatrix4(_splatInvMat);
+    const hit = _splatRay.intersectBox(splat.boundingBox, _splatHitLocal);
+    if (!hit) return;
+    const worldPoint = hit.clone().applyMatrix4(matrixWorld);
+    const distance = raycaster.ray.origin.distanceTo(worldPoint);
+    if (distance < raycaster.near || distance > raycaster.far) return;
+    intersects.push({ distance, point: worldPoint, object: splat });
+  };
 }
 
 function cloneGaussianSplatNode(
@@ -31,7 +70,10 @@ function cloneGaussianSplatNode(
   fallbackMat: THREE.Material,
 ): THREE.Object3D {
   if (mode === 'occlude') {
-    if (!src.boundingBox) src.computeBoundingBox();
+    if (!src.boundingBox) {
+      if (src.splatGeometry?.boundingBox) src.boundingBox = src.splatGeometry.boundingBox.clone();
+      else src.computeBoundingBox();
+    }
     const box = src.boundingBox ?? new THREE.Box3(new THREE.Vector3(-0.015, -0.015, 0), new THREE.Vector3(0.015, 0.015, 0.04));
     const size = new THREE.Vector3();
     const center = new THREE.Vector3();
@@ -73,14 +115,18 @@ function cloneGaussianSplatNode(
       faded,
       sh,
     );
+    if (src.splatGeometry.boundingBox) splatGeo.boundingBox = src.splatGeometry.boundingBox.clone();
+    if (src.splatGeometry.boundingSphere) splatGeo.boundingSphere = src.splatGeometry.boundingSphere.clone();
   }
 
-  const cloned = new GaussianSplat(splatGeo, { autoSort: src.autoSort }) as unknown as THREE.Object3D;
+  const cloned = new GaussianSplat(splatGeo, { autoSort: src.autoSort }) as unknown as THREE.Object3D & GaussianSplat;
   cloned.name = src.name;
   cloned.position.copy(src.position);
   cloned.rotation.copy(src.rotation);
   cloned.scale.copy(src.scale);
   cloned.userData = { ...src.userData };
+  if (mode === 'ghost') cloned.userData.__ownsSplatGeometry = true;
+  installFastSplatBoundsAndRaycast(cloned);
   return cloned;
 }
 

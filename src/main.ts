@@ -530,16 +530,20 @@ class ArOfWarApp {
         badge.textContent = 'Awake';
       },
       onHidden: () => {
+        this.renderer.setPaused(true);
+        this.modelViewer.setPaused(true);
         if (this.cameraStream) {
           this.cameraWasActiveBeforeHide = true;
           this.stopCamera();
           this.videoEl.classList.remove('active');
           this.clearTagOverlay();
           this.setTagBadge('Camera Off', 'pill-muted');
-          this.log('App backgrounded — camera hardware disabled.');
+          this.log('App backgrounded — rendering & camera paused.');
         }
       },
       onVisible: () => {
+        this.renderer.setPaused(false);
+        this.modelViewer.setPaused(false);
         if (this.cameraWasActiveBeforeHide && this.viewMode === 'ar' && !this.viewerTarget && !this.resumeArAfterDrawer) {
           this.cameraWasActiveBeforeHide = false;
           void this.resumeCameraAfterForeground();

@@ -21,6 +21,8 @@ import {
   cloneBoardObjectHierarchy,
   extractObjectColorSignature,
   extractSupportPlanesFromMesh,
+  installFastSplatBoundsAndRaycast,
+  isGaussianSplatNode,
   parseGlbToBoardObject,
 } from '../src/render/models';
 import {
@@ -36,7 +38,7 @@ import {
   extractSupportPlanesFromSplatData,
   GaussianSplatModelData,
 } from '../src/scan/gaussianSplatGlb';
-import { computeDeterministicAlphaMatte } from '../src/scan/neuralMatting';
+import { computeDeterministicAlphaMatte, precomputeNeuralMattesForViews } from '../src/scan/neuralMatting';
 import {
   formatStorageBytes,
   inspectGlbKind,
@@ -1539,6 +1541,83 @@ describe('Upgrade C: 3D terrain occlusion, FoundPose 2D-3D patch PnP, Render-and
     expect(mainSrc).toContain("p.classList.toggle('active', p.id === 'tab-compute')");
     expect(mainSrc).toContain("rebuildBtn.textContent = 'Rebuild'");
     expect(mainSrc).toContain('handleScanFailureNotice');
+  });
+
+  it('pauses WebGPU rendering on background transitions, skips fallback matte pollution, and uses O(1) splat AABB picking', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+
+    const arSceneSrc = readFileSync(resolve(process.cwd(), 'src/render/arScene.ts'), 'utf8');
+    const modelViewerSrc = readFileSync(resolve(process.cwd(), 'src/render/modelViewer.ts'), 'utf8');
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+
+    // Zero-drain background pause + on-demand orbit rendering + budgeted splat sorting
+    expect(arSceneSrc).toContain('visibilitychange');
+    expect(arSceneSrc).toContain('pagehide');
+    expect(arSceneSrc).toContain('setPaused(paused: boolean)');
+    expect(arSceneSrc).toContain('this.controls.update()');
+    expect(arSceneSrc).toContain('splat.autoSort = false');
+    expect(arSceneSrc).toContain('dir.shadow.autoUpdate = false');
+
+    expect(modelViewerSrc).toContain('visibilitychange');
+    expect(modelViewerSrc).toContain('setPaused(paused: boolean)');
+    expect(modelViewerSrc).toContain('cancelAnimationFrame(this.rafId)');
+
+    expect(mainSrc).toContain('this.renderer.setPaused(true)');
+    expect(mainSrc).toContain('this.modelViewer.setPaused(true)');
+    expect(mainSrc).toContain('this.renderer.setPaused(false)');
+    expect(mainSrc).toContain('this.modelViewer.setPaused(false)');
+
+    // Neural matting fallback must not clobber multi-view plane-parallax masking
+    const W = 96;
+    const H = 96;
+    const K = estimateCameraIntrinsics(W, H, 54);
+    const vol: ScanVolume = { centerXM: 0, centerYM: 0, baseZM: 0, radiusM: 0.04, heightM: 0.07 };
+    const fallbackRes = await precomputeNeuralMattesForViews(
+      [
+        {
+          azimuthDeg: 0,
+          elevationDeg: 35,
+          width: W,
+          height: H,
+          rgba: new Uint8ClampedArray(W * H * 4).fill(180),
+          intrinsics: K,
+          pose: makeLookAtPose([0.2, 0, 0.16], [0, 0, 0.02]),
+        },
+      ],
+      vol,
+      { useNeural: true },
+    );
+    expect(fallbackRes.backend).toBe('fallback');
+    expect(fallbackRes.views[0].alphaMask).toBeUndefined();
+
+    // O(1) AABB raycast override on GaussianSplat nodes
+    const splatBuf = encodeGaussianSplatGlb({
+      count: 4,
+      centers: new Float32Array([-0.01, -0.01, 0.01, 0.01, -0.01, 0.01, 0.01, 0.01, 0.03, -0.01, 0.01, 0.03]),
+      scales: new Float32Array([0.004, 0.004, 0.002, 0.004, 0.004, 0.002, 0.004, 0.004, 0.002, 0.004, 0.004, 0.002]),
+      rotations: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]),
+      opacities: new Float32Array([0.95, 0.95, 0.95, 0.95]),
+      colorsLinear: new Float32Array([0.8, 0.3, 0.1, 0.8, 0.3, 0.1, 0.8, 0.3, 0.1, 0.8, 0.3, 0.1]),
+      sizeM: [0.02, 0.02, 0.03],
+    });
+    const parsed = await parseGlbToBoardObject(splatBuf);
+    let splatNode: THREE.Object3D | null = null;
+    parsed.object.traverse((n) => {
+      if (isGaussianSplatNode(n)) {
+        installFastSplatBoundsAndRaycast(n);
+        splatNode = n;
+      }
+    });
+    expect(splatNode).not.toBeNull();
+    splatNode!.updateMatrixWorld(true);
+    expect((splatNode as unknown as { boundingBox: THREE.Box3 | null }).boundingBox).not.toBeNull();
+    expect(splatNode!.frustumCulled).toBe(true);
+
+    const hitRc = new THREE.Raycaster(new THREE.Vector3(0, -0.25, 0.02), new THREE.Vector3(0, 1, 0));
+    expect(hitRc.intersectObject(splatNode!, false).length).toBe(1);
+    const missRc = new THREE.Raycaster(new THREE.Vector3(0.4, -0.25, 0.02), new THREE.Vector3(0, 1, 0));
+    expect(missRc.intersectObject(splatNode!, false).length).toBe(0);
   });
 });
 

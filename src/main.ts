@@ -376,6 +376,7 @@ class ArOfWarApp {
   private pointerDownPt: { x: number; y: number } | null = null;
   private readonly failedScanNotices: Array<{ jobId: string; name: string; kind: ScanTargetKind; message: string; timestampMs: number }> = [];
   private readonly scanJobKindById = new Map<string, ScanTargetKind>();
+  private readonly preparingScanJobs = new Map<string, ScanQueueJobSummary & { stage?: string }>();
   private newBaseShape: CustomBaseConfig['shape'] = 'none';
   private viewerBaseShape: CustomBaseConfig['shape'] = 'none';
   private indexingAsset = false;
@@ -488,8 +489,9 @@ class ArOfWarApp {
       onJobError: (jobId, name, message, diagnostics) => {
         this.debugRecorder.recordScanError(jobId, message, diagnostics);
         this.syncDebugUi();
-        const queuedKind = this.scanJobKindById.get(jobId) ?? 'mini';
+        const queuedKind = this.scanJobKindById.get(jobId) ?? this.preparingScanJobs.get(jobId)?.kind ?? 'mini';
         this.scanJobKindById.delete(jobId);
+        this.preparingScanJobs.delete(jobId);
         this.failedScanNotices.unshift({
           jobId,
           name,
@@ -498,6 +500,7 @@ class ArOfWarApp {
           timestampMs: Date.now(),
         });
         if (this.failedScanNotices.length > 5) this.failedScanNotices.length = 5;
+        this.updateBuildQueueBadge();
         this.renderModelLibrary();
         this.log(`[Scan Error] "${name}": ${message}`);
         this.toast(`Scan "${name}" failed: ${message}`, 5500);
@@ -705,19 +708,13 @@ class ArOfWarApp {
     el<HTMLElement>('new-base-none-hint').classList.toggle('hidden', shape !== 'none');
     el<HTMLElement>('new-base-circle-fields').classList.toggle('hidden', shape !== 'round');
     el<HTMLElement>('new-base-ellipse-fields').classList.toggle('hidden', shape !== 'oval');
-    this.updateNewCircleDiamHint();
-  }
-
-  private updateNewCircleDiamHint(): void {
-    const r = Number(el<HTMLInputElement>('input-new-base-radius').value);
-    const validR = Number.isFinite(r) && r > 0 ? r : 16;
-    el<HTMLElement>('new-circle-diam-hint').textContent = `${Math.round(validR * 20) / 10} mm Ø`;
   }
 
   private readNewBaseConfig(): { baseId: string; baseRotationDeg: number } {
+    const diamMm = Number(el<HTMLInputElement>('input-new-base-diam').value);
     const baseId = buildBaseIdFromConfig({
       shape: this.newBaseShape,
-      radiusMm: Number(el<HTMLInputElement>('input-new-base-radius').value),
+      radiusMm: diamMm / 2,
       ellipseLengthMm: Number(el<HTMLInputElement>('input-new-base-length').value),
       ellipseWidthMm: Number(el<HTMLInputElement>('input-new-base-width').value),
     });
@@ -732,19 +729,13 @@ class ArOfWarApp {
     el<HTMLElement>('viewer-base-circle-fields').classList.toggle('hidden', shape !== 'round');
     el<HTMLElement>('viewer-base-ellipse-fields').classList.toggle('hidden', shape !== 'oval');
     el<HTMLElement>('viewer-base-rot-fields').classList.toggle('hidden', shape === 'none');
-    this.updateViewerCircleDiamHint();
-  }
-
-  private updateViewerCircleDiamHint(): void {
-    const r = Number(el<HTMLInputElement>('input-viewer-base-radius').value);
-    const validR = Number.isFinite(r) && r > 0 ? r : 16;
-    el<HTMLElement>('viewer-circle-diam-hint').textContent = `${Math.round(validR * 20) / 10} mm Ø`;
   }
 
   private readViewerBaseConfig(): { baseId: string; baseRotationDeg: number } {
+    const diamMm = Number(el<HTMLInputElement>('input-viewer-base-diam').value);
     const baseId = buildBaseIdFromConfig({
       shape: this.viewerBaseShape,
-      radiusMm: Number(el<HTMLInputElement>('input-viewer-base-radius').value),
+      radiusMm: diamMm / 2,
       ellipseLengthMm: Number(el<HTMLInputElement>('input-viewer-base-length').value),
       ellipseWidthMm: Number(el<HTMLInputElement>('input-viewer-base-width').value),
     });
@@ -1087,14 +1078,13 @@ class ArOfWarApp {
     });
     el<HTMLButtonElement>('btn-scan-cancel').addEventListener('click', () => void this.closeOrbitScanner());
 
-    // New-model optional base configuration (None / Circle radius mm / Ellipse L x W mm).
+    // New-model optional base configuration (None / Circle diameter mm / Ellipse L x W mm).
     document.querySelectorAll<HTMLButtonElement>('#new-base-shape-group .seg-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const shape = (btn.dataset.shape ?? 'none') as CustomBaseConfig['shape'];
         this.setNewBaseShape(shape);
       });
     });
-    el<HTMLInputElement>('input-new-base-radius').addEventListener('input', () => this.updateNewCircleDiamHint());
 
     // Interactive 3D Model Viewer / Editor modal controls.
     el<HTMLButtonElement>('btn-viewer-close').addEventListener('click', () => this.closeModelViewer());
@@ -1108,8 +1098,7 @@ class ArOfWarApp {
         this.previewViewerBaseEdits();
       });
     });
-    el<HTMLInputElement>('input-viewer-base-radius').addEventListener('input', () => {
-      this.updateViewerCircleDiamHint();
+    el<HTMLInputElement>('input-viewer-base-diam').addEventListener('input', () => {
       this.previewViewerBaseEdits();
     });
     el<HTMLInputElement>('input-viewer-base-length').addEventListener('input', () => this.previewViewerBaseEdits());
@@ -1580,7 +1569,13 @@ class ArOfWarApp {
             this.scanSession.usingCoaster = true;
             this.scanSession.coasterVariant = detectedVariant;
             this.scanSession.volume = getNominalCoasterScanVolume(detectedVariant, this.scanSession.kind);
-            this.renderer.setScanVolumeGuide(this.scanSession.volume);
+            this.renderer.setScanVolumeGuide(
+              this.scanSession.volume,
+              this.scanSession.sectors,
+              this.scanSession.currentRing,
+              this.scanSession.currentSector,
+              this.scanSession.phase,
+            );
             this.visualSlam.reset();
             this.trackerFilter.reset();
             this.log(
@@ -3151,7 +3146,7 @@ class ArOfWarApp {
       baseEditor.classList.remove('hidden');
 
       const cfg = parseBaseConfig(asset.baseId, asset.baseRotationDeg ?? 0);
-      el<HTMLInputElement>('input-viewer-base-radius').value = String(cfg.radiusMm);
+      el<HTMLInputElement>('input-viewer-base-diam').value = String(Math.round(cfg.radiusMm * 20) / 10);
       el<HTMLInputElement>('input-viewer-base-length').value = String(cfg.ellipseLengthMm);
       el<HTMLInputElement>('input-viewer-base-width').value = String(cfg.ellipseWidthMm);
       el<HTMLInputElement>('input-viewer-base-rot-range').value = String(Math.round(cfg.rotationDeg));
@@ -3476,7 +3471,7 @@ class ArOfWarApp {
     const title = kind === 'mini' ? 'Scanning Miniature (Auto 360°)' : 'Scanning Terrain (Auto 360°)';
     el<HTMLElement>('scan-hud-title').textContent = title;
     el<HTMLElement>('scan-hud-sub').textContent =
-      'Slowly spin the Coaster (or orbit around it). Build anytime after 12 views, or tilt higher for 2nd ring (auto-builds at 24/24).';
+      'Slowly spin the Coaster or orbit around the bright AR ring arcs: Green = lower ring (10–38°), Blue = upper ring (38–72°), Amber = current angle.';
     el<HTMLInputElement>('input-scan-name').value =
       kind === 'mini' ? `Scanned Mini ${this.scanSequenceNum}` : `Scanned Terrain ${this.scanSequenceNum}`;
     el<HTMLButtonElement>('btn-scan-start').classList.add('hidden');
@@ -3770,6 +3765,13 @@ class ArOfWarApp {
     }
     svg.innerHTML = parts.join('');
     el<HTMLElement>('scan-ring-count').textContent = `${sess.sectors.size}/24`;
+    this.renderer.setScanVolumeGuide(
+      sess.volume,
+      sess.sectors,
+      sess.currentRing,
+      sess.currentSector,
+      sess.phase,
+    );
   }
 
   /**
@@ -3795,6 +3797,7 @@ class ArOfWarApp {
     // Pause capture immediately so the old model isn't re-scanned while being swapped off the coaster.
     sess.phase = 'awaiting-swap';
     this.syncArScanCrosshair();
+    this.renderScanCompassRing();
     el<HTMLButtonElement>('btn-scan-start').classList.add('hidden');
     el<HTMLButtonElement>('btn-scan-reconstruct').classList.add('hidden');
     el<HTMLButtonElement>('btn-scan-next').classList.remove('hidden');
@@ -3827,9 +3830,30 @@ class ArOfWarApp {
     const targetPref = el<HTMLSelectElement>('select-compute-target').value;
     const computePeers = this.p2p.getComputePeers();
     const shouldOffloadPeer = targetPref === 'auto' && computePeers.length > 0;
+    const peer = shouldOffloadPeer ? computePeers[0] : null;
 
-    if (shouldOffloadPeer) {
-      const peer = computePeers[0];
+    this.preparingScanJobs.set(jobId, {
+      jobId,
+      name: rawName,
+      kind: sess.kind,
+      state: 'building',
+      viewCount: allViews.length,
+      baseId,
+      baseRotationDeg,
+      queuedAtMs: Date.now(),
+      startedAtMs: Date.now(),
+      usingMainThreadFallback: false,
+      stage: peer
+        ? `Uploading ${allViews.length} views to ${peer.siteName} GPU...`
+        : 'Preparing neural masks & depth...',
+    });
+    this.updateBuildQueueBadge();
+    this.renderModelLibrary();
+    if (this.p2p.isConnected) {
+      void this.p2p.broadcastLocalState(this.buildNetworkState());
+    }
+
+    if (peer) {
       void this.offloadOrbitScanToPeer({
         jobId,
         kind: sess.kind,
@@ -3857,7 +3881,7 @@ class ArOfWarApp {
       tagSpecs,
       views: allViews,
     });
-    this.toast(`Queued "${rawName}" (${allViews.length} views) — swap figure & tap Scan Next, or tap Done!`);
+    this.toast(`Queued "${rawName}" (${allViews.length} views) — appears in Models now!`);
   }
 
   private async offloadOrbitScanToPeer(params: {
@@ -3874,6 +3898,11 @@ class ArOfWarApp {
   }): Promise<void> {
     const { jobId, kind, name, baseId, baseRotationDeg, usingCoaster, volume, tagSpecs, views, peer } = params;
     this.log(`Offloading 3D scan "${name}" (${views.length} views) -> Desktop Compute Peer ${peer.siteName}...`);
+    const prepJob = this.preparingScanJobs.get(jobId);
+    if (prepJob) {
+      prepJob.stage = `Building on ${peer.siteName} GPU...`;
+      this.renderModelLibrary();
+    }
     try {
       const payloadViews: RemoteScanViewPayload[] = views.map((v) => ({
         azimuthDeg: v.azimuthDeg,
@@ -3928,6 +3957,11 @@ class ArOfWarApp {
       this.log(
         `[Scan Offload Fallback] "${name}" peer compute failed (${err instanceof Error ? err.message : String(err)}) — building locally.`,
       );
+      const prepJob = this.preparingScanJobs.get(jobId);
+      if (prepJob) {
+        prepJob.stage = 'Peer unavailable — building locally...';
+        this.renderModelLibrary();
+      }
       await this.enqueueLocalOrbitScanWithOptionalNeural({
         jobId,
         kind,
@@ -3942,6 +3976,25 @@ class ArOfWarApp {
     }
   }
 
+  private setPreparingJobStage(jobId: string, stage: string): void {
+    const prep = this.preparingScanJobs.get(jobId);
+    if (!prep || prep.stage === stage) return;
+    prep.stage = stage;
+    this.renderModelLibrary();
+  }
+
+  private getAllPendingScanJobs(): Array<ScanQueueJobSummary & { stage?: string }> {
+    const queueJobs = this.scanQueue.getJobs();
+    const queueIds = new Set(queueJobs.map((j) => j.jobId));
+    const prepOnly: Array<ScanQueueJobSummary & { stage?: string }> = [];
+    for (const job of this.preparingScanJobs.values()) {
+      if (!queueIds.has(job.jobId)) {
+        prepOnly.push(job);
+      }
+    }
+    return [...prepOnly, ...queueJobs];
+  }
+
   private async enqueueLocalOrbitScanWithOptionalNeural(params: {
     jobId: string;
     kind: ScanTargetKind;
@@ -3953,191 +4006,215 @@ class ArOfWarApp {
     tagSpecs: ReturnType<typeof getBoardTrackingTags>;
     views: OrbitScanView[];
   }): Promise<void> {
-    let preparedViews = params.views;
-    const useNeuralScan =
-      this.renderer.isWebGpuSupported &&
-      el<HTMLInputElement>('chk-use-neural-scan').checked &&
-      (typeof navigator === 'undefined' || navigator.onLine !== false);
+    try {
+      let preparedViews = params.views;
+      const useNeuralScan =
+        this.renderer.isWebGpuSupported &&
+        el<HTMLInputElement>('chk-use-neural-scan').checked &&
+        (typeof navigator === 'undefined' || navigator.onLine !== false);
 
-    if (useNeuralScan) {
-      try {
-        const matted = await withTimeout(
-          precomputeNeuralMattesForViews(preparedViews, params.volume, {
-            tagSpecs: params.tagSpecs,
-            useNeural: true,
-            onProgress: (m) => this.log(`[Scan Matte] ${m}`),
-          }),
-          9000,
-        );
-        if (matted) {
-          preparedViews = matted.views;
+      if (useNeuralScan) {
+        try {
+          this.setPreparingJobStage(params.jobId, 'Running neural background matte...');
+          const matted = await withTimeout(
+            precomputeNeuralMattesForViews(preparedViews, params.volume, {
+              tagSpecs: params.tagSpecs,
+              useNeural: true,
+              onProgress: (m) => this.log(`[Scan Matte] ${m}`),
+            }),
+            9000,
+          );
+          if (matted) {
+            preparedViews = matted.views;
+          }
+          this.setPreparingJobStage(params.jobId, 'Estimating depth maps...');
+          const depthed = await withTimeout(
+            precomputeDepthMapsForViews(preparedViews, params.volume, {
+              tagSpecs: params.tagSpecs,
+              onProgress: (m) => this.log(`[Scan Depth] ${m}`),
+            }),
+            9000,
+          );
+          if (depthed) {
+            preparedViews = depthed.views;
+          }
+        } catch {
+          // Zero-hang fallback: worker runs deterministic matting + photometric carving if neural precompute fails.
         }
-        const depthed = await withTimeout(
-          precomputeDepthMapsForViews(preparedViews, params.volume, {
-            tagSpecs: params.tagSpecs,
-            onProgress: (m) => this.log(`[Scan Depth] ${m}`),
-          }),
-          9000,
-        );
-        if (depthed) {
-          preparedViews = depthed.views;
-        }
-      } catch {
-        // Zero-hang fallback: worker runs deterministic matting + photometric carving if neural precompute fails.
       }
-    }
 
-    this.scanQueue.enqueue({
-      jobId: params.jobId,
-      kind: params.kind,
-      name: params.name,
-      baseId: params.baseId,
-      baseRotationDeg: params.baseRotationDeg,
-      usingCoaster: params.usingCoaster,
-      volume: params.volume,
-      tagSpecs: params.tagSpecs,
-      views: preparedViews,
-      collectDiagnostics: this.debugRecorder.enabled,
-      options: {
-        adaptiveResolution: true,
-        usePhotometricCarving: true,
-        bakeUvTexture: true,
-      },
-    });
-    this.log(`Queued "${params.name}" (${preparedViews.length} views) to background 3D build worker.`);
+      this.setPreparingJobStage(params.jobId, 'Saving & finalizing 3D mesh...');
+      this.scanQueue.enqueue({
+        jobId: params.jobId,
+        kind: params.kind,
+        name: params.name,
+        baseId: params.baseId,
+        baseRotationDeg: params.baseRotationDeg,
+        usingCoaster: params.usingCoaster,
+        volume: params.volume,
+        tagSpecs: params.tagSpecs,
+        views: preparedViews,
+        collectDiagnostics: this.debugRecorder.enabled,
+        options: {
+          adaptiveResolution: true,
+          usePhotometricCarving: true,
+          bakeUvTexture: true,
+        },
+      });
+      this.log(`Queued "${params.name}" (${preparedViews.length} views) to background 3D build worker.`);
+    } catch (err) {
+      this.scanJobKindById.delete(params.jobId);
+      this.preparingScanJobs.delete(params.jobId);
+      this.updateBuildQueueBadge();
+      this.renderModelLibrary();
+      const msg = err instanceof Error ? err.message : String(err);
+      this.log(`[Scan Error] "${params.name}" failed before queue: ${msg}`);
+      this.toast(`Scan "${params.name}" failed: ${msg}`, 5500);
+    }
   }
 
-  private handleScanQueueChanged(pending: number, activeName: string | null): void {
-    this.updateBuildQueueBadge(pending, activeName);
+  private handleScanQueueChanged(_pending: number, _activeName: string | null): void {
+    this.updateBuildQueueBadge();
     this.renderModelLibrary();
     if (this.p2p.isConnected) {
       void this.p2p.broadcastLocalState(this.buildNetworkState());
     }
   }
 
-  private updateBuildQueueBadge(pending: number, activeName: string | null): void {
+  private updateBuildQueueBadge(): void {
+    const jobs = this.getAllPendingScanJobs();
+    const pending = jobs.length;
     const badge = el<HTMLSpanElement>('badge-build-queue');
     if (pending <= 0) {
       badge.classList.add('hidden');
       return;
     }
+    const activeJob = jobs.find((j) => j.state === 'building') ?? jobs[0];
     badge.classList.remove('hidden');
-    badge.textContent = pending > 1 ? `Building (${pending})` : `Building ${activeName ? activeName.slice(0, 12) : '...'}`;
+    badge.textContent = pending > 1 ? `Building (${pending})` : `Building ${activeJob?.name ? activeJob.name.slice(0, 12) : '...'}`;
   }
 
   private async handleBackgroundScanDone(result: ScanWorkerSuccess): Promise<void> {
-    this.scanJobKindById.delete(result.jobId);
-    const failIdx = this.failedScanNotices.findIndex((f) => f.jobId === result.jobId);
-    if (failIdx >= 0) this.failedScanNotices.splice(failIdx, 1);
+    this.setPreparingJobStage(result.jobId, 'Saving & registering 3D mesh...');
+    try {
+      this.scanJobKindById.delete(result.jobId);
+      const failIdx = this.failedScanNotices.findIndex((f) => f.jobId === result.jobId);
+      if (failIdx >= 0) this.failedScanNotices.splice(failIdx, 1);
 
-    // Capture worker mesh stats, GLB binary, calibrated poses, and lossless RLE masks when debugging!
-    if (this.debugRecorder.enabled || result.diagnostics) {
-      this.debugRecorder.recordScanResult(result.jobId, result);
-      this.syncDebugUi();
-    }
-
-    // Apply and persist auto-calibrated phone camera FOV across the app.
-    this.applyCalibratedFov(result.calibratedFovDeg, this.videoEl.videoWidth, this.videoEl.videoHeight);
-
-    const hash = await sha256Hex(result.glbBuffer);
-    await saveGlbBlob(hash, result.glbBuffer);
-    this.knownGlbHashes.add(hash);
-    await this.renderer.registerGlbBlob(hash, result.glbBuffer);
-
-    const boardCenterX = 0;
-    const boardCenterY = 0;
-
-    if (result.kind === 'mini') {
-      const heightM = Math.max(0.02, result.sizeM[2]);
-      const newAsset: UnitAssetMeta = {
-        id: `scan-${hash}`,
-        name: result.name,
-        faction: 'Camera Scan',
-        baseId: result.baseId,
-        baseRotationDeg: result.baseRotationDeg,
-        heightM,
-        footprintWidthM: result.sizeM[0],
-        footprintDepthM: result.sizeM[1],
-        colorHex: this.localState.colorHex,
-        silhouette: 'custom-glb',
-        glbHash: hash,
-        colorSignature: this.renderer.getGlbColorSignature(hash),
-        updatedAt: Date.now(),
-      };
-      this.hasLocalBoardEdits = true;
-      this.localState.assets.push(newAsset);
-      this.localState.units.push({
-        id: `${this.siteId}-scanned-${Date.now()}`,
-        siteId: this.siteId,
-        assetId: newAsset.id,
-        label: result.name,
-        xM: boardCenterX + ((this.localState.units.length % 5) - 2) * 0.036,
-        yM: boardCenterY,
-        zM: 0,
-        yawRad: 0,
-        baseId: result.baseId,
-        baseRotationDeg: result.baseRotationDeg,
-        heightM,
-        footprintWidthM: result.sizeM[0],
-        footprintDepthM: result.sizeM[1],
-        colorHex: this.localState.colorHex,
-        silhouette: 'custom-glb',
-        glbHash: hash,
-        confidence: 1,
-        updatedAt: Date.now(),
-      });
-      await this.commitLocalState();
-      this.syncUiFromState();
-      this.activePlaceAssetId = newAsset.id;
-      this.scheduleAutoIndex([newAsset.id]);
-
-      this.log(
-        `Built mini "${result.name}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, ${result.triangleCount} tris, ${(result.sizeM[0] * 1000).toFixed(0)}x${(result.sizeM[1] * 1000).toFixed(0)}x${(heightM * 1000).toFixed(0)} mm).`,
-      );
-      this.toast(`✓ Built "${result.name}" (${(heightM * 1000).toFixed(0)} mm, ${result.elapsedMs} ms) — saved in Models!`);
-
-      // If user already closed the scanner and is in Table view, frame the finished model cleanly.
-      if (!this.scanSession && this.viewMode === 'orbit') {
-        this.renderer.focusOnPoint(boardCenterX, boardCenterY, heightM * 0.45, Math.max(0.14, heightM * 3.4));
+      // Capture worker mesh stats, GLB binary, calibrated poses, and lossless RLE masks when debugging!
+      if (this.debugRecorder.enabled || result.diagnostics) {
+        this.debugRecorder.recordScanResult(result.jobId, result);
+        this.syncDebugUi();
       }
-    } else {
-      const placeX = result.usingCoaster ? boardCenterX : result.volume.centerXM;
-      const placeY = result.usingCoaster ? boardCenterY : result.volume.centerYM;
-      const shiftedPlanes: SupportPlane[] = result.supportPlanes.map((p) => ({
-        ...p,
-        minXM: p.minXM + placeX,
-        maxXM: p.maxXM + placeX,
-        minYM: p.minYM + placeY,
-        maxYM: p.maxYM + placeY,
-      }));
-      const piece: TerrainPiece = {
-        id: `${this.siteId}-scan-terrain-${Date.now()}`,
-        siteId: this.siteId,
-        name: result.name,
-        xM: placeX,
-        yM: placeY,
-        zM: 0,
-        yawRad: 0,
-        widthM: result.sizeM[0],
-        depthM: result.sizeM[1],
-        heightM: result.sizeM[2],
-        glbHash: hash,
-        kind: 'custom-glb',
-        supportPlanes: shiftedPlanes,
-        updatedAt: Date.now(),
-      };
-      this.hasLocalBoardEdits = true;
-      this.localState.terrain.push(piece);
-      await this.commitLocalState();
-      this.syncUiFromState();
-      this.log(
-        `Built terrain "${result.name}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, ${result.triangleCount} tris, ${shiftedPlanes.length} elevated floors).`,
-      );
-      this.toast(`✓ Built terrain "${result.name}" (${result.elapsedMs} ms, ${shiftedPlanes.length} elevated floors)!`);
 
-      if (!this.scanSession && this.viewMode === 'orbit') {
-        this.renderer.focusOnPoint(placeX, placeY, result.sizeM[2] * 0.45, Math.max(0.26, result.sizeM[2] * 3.2));
+      // Apply and persist auto-calibrated phone camera FOV across the app.
+      this.applyCalibratedFov(result.calibratedFovDeg, this.videoEl.videoWidth, this.videoEl.videoHeight);
+
+      const hash = await sha256Hex(result.glbBuffer);
+      await saveGlbBlob(hash, result.glbBuffer);
+      this.knownGlbHashes.add(hash);
+      await this.renderer.registerGlbBlob(hash, result.glbBuffer);
+
+      const boardCenterX = 0;
+      const boardCenterY = 0;
+
+      if (result.kind === 'mini') {
+        const heightM = Math.max(0.02, result.sizeM[2]);
+        const newAsset: UnitAssetMeta = {
+          id: `scan-${hash}`,
+          name: result.name,
+          faction: 'Camera Scan',
+          baseId: result.baseId,
+          baseRotationDeg: result.baseRotationDeg,
+          heightM,
+          footprintWidthM: result.sizeM[0],
+          footprintDepthM: result.sizeM[1],
+          colorHex: this.localState.colorHex,
+          silhouette: 'custom-glb',
+          glbHash: hash,
+          colorSignature: this.renderer.getGlbColorSignature(hash),
+          updatedAt: Date.now(),
+        };
+        this.hasLocalBoardEdits = true;
+        this.localState.assets.push(newAsset);
+        this.localState.units.push({
+          id: `${this.siteId}-scanned-${Date.now()}`,
+          siteId: this.siteId,
+          assetId: newAsset.id,
+          label: result.name,
+          xM: boardCenterX + ((this.localState.units.length % 5) - 2) * 0.036,
+          yM: boardCenterY,
+          zM: 0,
+          yawRad: 0,
+          baseId: result.baseId,
+          baseRotationDeg: result.baseRotationDeg,
+          heightM,
+          footprintWidthM: result.sizeM[0],
+          footprintDepthM: result.sizeM[1],
+          colorHex: this.localState.colorHex,
+          silhouette: 'custom-glb',
+          glbHash: hash,
+          confidence: 1,
+          updatedAt: Date.now(),
+        });
+        this.preparingScanJobs.delete(result.jobId);
+        await this.commitLocalState();
+        this.syncUiFromState();
+        this.activePlaceAssetId = newAsset.id;
+        this.scheduleAutoIndex([newAsset.id]);
+
+        this.log(
+          `Built mini "${result.name}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, ${result.triangleCount} tris, ${(result.sizeM[0] * 1000).toFixed(0)}x${(result.sizeM[1] * 1000).toFixed(0)}x${(heightM * 1000).toFixed(0)} mm).`,
+        );
+        this.toast(`✓ Built "${result.name}" (${(heightM * 1000).toFixed(0)} mm, ${result.elapsedMs} ms) — saved in Models!`);
+
+        // If user already closed the scanner and is in Table view, frame the finished model cleanly.
+        if (!this.scanSession && this.viewMode === 'orbit') {
+          this.renderer.focusOnPoint(boardCenterX, boardCenterY, heightM * 0.45, Math.max(0.14, heightM * 3.4));
+        }
+      } else {
+        const placeX = result.usingCoaster ? boardCenterX : result.volume.centerXM;
+        const placeY = result.usingCoaster ? boardCenterY : result.volume.centerYM;
+        const shiftedPlanes: SupportPlane[] = result.supportPlanes.map((p) => ({
+          ...p,
+          minXM: p.minXM + placeX,
+          maxXM: p.maxXM + placeX,
+          minYM: p.minYM + placeY,
+          maxYM: p.maxYM + placeY,
+        }));
+        const piece: TerrainPiece = {
+          id: `${this.siteId}-scan-terrain-${Date.now()}`,
+          siteId: this.siteId,
+          name: result.name,
+          xM: placeX,
+          yM: placeY,
+          zM: 0,
+          yawRad: 0,
+          widthM: result.sizeM[0],
+          depthM: result.sizeM[1],
+          heightM: result.sizeM[2],
+          glbHash: hash,
+          kind: 'custom-glb',
+          supportPlanes: shiftedPlanes,
+          updatedAt: Date.now(),
+        };
+        this.hasLocalBoardEdits = true;
+        this.localState.terrain.push(piece);
+        this.preparingScanJobs.delete(result.jobId);
+        await this.commitLocalState();
+        this.syncUiFromState();
+        this.log(
+          `Built terrain "${result.name}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, ${result.triangleCount} tris, ${shiftedPlanes.length} elevated floors).`,
+        );
+        this.toast(`✓ Built terrain "${result.name}" (${result.elapsedMs} ms, ${shiftedPlanes.length} elevated floors)!`);
+
+        if (!this.scanSession && this.viewMode === 'orbit') {
+          this.renderer.focusOnPoint(placeX, placeY, result.sizeM[2] * 0.45, Math.max(0.26, result.sizeM[2] * 3.2));
+        }
       }
+    } finally {
+      this.preparingScanJobs.delete(result.jobId);
+      this.updateBuildQueueBadge();
     }
   }
 
@@ -4345,7 +4422,13 @@ class ArOfWarApp {
         this.scanSession.volume.centerXM = pt[0];
         this.scanSession.volume.centerYM = pt[1];
         this.scanSession.volume.baseZM = pt[2];
-        this.renderer.setScanVolumeGuide(this.scanSession.volume);
+        this.renderer.setScanVolumeGuide(
+          this.scanSession.volume,
+          this.scanSession.sectors,
+          this.scanSession.currentRing,
+          this.scanSession.currentSector,
+          this.scanSession.phase,
+        );
         this.toast(
           `Centered scan ring at (${(pt[0] * 1000).toFixed(0)} mm, ${(pt[1] * 1000).toFixed(0)} mm) — tap Start Orbit Capture.`,
         );
@@ -4729,7 +4812,7 @@ class ArOfWarApp {
   }
 
   private buildNetworkState(): SiteState {
-    const jobs = this.scanQueue.getJobs();
+    const jobs = this.getAllPendingScanJobs();
     const lightweightAssets = this.localState.assets.map((a) => {
       if (!a.templates || a.templates.length === 0) return a;
       return {
@@ -4788,7 +4871,7 @@ class ArOfWarApp {
   }
 
   private renderModelLibrary(): void {
-    const pendingJobs: ScanQueueJobSummary[] = this.scanQueue.getJobs();
+    const pendingJobs = this.getAllPendingScanJobs();
     const miniJobs = pendingJobs.filter((j) => j.kind === 'mini');
     const terrainJobs = pendingJobs.filter((j) => j.kind === 'terrain');
     const miniFailures = this.failedScanNotices.filter((f) => f.kind === 'mini');
@@ -4820,7 +4903,7 @@ class ArOfWarApp {
 
     const appendPendingJobCard = (
       listEl: HTMLUListElement,
-      job: ScanQueueJobSummary,
+      job: ScanQueueJobSummary & { stage?: string },
     ): void => {
       const li = document.createElement('li');
       li.className = 'model-item model-item-building';
@@ -4840,7 +4923,8 @@ class ArOfWarApp {
       meta.className = 'model-item-meta';
       const baseSummary =
         job.kind === 'mini' ? `${formatBaseSummary(job.baseId, job.baseRotationDeg)} · ` : '';
-      meta.textContent = `Computing 3D mesh from ${job.viewCount} views · ${baseSummary}auto-appears when ready`;
+      const stagePrefix = job.stage ? `${job.stage} · ` : 'Computing 3D mesh · ';
+      meta.textContent = `${stagePrefix}${job.viewCount} views · ${baseSummary}auto-appears when ready`;
 
       const bar = document.createElement('div');
       bar.className = 'build-progress-bar';

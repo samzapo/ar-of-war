@@ -697,10 +697,38 @@ export class ArTabletopRenderer {
     }
   }
 
-  /** Renders a live 3D translucent cylinder cage on the board/coaster showing the active orbit scan volume. */
-  setScanVolumeGuide(volume: ScanVolume | null): void {
+  private scanGuideKey = '';
+
+  /**
+   * Renders a live 3D translucent cylinder cage plus 2 elevation capture rings (lower green ring
+   * & upper blue ring) showing incomplete camera angles brightly in AR space.
+   */
+  setScanVolumeGuide(
+    volume: ScanVolume | null,
+    sectors?: ReadonlyMap<number, unknown>,
+    currentRing: 0 | 1 = 0,
+    currentSector = -1,
+    phase: 'ready' | 'capturing' | 'awaiting-swap' = 'ready',
+  ): void {
+    if (!volume) {
+      if (this.scanGuideGroup.children.length > 0) {
+        clearGroup(this.scanGuideGroup);
+      }
+      this.scanGuideKey = '';
+      return;
+    }
+
+    let maskBits = 0;
+    if (sectors) {
+      for (let i = 0; i < 24; i++) {
+        if (sectors.has(i)) maskBits |= 1 << i;
+      }
+    }
+    const key = `${volume.centerXM.toFixed(3)},${volume.centerYM.toFixed(3)},${volume.baseZM.toFixed(3)},${volume.radiusM.toFixed(3)},${volume.heightM.toFixed(3)},${maskBits},${currentRing},${currentSector},${phase}`;
+    if (key === this.scanGuideKey) return;
+    this.scanGuideKey = key;
+
     clearGroup(this.scanGuideGroup);
-    if (!volume) return;
 
     const r = volume.radiusM;
     const h = volume.heightM;
@@ -721,7 +749,7 @@ export class ArTabletopRenderer {
       const a = (2 * Math.PI * i) / 48;
       topPts.push(new THREE.Vector3(Math.cos(a) * r, Math.sin(a) * r, h));
     }
-    const lineMat = new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.78 });
+    const lineMat = new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.48 });
     grp.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(topPts), lineMat));
 
     const postPts: THREE.Vector3[] = [];
@@ -732,6 +760,88 @@ export class ArTabletopRenderer {
       postPts.push(new THREE.Vector3(x, y, 0), new THREE.Vector3(x, y, h));
     }
     grp.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(postPts), lineMat));
+
+    // Two 3D orbital capture-progress rings around the scan volume so incomplete camera angles glow in AR:
+    //  - Ring 0 (outer/lower, green): 10-38 deg elevation
+    //  - Ring 1 (inner/upper, blue):  38-72 deg elevation
+    if (phase !== 'awaiting-swap') {
+      const ringSpecs: Array<{
+        ring: 0 | 1;
+        radius: number;
+        zM: number;
+        incompleteColor: number;
+        capturedColor: number;
+      }> = [
+        {
+          ring: 0,
+          radius: Math.max(r * 1.48, r + 0.022),
+          zM: Math.max(0.014, h * 0.32),
+          incompleteColor: 0x4ade80,
+          capturedColor: 0x166534,
+        },
+        {
+          ring: 1,
+          radius: Math.max(r * 1.18, r + 0.009),
+          zM: Math.max(0.032, h * 0.88),
+          incompleteColor: 0x38bdf8,
+          capturedColor: 0x1e3a8a,
+        },
+      ];
+
+      for (const spec of ringSpecs) {
+        const bandW = 0.0048;
+        for (let s = 0; s < 12; s++) {
+          const captured = Boolean(sectors?.has(spec.ring * 12 + s));
+          const isCurr = s === currentSector && spec.ring === currentRing;
+          // In `ready` mode, highlight all 24 target angles; during capture, glow incomplete angles
+          // brightly and fade completed angles into subtle dark traces so gaps stand out immediately!
+          const aStart = (s * 30 + 3) * (Math.PI / 180);
+          const aLen = 24 * (Math.PI / 180);
+          const color = isCurr ? 0xfbbf24 : captured ? spec.capturedColor : spec.incompleteColor;
+          const opacity = isCurr ? 0.96 : captured ? 0.2 : 0.88;
+          const arcGeo = new THREE.RingGeometry(
+            spec.radius - (isCurr || !captured ? bandW : bandW * 0.45),
+            spec.radius,
+            6,
+            1,
+            aStart,
+            aLen,
+          );
+          const arcMesh = new THREE.Mesh(
+            arcGeo,
+            new THREE.MeshBasicMaterial({
+              color,
+              side: THREE.DoubleSide,
+              transparent: true,
+              opacity,
+              depthWrite: false,
+            }),
+          );
+          arcMesh.position.z = spec.zM;
+          grp.add(arcMesh);
+
+          if (!captured) {
+            const aMid = aStart + aLen * 0.5;
+            const dot = new THREE.Mesh(
+              new THREE.CircleGeometry(isCurr ? 0.0048 : 0.0034, 12),
+              new THREE.MeshBasicMaterial({
+                color: isCurr ? 0xfef08a : spec.incompleteColor,
+                side: THREE.DoubleSide,
+                transparent: true,
+                opacity: 0.95,
+                depthWrite: false,
+              }),
+            );
+            dot.position.set(
+              Math.cos(aMid) * (spec.radius - bandW * 0.5),
+              Math.sin(aMid) * (spec.radius - bandW * 0.5),
+              spec.zM + 0.0005,
+            );
+            grp.add(dot);
+          }
+        }
+      }
+    }
 
     this.scanGuideGroup.add(grp);
   }

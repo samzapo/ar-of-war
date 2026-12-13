@@ -107,7 +107,7 @@ export function getBaseSpec(baseId: string, rotationDeg = 0): CitadelBaseSpec {
     const diamM = (radiusMm * 2) * MM_TO_M;
     return {
       id: `circle-r${fmtMm(radiusMm)}`,
-      label: `Circle r=${fmtMm(radiusMm)} mm (${fmtMm(radiusMm * 2)} mm Ø)`,
+      label: `Circle ${fmtMm(radiusMm * 2)} mm Ø`,
       shape: 'round',
       widthM: diamM,
       depthM: diamM,
@@ -121,7 +121,7 @@ export function getBaseSpec(baseId: string, rotationDeg = 0): CitadelBaseSpec {
     const diamM = diamMm * MM_TO_M;
     return {
       id: `round-${fmtMm(diamMm)}`,
-      label: `Circle r=${fmtMm(diamMm / 2)} mm (${fmtMm(diamMm)} mm Ø)`,
+      label: `Circle ${fmtMm(diamMm)} mm Ø`,
       shape: 'round',
       widthM: diamM,
       depthM: diamM,
@@ -184,8 +184,8 @@ export function formatBaseSummary(baseId: string, rotationDeg = 0): string {
   const rot = normalizeBaseRotationDeg(rotationDeg);
   const rotSuffix = rot > 0.05 ? ` · ${fmtMm(rot)}°` : '';
   if (spec.shape === 'round') {
-    const rMm = (spec.widthM * 1000) / 2;
-    return `Circle r=${fmtMm(rMm)} mm${rotSuffix}`;
+    const diamMm = spec.widthM * 1000;
+    return `Circle ${fmtMm(diamMm)} mm Ø${rotSuffix}`;
   }
   if (spec.shape === 'oval') {
     return `Ellipse ${fmtMm(spec.widthM * 1000)}×${fmtMm(spec.depthM * 1000)} mm${rotSuffix}`;

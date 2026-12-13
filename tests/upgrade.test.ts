@@ -26,7 +26,7 @@ import {
   runOrbitScanReconstruction,
   ScanVolume,
 } from '../src/scan/orbitScanner';
-import { BoardCameraPose, PlacedUnit, SupportPlane, TerrainPiece } from '../src/types/game';
+import { BoardCameraPose, formatBaseSummary, getBaseSpec, PlacedUnit, SupportPlane, TerrainPiece } from '../src/types/game';
 import { detectAprilTags36h11, DetectedAprilTag } from '../src/vision/apriltagDetector';
 import { extractRbriefDescriptor, rbriefSimilarity } from '../src/vision/learnedFeatures';
 import {
@@ -1097,6 +1097,21 @@ describe('Upgrade C: 3D terrain occlusion, FoundPose 2D-3D patch PnP, Render-and
       if (!htmlIds.has(m[1])) missing.push(m[1]);
     }
     expect(missing).toEqual([]);
+  });
+
+  it('displays circular bases in diameter (mm) across type helpers and HTML inputs', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    expect(formatBaseSummary('circle-r16', 0)).toBe('Circle 32 mm Ø');
+    expect(formatBaseSummary('round-32', 0)).toBe('Circle 32 mm Ø');
+    expect(getBaseSpec('round-34').label).toBe('Circle 34 mm Ø');
+    expect(getBaseSpec('circle-r20').label).toBe('Circle 40 mm Ø');
+
+    const html = readFileSync(resolve(process.cwd(), 'index.html'), 'utf8');
+    expect(html).toContain('id="input-viewer-base-diam"');
+    expect(html).toContain('id="input-new-base-diam"');
+    expect(html).not.toContain('id="input-viewer-base-radius"');
+    expect(html).not.toContain('id="input-new-base-radius"');
   });
 });
 

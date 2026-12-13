@@ -1085,5 +1085,18 @@ describe('Upgrade C: 3D terrain occlusion, FoundPose 2D-3D patch PnP, Render-and
     const trueCam = getCameraCenterInBoard(poseB);
     expect(Math.hypot(estCam[0] - trueCam[0], estCam[1] - trueCam[1], estCam[2] - trueCam[2])).toBeLessThan(0.02);
   });
+
+  it('references only valid DOM element IDs present in index.html', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const html = readFileSync(resolve(process.cwd(), 'index.html'), 'utf8');
+    const mainTs = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const htmlIds = new Set(Array.from(html.matchAll(/id="([^"]+)"/g), (m) => m[1]));
+    const missing: string[] = [];
+    for (const m of mainTs.matchAll(/(?:el<[^>]+>\(|getElementById\()['"]([^'"]+)['"]\)/g)) {
+      if (!htmlIds.has(m[1])) missing.push(m[1]);
+    }
+    expect(missing).toEqual([]);
+  });
 });
 

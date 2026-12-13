@@ -3449,7 +3449,7 @@ class ArOfWarApp {
     this.renderer.setScanVolumeGuide(this.scanSession.volume);
     this.updateArViewportDisplay();
     el<HTMLElement>('drawer').classList.remove('drawer-open');
-    el<HTMLElement>('bottom-bar').classList.add('hidden');
+    document.querySelector<HTMLElement>('.bottom-right-fabs')?.classList.add('hidden');
     el<HTMLElement>('scan-hud').classList.remove('hidden');
 
     this.prepareScanHudForReady(kind);
@@ -3526,7 +3526,7 @@ class ArOfWarApp {
     this.scanSession = null;
     this.renderer.setScanVolumeGuide(null);
     el<HTMLElement>('scan-hud').classList.add('hidden');
-    el<HTMLElement>('bottom-bar').classList.remove('hidden');
+    document.querySelector<HTMLElement>('.bottom-right-fabs')?.classList.remove('hidden');
     this.visualSlam.reset();
     // Shut down camera hardware immediately whenever the user exits scanning!
     await this.setViewMode('orbit');

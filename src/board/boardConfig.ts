@@ -129,11 +129,11 @@ function tagIn(id: number, xIn: number, yIn: number, blackSizeMm: number, label:
   };
 }
 
-const RESERVED_COASTER_TAG_IDS = new Set([30, 31, 32, 33]);
+const RESERVED_COASTER_TAG_IDS = new Set([30, 31, 32, 33, 36, 37, 38, 39]);
 
 /**
  * Generates a centered, 6-inch spaced rectangular AprilTag grid (`xsIn × ysIn`) skipping
- * tag IDs #30–#33 (reserved for the 360° Scan Coaster).
+ * tag IDs #30–#33 and #36–#39 (reserved for the 360° Scan Coasters).
  */
 function buildSixInchGridTags(xsIn: number[], ysIn: number[], blackSizeMm: number): BoardTagSpec[] {
   const tags: BoardTagSpec[] = [];

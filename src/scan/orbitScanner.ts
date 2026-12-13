@@ -11,8 +11,25 @@ import {
   projectBoardPoint,
   solveBoardPoseFromTags,
 } from '../vision/pnpSolver';
+import { precomputeDepthMapsForViews } from './depthEstimator';
+import { computeDeterministicAlphaMatte, precomputeNeuralMattesForViews } from './neuralMatting';
+import {
+  buildFastViewProjectors,
+  carvePhotometricConcavities,
+  computeVisualHullField,
+  FastViewProjector,
+  fuseDepthMapsToTsdf,
+  GridSpec,
+  projectFastInto,
+} from './tsdfFusion';
+import { bakeUvTextureAtlas } from './uvTextureBaker';
 
 export type ScanTargetKind = 'mini' | 'terrain';
+export type ScanCoasterVariant = ScanTargetKind | 'full-sheet';
+export type ScanCameraIntrinsics = CameraIntrinsics & { k1?: number; k2?: number };
+
+export const STANDARD_COASTER_TAG_IDS = new Set([30, 31, 32, 33]);
+export const FULL_SHEET_COASTER_TAG_IDS = new Set([36, 37, 38, 39]);
 
 export interface ScanVolume {
   /** Center of the scan volume base in board/coaster coordinates (meters, Z-up). */
@@ -31,12 +48,16 @@ export interface OrbitScanView {
   width: number;
   height: number;
   rgba: Uint8ClampedArray;
-  intrinsics: CameraIntrinsics;
+  intrinsics: ScanCameraIntrinsics;
   pose: BoardCameraPose;
-  /** Raw AprilTag detections from this exact frame (enables automatic focal-length calibration). */
+  /** Raw AprilTag detections from this exact frame (enables automatic focal-length & distortion calibration). */
   detectedTags?: DetectedAprilTag[];
   /** Optional externally provided binary foreground mask (1 = object, 0 = background). */
   mask?: Uint8Array;
+  /** Optional soft foreground alpha matte in [0, 1] (from neural matting or deterministic GrabCut/edge matte). */
+  alphaMask?: Float32Array;
+  /** Optional metric camera-space depth map in meters (zCam per pixel). */
+  depthMap?: Float32Array;
 }
 
 export interface ReconstructedMeshData {
@@ -48,6 +69,14 @@ export interface ReconstructedMeshData {
   colors: Float32Array;
   /** Triangle indices. */
   indices: Uint32Array;
+  /** Optional interleaved UV texture coordinates in [0, 1] (length = vertexCount * 2). */
+  uvs?: Float32Array;
+  /** Optional baked sRGB PNG texture atlas bytes embedded inside the .glb. */
+  texturePng?: Uint8Array;
+  /** Optional baked texture atlas width in pixels. */
+  textureWidth?: number;
+  /** Optional baked texture atlas height in pixels. */
+  textureHeight?: number;
   vertexCount: number;
   triangleCount: number;
   sizeM: [number, number, number];
@@ -61,6 +90,28 @@ export interface OrbitScanResult {
   calibratedFovDeg: number;
   elapsedMs: number;
   diagnostics?: ScanReconstructionDiagnostics;
+  reconstructionMode?: 'tsdf' | 'photometric-vh' | 'visual-hull';
+  carvedConcavityVoxels?: number;
+}
+
+export interface OrbitScanOptions {
+  tagSpecs?: BoardTagSpec[];
+  onProgress?: (msg: string) => void;
+  collectDiagnostics?: boolean;
+  /** Optional voxel grid overrides; when adaptiveResolution is true, scales up to 96x96x108 / 88x88x76. */
+  gridXY?: number;
+  gridZ?: number;
+  adaptiveResolution?: boolean;
+  /** Run WebGPU/WASM neural foreground matting when available (default false; honors precomputed view.alphaMask). */
+  useNeuralMatting?: boolean;
+  /** Run WebGPU/WASM monocular depth estimation when available (default false; honors precomputed view.depthMap). */
+  useDepthEstimation?: boolean;
+  /** Enable multi-view photometric consistency carving when depth maps are absent (default true). */
+  usePhotometricCarving?: boolean;
+  /** Bake a UV-mapped PNG texture atlas into the reconstructed mesh & .glb (default true). */
+  bakeUvTexture?: boolean;
+  /** Target square UV texture atlas size in pixels (default 256, or 512 in adaptive/depth/16+ view mode). */
+  textureSize?: number;
 }
 
 export class OrbitScanError extends Error {
@@ -73,12 +124,13 @@ export class OrbitScanError extends Error {
 }
 
 /**
- * Optional 1-page printable 360-degree Fiducial Scan Coaster tags (IDs 30..33), sized to fit
- * comfortably on standard US Letter (215.9x279.4 mm) and A4 (210x297 mm) paper at 100% scale:
- *  - Mini coaster (portrait 175x192 mm): 4 cardinal tags at r = 60 mm (80 mm open center stage)
- *  - Terrain coaster (landscape 228x182 mm): 4 corner tags at (+/-90 mm, +/-64 mm) (180x128 mm spacing, ~140 mm open center)
+ * Optional 1-page printable 360-degree Fiducial Scan Coaster tags, sized for 100% scale printing:
+ *  - Mini coaster (portrait 175x192 mm, #30..#33): 4 cardinal tags at r = 60 mm (80 mm open center stage)
+ *  - Terrain coaster (landscape 228x182 mm, #30..#33): 4 corner tags at (+/-90 mm, +/-64 mm) (~140 mm open center)
+ *  - Full-sheet coaster (US Letter landscape 279.4x215.9 mm, #36..#39): 4 corner tags at (+/-111 mm, +/-79 mm)
+ *    with 32 mm black squares nestled inside 0.5" printable corners (190 mm center stage, >216 mm tag clearance)
  */
-export function getScanCoasterTags(kind: ScanTargetKind): BoardTagSpec[] {
+export function getScanCoasterTags(kind: ScanCoasterVariant): BoardTagSpec[] {
   if (kind === 'mini') {
     const r = 0.06;
     return [
@@ -86,6 +138,16 @@ export function getScanCoasterTags(kind: ScanTargetKind): BoardTagSpec[] {
       { id: 31, xM: r, yM: 0, zM: 0, blackSizeM: 0.028, yawRad: 0, label: 'Coaster-E' },
       { id: 32, xM: 0, yM: r, zM: 0, blackSizeM: 0.028, yawRad: 0, label: 'Coaster-N' },
       { id: 33, xM: -r, yM: 0, zM: 0, blackSizeM: 0.028, yawRad: 0, label: 'Coaster-W' },
+    ];
+  }
+  if (kind === 'full-sheet') {
+    const rx = 0.111;
+    const ry = 0.079;
+    return [
+      { id: 36, xM: -rx, yM: -ry, zM: 0, blackSizeM: 0.032, yawRad: 0, label: 'Coaster-SW' },
+      { id: 37, xM: rx, yM: -ry, zM: 0, blackSizeM: 0.032, yawRad: 0, label: 'Coaster-SE' },
+      { id: 38, xM: rx, yM: ry, zM: 0, blackSizeM: 0.032, yawRad: 0, label: 'Coaster-NE' },
+      { id: 39, xM: -rx, yM: ry, zM: 0, blackSizeM: 0.032, yawRad: 0, label: 'Coaster-NW' },
     ];
   }
   const rx = 0.09;
@@ -96,6 +158,34 @@ export function getScanCoasterTags(kind: ScanTargetKind): BoardTagSpec[] {
     { id: 32, xM: rx, yM: ry, zM: 0, blackSizeM: 0.03, yawRad: 0, label: 'Coaster-NE' },
     { id: 33, xM: -rx, yM: ry, zM: 0, blackSizeM: 0.03, yawRad: 0, label: 'Coaster-NW' },
   ];
+}
+
+/** Returns true when `tagSpecs` correspond to the full-sheet scan coaster (#36..#39). */
+export function isFullSheetCoasterTags(tagSpecs: readonly BoardTagSpec[]): boolean {
+  return tagSpecs.length === 4 && tagSpecs.every((t) => FULL_SHEET_COASTER_TAG_IDS.has(t.id));
+}
+
+/** Returns the nominal centered 3D scan cylinder for a coaster variant and target type. */
+export function getNominalCoasterScanVolume(
+  variant: ScanCoasterVariant,
+  targetKind: ScanTargetKind,
+): ScanVolume {
+  if (variant === 'full-sheet') {
+    return {
+      centerXM: 0,
+      centerYM: 0,
+      baseZM: 0,
+      radiusM: 0.095,
+      heightM: targetKind === 'mini' ? 0.165 : 0.19,
+    };
+  }
+  return {
+    centerXM: 0,
+    centerYM: 0,
+    baseZM: 0,
+    radiusM: variant === 'mini' ? 0.044 : 0.072,
+    heightM: variant === 'mini' ? 0.092 : 0.155,
+  };
 }
 
 /**
@@ -1153,9 +1243,11 @@ export function extractMultiViewPlaneParallaxMasks(
 
   const { normRgbas } = prepared ?? computePerViewExposureGains(views, tagSpecs);
 
+  const isFullSheet = isFullSheetCoasterTags(tagSpecs);
+
   // 1. Build clean z = baseZM median ortho-map centered on the scan volume.
   const mapSize = 220;
-  const mapHalf = Math.max(volume.radiusM * 2.2, kind === 'terrain' ? 0.26 : 0.21);
+  const mapHalf = Math.max(volume.radiusM * 2.2, isFullSheet || kind === 'terrain' ? 0.26 : 0.21);
   const cellStep = (mapHalf * 2) / mapSize;
   const mapR = new Float32Array(mapSize * mapSize);
   const mapG = new Float32Array(mapSize * mapSize);
@@ -1229,8 +1321,10 @@ export function extractMultiViewPlaneParallaxMasks(
     return false;
   };
 
-  const innerR = kind === 'terrain' ? 0.052 : 0.036;
-  const outerR = kind === 'terrain' ? 0.102 : 0.068;
+  const innerR = isFullSheet ? 0.075 : kind === 'terrain' ? 0.052 : 0.036;
+  const outerR = isFullSheet ? 0.125 : kind === 'terrain' ? 0.102 : 0.068;
+  const sampleMaxX = isFullSheet ? 0.134 : Infinity;
+  const sampleMaxY = isFullSheet ? 0.103 : Infinity;
   for (let my = 0; my < mapSize; my++) {
     const wy = volume.centerYM - mapHalf + (my + 0.5) * cellStep;
     const dy = wy - volume.centerYM;
@@ -1240,7 +1334,13 @@ export function extractMultiViewPlaneParallaxMasks(
       const mIdx = my * mapSize + mx;
       if (!mapValid[mIdx]) continue;
       const dist = Math.hypot(dx, dy);
-      if (dist >= innerR && dist <= outerR && !isNearTag(wx, wy)) {
+      if (
+        dist >= innerR &&
+        dist <= outerR &&
+        Math.abs(dx) <= sampleMaxX &&
+        Math.abs(dy) <= sampleMaxY &&
+        !isNearTag(wx, wy)
+      ) {
         pR.push(mapR[mIdx]);
         pG.push(mapG[mIdx]);
         pB.push(mapB[mIdx]);
@@ -1249,7 +1349,7 @@ export function extractMultiViewPlaneParallaxMasks(
   }
 
   let cleanedCenterWithPaper = false;
-  const cleanR = kind === 'terrain' ? 0.05 : 0.035;
+  const cleanR = isFullSheet ? 0.082 : kind === 'terrain' ? 0.05 : 0.035;
 
   if (pR.length >= 40) {
     pR.sort((a, b) => a - b);
@@ -1267,8 +1367,8 @@ export function extractMultiViewPlaneParallaxMasks(
 
     if (meanDev < 38) {
       cleanedCenterWithPaper = true;
-      const sheetHalfX = kind === 'terrain' ? 0.114 : 0.088;
-      const sheetHalfY = kind === 'terrain' ? 0.091 : 0.096;
+      const sheetHalfX = isFullSheet ? 0.1397 : kind === 'terrain' ? 0.114 : 0.088;
+      const sheetHalfY = isFullSheet ? 0.108 : kind === 'terrain' ? 0.091 : 0.096;
       const rB = new Float32Array(views.length);
       const gB = new Float32Array(views.length);
       const bB = new Float32Array(views.length);
@@ -1716,7 +1816,7 @@ function findTightObjectVolume(
   }
 
   if (count < 6) return null;
-  const padM = 0.008;
+  const padM = searchVolume.radiusM >= 0.09 ? 0.01 : 0.008;
   const cx = 0.5 * (minX + maxX);
   const cy = 0.5 * (minY + maxY);
   const halfExtent = Math.max(0.5 * (maxX - minX), 0.5 * (maxY - minY));
@@ -2162,13 +2262,15 @@ export async function runOrbitScanReconstruction(
   options.onProgress?.('Auto-calibrating camera lens from fiducials...');
   const { views, calibratedFovDeg, resolvedTagSpecs } = autoCalibrateViewsFromTags(rawViews, initialTagSpecs);
 
+  const isFullSheet = isFullSheetCoasterTags(resolvedTagSpecs);
+
   // Generous coarse search volume keeping tight left/right room-background margins inside portrait frames.
   const searchVolume: ScanVolume = {
     centerXM: volume.centerXM,
     centerYM: volume.centerYM,
     baseZM: volume.baseZM,
-    radiusM: Math.max(volume.radiusM, kind === 'mini' ? 0.068 : 0.125),
-    heightM: Math.max(volume.heightM, kind === 'mini' ? 0.14 : 0.2),
+    radiusM: Math.max(volume.radiusM, isFullSheet ? 0.095 : kind === 'mini' ? 0.068 : 0.125),
+    heightM: Math.max(volume.heightM, isFullSheet ? 0.19 : kind === 'mini' ? 0.14 : 0.2),
   };
 
   const gridXY = kind === 'mini' ? 68 : 64;

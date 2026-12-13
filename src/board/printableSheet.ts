@@ -1,7 +1,35 @@
 import { BoardPreset, INCH_TO_M } from '../types/game';
-import { getScanCoasterTags, ScanTargetKind } from '../scan/orbitScanner';
+import { getScanCoasterTags, ScanCoasterVariant } from '../scan/orbitScanner';
 import { generateTag36h11Svg, getTag36h11Bits, TAG36H11_BLACK_CELLS, TAG36H11_TOTAL_CELLS } from './apriltag36h11';
 import { computeTagDimensionSegments } from './boardConfig';
+
+function appendAprilTagSvg(
+  elements: string[],
+  cxMm: number,
+  cyMm: number,
+  blackMm: number,
+  tagId: number,
+): { x0: number; y0: number; totalMm: number } {
+  const cellMm = blackMm / TAG36H11_BLACK_CELLS;
+  const totalMm = cellMm * TAG36H11_TOTAL_CELLS;
+  const x0 = cxMm - totalMm / 2;
+  const y0 = cyMm - totalMm / 2;
+
+  elements.push(`<rect x="${x0.toFixed(3)}" y="${y0.toFixed(3)}" width="${totalMm.toFixed(3)}" height="${totalMm.toFixed(3)}" fill="#ffffff"/>`);
+  elements.push(`<rect x="${(x0 + cellMm).toFixed(3)}" y="${(y0 + cellMm).toFixed(3)}" width="${blackMm.toFixed(3)}" height="${blackMm.toFixed(3)}" fill="#000000"/>`);
+
+  const bits = getTag36h11Bits(tagId);
+  for (let r = 0; r < 6; r++) {
+    for (let c = 0; c < 6; c++) {
+      if (bits[r * 6 + c] === 1) {
+        elements.push(
+          `<rect x="${(x0 + (c + 2) * cellMm).toFixed(3)}" y="${(y0 + (r + 2) * cellMm).toFixed(3)}" width="${cellMm.toFixed(3)}" height="${cellMm.toFixed(3)}" fill="#ffffff"/>`,
+        );
+      }
+    }
+  }
+  return { x0, y0, totalMm };
+}
 
 /**
  * Opens a clean print-ready window containing exact-scale (mm) fiducial markers and clear
@@ -57,24 +85,8 @@ function buildDeskTestSheetHtml(preset: BoardPreset): string {
     const cxMm = tag.xM * 1000;
     const cyMm = heightMm - tag.yM * 1000;
     const blackMm = tag.blackSizeM * 1000;
-    const cellMm = blackMm / TAG36H11_BLACK_CELLS;
-    const totalMm = cellMm * TAG36H11_TOTAL_CELLS;
-    const x0 = cxMm - totalMm / 2;
-    const y0 = cyMm - totalMm / 2;
+    const { y0, totalMm } = appendAprilTagSvg(elements, cxMm, cyMm, blackMm, tag.id);
 
-    elements.push(`<rect x="${x0.toFixed(3)}" y="${y0.toFixed(3)}" width="${totalMm.toFixed(3)}" height="${totalMm.toFixed(3)}" fill="#ffffff"/>`);
-    elements.push(`<rect x="${(x0 + cellMm).toFixed(3)}" y="${(y0 + cellMm).toFixed(3)}" width="${blackMm.toFixed(3)}" height="${blackMm.toFixed(3)}" fill="#000000"/>`);
-
-    const bits = getTag36h11Bits(tag.id);
-    for (let r = 0; r < 6; r++) {
-      for (let c = 0; c < 6; c++) {
-        if (bits[r * 6 + c] === 1) {
-          elements.push(
-            `<rect x="${(x0 + (c + 2) * cellMm).toFixed(3)}" y="${(y0 + (r + 2) * cellMm).toFixed(3)}" width="${cellMm.toFixed(3)}" height="${cellMm.toFixed(3)}" fill="#ffffff"/>`,
-          );
-        }
-      }
-    }
     // TOP orientation triangle & label kept >= 14 mm inside every paper edge so nothing ever clips.
     const placeLabelBelow = y0 < 19;
     if (placeLabelBelow) {
@@ -224,12 +236,16 @@ export function openPrintableCalibrationSheet(preset: BoardPreset): void {
 }
 
 /**
- * Generates an ink-saver, white-background 1-page 100% scale printable 360-degree Fiducial Scan Coaster
- * guaranteed to fit standard US Letter (215.9x279.4 mm) and A4 (210x297 mm) paper with generous margins:
- *  - Mini Coaster: Portrait 175 x 192 mm (4 cardinal tags at r = 60 mm, 80 mm center stage)
- *  - Terrain Coaster: Landscape 228 x 182 mm (4 corner tags at +/-90 mm x +/-64 mm, 140 mm open center)
+ * Generates an ink-saver, white-background 1-page 100% scale printable 360-degree Fiducial Scan Coaster:
+ *  - Mini Coaster: Portrait 175 x 192 mm (4 cardinal tags #30..#33 at r = 60 mm, 80 mm center stage)
+ *  - Terrain Coaster: Landscape 228 x 182 mm (4 corner tags #30..#33 at +/-90 mm x +/-64 mm, 140 mm open center)
+ *  - Full-Sheet Coaster: Full US Letter Landscape 279.4 x 215.9 mm (4 corner tags #36..#39 at furthest 0.5" printable corners,
+ *    center scan point crosshair, 190 mm max scan circle / >216 mm corner-tag clearance)
  */
-export function buildScanCoasterHtml(kind: ScanTargetKind): string {
+export function buildScanCoasterHtml(kind: ScanCoasterVariant): string {
+  if (kind === 'full-sheet') {
+    return buildFullSheetScanCoasterHtml();
+  }
   const tags = getScanCoasterTags(kind);
   const isMini = kind === 'mini';
   const widthMm = isMini ? 175 : 228;
@@ -267,24 +283,8 @@ export function buildScanCoasterHtml(kind: ScanTargetKind): string {
     const tx = cx + tag.xM * 1000;
     const ty = cy - tag.yM * 1000;
     const blackMm = tag.blackSizeM * 1000;
-    const cellMm = blackMm / TAG36H11_BLACK_CELLS;
-    const totalMm = cellMm * TAG36H11_TOTAL_CELLS;
-    const x0 = tx - totalMm / 2;
-    const y0 = ty - totalMm / 2;
+    const { y0, totalMm } = appendAprilTagSvg(els, tx, ty, blackMm, tag.id);
 
-    els.push(`<rect x="${x0.toFixed(3)}" y="${y0.toFixed(3)}" width="${totalMm.toFixed(3)}" height="${totalMm.toFixed(3)}" fill="#ffffff"/>`);
-    els.push(`<rect x="${(x0 + cellMm).toFixed(3)}" y="${(y0 + cellMm).toFixed(3)}" width="${blackMm.toFixed(3)}" height="${blackMm.toFixed(3)}" fill="#000000"/>`);
-
-    const bits = getTag36h11Bits(tag.id);
-    for (let r = 0; r < 6; r++) {
-      for (let c = 0; c < 6; c++) {
-        if (bits[r * 6 + c] === 1) {
-          els.push(
-            `<rect x="${(x0 + (c + 2) * cellMm).toFixed(3)}" y="${(y0 + (r + 2) * cellMm).toFixed(3)}" width="${cellMm.toFixed(3)}" height="${cellMm.toFixed(3)}" fill="#ffffff"/>`,
-          );
-        }
-      }
-    }
     els.push(`<polygon points="${tx.toFixed(2)},${(y0 - 2.8).toFixed(2)} ${(tx - 1.5).toFixed(2)},${(y0 - 0.6).toFixed(2)} ${(tx + 1.5).toFixed(2)},${(y0 - 0.6).toFixed(2)}" fill="#b45309"/>`);
     els.push(`<text x="${tx.toFixed(2)}" y="${(y0 + totalMm + 3.0).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.6" fill="#0f172a">#${tag.id}</text>`);
   }
@@ -320,7 +320,100 @@ export function buildScanCoasterHtml(kind: ScanTargetKind): string {
 </html>`;
 }
 
-export function openPrintableScanCoaster(kind: ScanTargetKind): void {
+function buildFullSheetScanCoasterHtml(): string {
+  const tags = getScanCoasterTags('full-sheet');
+  const widthMm = 11 * INCH_TO_M * 1000; // 279.40 mm
+  const heightMm = 8.5 * INCH_TO_M * 1000; // 215.90 mm
+  const cx = widthMm / 2; // 139.70 mm
+  const cy = heightMm / 2; // 107.95 mm
+  const safeInsetMm = 0.5 * INCH_TO_M * 1000; // 12.70 mm
+
+  const els: string[] = [
+    // Printer-safe 0.5" (12.7 mm) inner outline so corner tags (#36..#39) never clip on home printers.
+    `<rect x="${safeInsetMm.toFixed(2)}" y="${safeInsetMm.toFixed(2)}" width="${(widthMm - 2 * safeInsetMm).toFixed(2)}" height="${(heightMm - 2 * safeInsetMm).toFixed(2)}" fill="#ffffff" stroke="#94a3b8" stroke-width="0.35" stroke-dasharray="2 1.5"/>`,
+    // Subtle 130 mm reference base ring (Onager Dunecrawler / large walker) + 190 mm maximum scan ring.
+    `<circle cx="${cx.toFixed(2)}" cy="${cy.toFixed(2)}" r="65" fill="none" stroke="#cbd5e1" stroke-width="0.35" stroke-dasharray="2 1.5"/>`,
+    `<text x="${cx.toFixed(2)}" y="${(cy + 61.5).toFixed(2)}" text-anchor="middle" font-family="monospace" font-size="2.3" fill="#64748b">130 mm Ø</text>`,
+    `<circle cx="${cx.toFixed(2)}" cy="${cy.toFixed(2)}" r="95" fill="none" stroke="#b45309" stroke-width="0.6" stroke-dasharray="3.2 2"/>`,
+    // Center scan point target bullseye & crosshair right at exact sheet center (139.70, 107.95).
+    `<circle cx="${cx.toFixed(2)}" cy="${cy.toFixed(2)}" r="6" fill="none" stroke="#b45309" stroke-width="0.5"/>`,
+    `<circle cx="${cx.toFixed(2)}" cy="${cy.toFixed(2)}" r="1.4" fill="#b45309"/>`,
+    `<line x1="${(cx - 8.5).toFixed(2)}" y1="${cy.toFixed(2)}" x2="${(cx + 8.5).toFixed(2)}" y2="${cy.toFixed(2)}" stroke="#b45309" stroke-width="0.45"/>`,
+    `<line x1="${cx.toFixed(2)}" y1="${(cy - 8.5).toFixed(2)}" x2="${cx.toFixed(2)}" y2="${(cy + 8.5).toFixed(2)}" stroke="#b45309" stroke-width="0.45"/>`,
+    `<text x="${cx.toFixed(2)}" y="${(cy + 13.0).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.8" fill="#92400e">CENTER SCAN POINT</text>`,
+    `<text x="${cx.toFixed(2)}" y="${(cy - 75.0).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.7" fill="#92400e">MAX SCAN ZONE: 190 mm Ø (216 mm CLEAR)</text>`,
+    `<text x="${cx.toFixed(2)}" y="${(cy + 76.0).toFixed(2)}" text-anchor="middle" font-family="monospace" font-size="2.5" fill="#0369a1">PLACE MODEL ON CENTER · TAGS #36-#39 (222 × 158 mm)</text>`,
+  ];
+
+  for (const tag of tags) {
+    const tx = cx + tag.xM * 1000;
+    const ty = cy - tag.yM * 1000;
+    const blackMm = tag.blackSizeM * 1000;
+    const { y0, totalMm } = appendAprilTagSvg(els, tx, ty, blackMm, tag.id);
+
+    // Keep orientation arrow & ID label strictly inward (inside 12.7 mm safe border) and pointing North (+Y).
+    const placeBelow = y0 < 19;
+    if (placeBelow) {
+      const ly = y0 + totalMm;
+      els.push(`<polygon points="${tx.toFixed(2)},${(ly + 1.0).toFixed(2)} ${(tx - 1.6).toFixed(2)},${(ly + 3.4).toFixed(2)} ${(tx + 1.6).toFixed(2)},${(ly + 3.4).toFixed(2)}" fill="#b45309"/>`);
+      els.push(`<text x="${tx.toFixed(2)}" y="${(ly + 6.2).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.5" fill="#0f172a">TOP #${tag.id} (${blackMm.toFixed(0)} mm)</text>`);
+    } else {
+      els.push(`<polygon points="${tx.toFixed(2)},${(y0 - 3.4).toFixed(2)} ${(tx - 1.6).toFixed(2)},${(y0 - 1.0).toFixed(2)} ${(tx + 1.6).toFixed(2)},${(y0 - 1.0).toFixed(2)}" fill="#b45309"/>`);
+      els.push(`<text x="${tx.toFixed(2)}" y="${(y0 - 4.2).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.5" fill="#0f172a">TOP #${tag.id} (${blackMm.toFixed(0)} mm)</text>`);
+    }
+  }
+
+  // 100 mm vertical scale bar along left corridor (x = 20 mm, completely clear of #39/#36 & 190 mm ring).
+  const vX = 20;
+  const vY0 = cy - 50;
+  const vY1 = cy + 50;
+  els.push(`<line x1="${vX.toFixed(2)}" y1="${vY0.toFixed(2)}" x2="${vX.toFixed(2)}" y2="${vY1.toFixed(2)}" stroke="#111111" stroke-width="0.6"/>`);
+  els.push(`<line x1="${(vX - 2).toFixed(2)}" y1="${vY0.toFixed(2)}" x2="${(vX + 2).toFixed(2)}" y2="${vY0.toFixed(2)}" stroke="#111111" stroke-width="0.6"/>`);
+  els.push(`<line x1="${(vX - 2).toFixed(2)}" y1="${vY1.toFixed(2)}" x2="${(vX + 2).toFixed(2)}" y2="${vY1.toFixed(2)}" stroke="#111111" stroke-width="0.6"/>`);
+  els.push(
+    `<text x="${(vX + 4.5).toFixed(2)}" y="${cy.toFixed(2)}" transform="rotate(-90 ${(vX + 4.5).toFixed(2)} ${cy.toFixed(2)})" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.7" fill="#111111">VERIFY SCALE: EXACTLY 100 mm (3.94 in)</text>`,
+  );
+
+  // 50 mm horizontal scale bar in top-left clear gap (between #39 and 190 mm scan ring).
+  const hY = 16.5;
+  els.push(`<line x1="52" y1="${hY}" x2="102" y2="${hY}" stroke="#111111" stroke-width="0.6"/>`);
+  els.push(`<line x1="52" y1="${hY - 1.6}" x2="52" y2="${hY + 1.6}" stroke="#111111" stroke-width="0.6"/>`);
+  els.push(`<line x1="102" y1="${hY - 1.6}" x2="102" y2="${hY + 1.6}" stroke="#111111" stroke-width="0.6"/>`);
+  els.push(`<text x="77" y="${hY + 4.0}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.5" fill="#111111">50 mm CHECK</text>`);
+
+  // Right corridor sheet spec note.
+  const rX = widthMm - 20;
+  els.push(
+    `<text x="${rX.toFixed(2)}" y="${cy.toFixed(2)}" transform="rotate(-90 ${rX.toFixed(2)} ${cy.toFixed(2)})" text-anchor="middle" font-family="monospace" font-size="2.4" fill="#334155">FULL-SHEET 360° SCAN COASTER · 11&quot;×8.5&quot; · PRINT 100% ACTUAL SIZE</text>`,
+  );
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>AR of War — Full-Sheet 360° Scan Coaster (US Letter 11" × 8.5" · 100% Scale)</title>
+<style>
+  @page { size: letter landscape; margin: 0; }
+  body { margin: 0; font-family: system-ui, sans-serif; color: #111; background: #fff; }
+  .bar { display: flex; justify-content: space-between; align-items: center; padding: 6px 12px; font-size: 11px; border-bottom: 1px solid #e2e8f0; gap: 10px; }
+  .btn { padding: 6px 12px; font-weight: 600; cursor: pointer; }
+  svg.sheet { display: block; width: ${widthMm.toFixed(2)}mm; height: ${heightMm.toFixed(2)}mm; }
+  @media print { .no-print { display: none; } }
+</style>
+</head>
+<body>
+  <div class="bar no-print">
+    <div><strong>Full-Sheet 360° Scan Coaster</strong> (11&quot;×8.5&quot; / ${widthMm.toFixed(1)}×${heightMm.toFixed(1)} mm · tags #36–#39 at furthest 0.5&quot; printable corners, 190 mm center scan stage). Print at <strong>100% / Actual Size</strong> (disable &quot;Fit to Page&quot;).</div>
+    <button class="btn" onclick="window.print()">Print 100% Scale</button>
+  </div>
+  <svg class="sheet" xmlns="http://www.w3.org/2000/svg" width="${widthMm.toFixed(2)}mm" height="${heightMm.toFixed(2)}mm" viewBox="0 0 ${widthMm.toFixed(2)} ${heightMm.toFixed(2)}">
+    ${els.join('\n    ')}
+  </svg>
+</body>
+</html>`;
+}
+
+export function openPrintableScanCoaster(kind: ScanCoasterVariant): void {
   const html = buildScanCoasterHtml(kind);
   openOrDownloadHtml(html, `ar-of-war-scan-coaster-${kind}.html`);
 }

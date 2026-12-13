@@ -1,8 +1,10 @@
-import { BoardPreset, INCH_TO_M } from '../types/game';
+import { BoardPreset, INCH_TO_M, MM_TO_M } from '../types/game';
+import { getScanCoasterTags, ScanCoasterVariant } from '../scan/orbitScanner';
 import { getTag36h11Bits, TAG36H11_BLACK_CELLS, TAG36H11_TOTAL_CELLS } from './apriltag36h11';
 
 const PT_PER_IN = 72;
 const PT_PER_M = PT_PER_IN / INCH_TO_M;
+const PT_PER_MM = PT_PER_M * MM_TO_M;
 
 function fmt(n: number): string {
   return n.toFixed(3);
@@ -10,6 +12,84 @@ function fmt(n: number): string {
 
 function pdfEsc(s: string): string {
   return s.replaceAll('\\', '\\\\').replaceAll('(', '\\(').replaceAll(')', '\\)');
+}
+
+function drawPdfCircle(ops: string[], cx: number, cy: number, r: number): void {
+  const k = 0.55228475 * r;
+  ops.push(`${fmt(cx + r)} ${fmt(cy)} m`);
+  ops.push(`${fmt(cx + r)} ${fmt(cy + k)} ${fmt(cx + k)} ${fmt(cy + r)} ${fmt(cx)} ${fmt(cy + r)} c`);
+  ops.push(`${fmt(cx - k)} ${fmt(cy + r)} ${fmt(cx - r)} ${fmt(cy + k)} ${fmt(cx - r)} ${fmt(cy)} c`);
+  ops.push(`${fmt(cx - r)} ${fmt(cy - k)} ${fmt(cx - k)} ${fmt(cy - r)} ${fmt(cx)} ${fmt(cy - r)} c`);
+  ops.push(`${fmt(cx + k)} ${fmt(cy - r)} ${fmt(cx + r)} ${fmt(cy - k)} ${fmt(cx + r)} ${fmt(cy)} c S`);
+}
+
+function appendAprilTagPdfOps(
+  ops: string[],
+  cx: number,
+  cy: number,
+  blackSizeM: number,
+  tagId: number,
+): { totalPt: number } {
+  const blackPt = blackSizeM * PT_PER_M;
+  const cellPt = blackPt / TAG36H11_BLACK_CELLS;
+  const totalPt = cellPt * TAG36H11_TOTAL_CELLS;
+
+  // 1. Solid white 10x10 cell quiet-zone shield.
+  ops.push('1 1 1 rg');
+  ops.push(`${fmt(cx - totalPt * 0.5)} ${fmt(cy - totalPt * 0.5)} ${fmt(totalPt)} ${fmt(totalPt)} re f`);
+
+  // 2. Solid black 8x8 border square.
+  ops.push('0 0 0 rg');
+  ops.push(`${fmt(cx - blackPt * 0.5)} ${fmt(cy - blackPt * 0.5)} ${fmt(blackPt)} ${fmt(blackPt)} re f`);
+
+  // 3. White interior data bits (`r = 0` at top = +Y -> `by = cy + (2 - r) * cellPt`).
+  const bits = getTag36h11Bits(tagId);
+  ops.push('1 1 1 rg');
+  for (let r = 0; r < 6; r++) {
+    for (let c = 0; c < 6; c++) {
+      if (bits[r * 6 + c] === 1) {
+        const bx = cx + (c - 3) * cellPt;
+        const by = cy + (2 - r) * cellPt;
+        ops.push(`${fmt(bx)} ${fmt(by)} ${fmt(cellPt)} ${fmt(cellPt)} re f`);
+      }
+    }
+  }
+
+  return { totalPt };
+}
+
+function serializeSinglePagePdf(widthPt: number, heightPt: number, ops: string[]): Uint8Array {
+  const streamContent = ops.join('\n') + '\n';
+  const enc = new TextEncoder();
+  const streamByteLen = enc.encode(streamContent).length;
+
+  const objects = [
+    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+    '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+    `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${fmt(widthPt)} ${fmt(heightPt)}] /CropBox [0 0 ${fmt(widthPt)} ${fmt(heightPt)}] /TrimBox [0 0 ${fmt(widthPt)} ${fmt(heightPt)}] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n`,
+    '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n',
+    `5 0 obj\n<< /Length ${streamByteLen} >>\nstream\n${streamContent}endstream\nendobj\n`,
+  ];
+
+  const header = '%PDF-1.4\n';
+  let body = header;
+  const offsets: number[] = [0];
+  let byteCursor = enc.encode(header).length;
+
+  for (const obj of objects) {
+    offsets.push(byteCursor);
+    body += obj;
+    byteCursor += enc.encode(obj).length;
+  }
+
+  const xrefOffset = byteCursor;
+  let xref = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objects.length; i++) {
+    xref += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  const trailer = `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+
+  return enc.encode(body + xref + trailer);
 }
 
 /**
@@ -90,17 +170,9 @@ export function buildBoardTrueScalePdf(preset: BoardPreset): Uint8Array {
   const cxPlay = cxPlayM * PT_PER_M;
   const cyPlay = cyPlayM * PT_PER_M;
   const hasCenterTag = preset.tags.some((t) => Math.hypot(t.xM - cxPlayM, t.yM - cyPlayM) < 0.08);
-  const drawCircle = (cx: number, cy: number, r: number) => {
-    const k = 0.55228475 * r;
-    ops.push(`${fmt(cx + r)} ${fmt(cy)} m`);
-    ops.push(`${fmt(cx + r)} ${fmt(cy + k)} ${fmt(cx + k)} ${fmt(cy + r)} ${fmt(cx)} ${fmt(cy + r)} c`);
-    ops.push(`${fmt(cx - k)} ${fmt(cy + r)} ${fmt(cx - r)} ${fmt(cy + k)} ${fmt(cx - r)} ${fmt(cy)} c`);
-    ops.push(`${fmt(cx - r)} ${fmt(cy - k)} ${fmt(cx - k)} ${fmt(cy - r)} ${fmt(cx)} ${fmt(cy - r)} c`);
-    ops.push(`${fmt(cx + k)} ${fmt(cy - r)} ${fmt(cx + r)} ${fmt(cy - k)} ${fmt(cx + r)} ${fmt(cy)} c S`);
-  };
   const ringRIn = isLetter ? 1.5 : 3.0;
   ops.push('[6 4] 0 d 1.0 w 0.55 0.35 0.08 RG');
-  drawCircle(cxPlay, cyPlay, ringRIn * inchPt);
+  drawPdfCircle(ops, cxPlay, cyPlay, ringRIn * inchPt);
   ops.push('[] 0 d 0.9 w 0.45 0.30 0.08 RG');
   const tickInner = (ringRIn + 0.05) * inchPt;
   const tickOuter = (ringRIn + 0.45) * inchPt;
@@ -110,7 +182,7 @@ export function buildBoardTrueScalePdf(preset: BoardPreset): Uint8Array {
   ops.push(`${fmt(cxPlay)} ${fmt(cyPlay + tickInner)} m ${fmt(cxPlay)} ${fmt(cyPlay + tickOuter)} l S`);
   if (!hasCenterTag) {
     ops.push('[] 0 d 0.6 w 0.75 0.62 0.42 RG');
-    drawCircle(cxPlay, cyPlay, (isLetter ? 0.35 : 0.75) * inchPt);
+    drawPdfCircle(ops, cxPlay, cyPlay, (isLetter ? 0.35 : 0.75) * inchPt);
   }
 
   // Horizontal & Vertical True-Scale Verification Bars strictly inside safe margins & clear of all tags.
@@ -161,32 +233,9 @@ export function buildBoardTrueScalePdf(preset: BoardPreset): Uint8Array {
   for (const tag of preset.tags) {
     const cx = tag.xM * PT_PER_M;
     const cy = tag.yM * PT_PER_M;
-    const blackPt = tag.blackSizeM * PT_PER_M;
-    const cellPt = blackPt / TAG36H11_BLACK_CELLS;
-    const totalPt = cellPt * TAG36H11_TOTAL_CELLS;
+    const { totalPt } = appendAprilTagPdfOps(ops, cx, cy, tag.blackSizeM, tag.id);
 
-    // 1. Solid white 10x10 cell quiet-zone shield (clears underlying grid lines completely).
-    ops.push('1 1 1 rg');
-    ops.push(`${fmt(cx - totalPt * 0.5)} ${fmt(cy - totalPt * 0.5)} ${fmt(totalPt)} ${fmt(totalPt)} re f`);
-
-    // 2. Solid black 8x8 border square.
-    ops.push('0 0 0 rg');
-    ops.push(`${fmt(cx - blackPt * 0.5)} ${fmt(cy - blackPt * 0.5)} ${fmt(blackPt)} ${fmt(blackPt)} re f`);
-
-    // 3. White interior data bits (`r = 0` at top = +Y -> `by = cy + (2 - r) * cellPt`).
-    const bits = getTag36h11Bits(tag.id);
-    ops.push('1 1 1 rg');
-    for (let r = 0; r < 6; r++) {
-      for (let c = 0; c < 6; c++) {
-        if (bits[r * 6 + c] === 1) {
-          const bx = cx + (c - 3) * cellPt;
-          const by = cy + (2 - r) * cellPt;
-          ops.push(`${fmt(bx)} ${fmt(by)} ${fmt(cellPt)} ${fmt(cellPt)} re f`);
-        }
-      }
-    }
-
-    // 4. Crisp TOP arrow & coordinate label strictly outside the 10x10 quiet zone and safe from paper margin.
+    // Crisp coordinate label strictly outside the 10x10 quiet zone and safe from paper margin.
     const labelY = cy + totalPt * 0.5 + 14 > safeTopLimitPt
       ? cy - totalPt * 0.5 - 11
       : cy + totalPt * 0.5 + 4;
@@ -198,35 +247,114 @@ export function buildBoardTrueScalePdf(preset: BoardPreset): Uint8Array {
     );
   }
 
-  const streamContent = ops.join('\n') + '\n';
-  const enc = new TextEncoder();
-  const streamByteLen = enc.encode(streamContent).length;
+  return serializeSinglePagePdf(widthPt, heightPt, ops);
+}
 
-  const objects = [
-    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
-    '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
-    `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${fmt(widthPt)} ${fmt(heightPt)}] /CropBox [0 0 ${fmt(widthPt)} ${fmt(heightPt)}] /TrimBox [0 0 ${fmt(widthPt)} ${fmt(heightPt)}] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n`,
-    '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n',
-    `5 0 obj\n<< /Length ${streamByteLen} >>\nstream\n${streamContent}endstream\nendobj\n`,
-  ];
+/**
+ * Generates an exact 1:1 true-scale PDF 1.4 vector sheet (in points, 72 pt/in) for any 360-degree
+ * Scan Coaster (`'full-sheet'`, `'terrain'`, or `'mini'`), with exact US Letter / A4 scaling.
+ */
+export function buildScanCoasterTrueScalePdf(kind: ScanCoasterVariant = 'full-sheet'): Uint8Array {
+  const tags = getScanCoasterTags(kind);
+  const isFullSheet = kind === 'full-sheet';
+  const isMini = kind === 'mini';
 
-  const header = '%PDF-1.4\n';
-  let body = header;
-  const offsets: number[] = [0];
-  let byteCursor = enc.encode(header).length;
+  const widthPt = isFullSheet ? 11 * PT_PER_IN : (isMini ? 215.9 : 279.4) * PT_PER_MM;
+  const heightPt = isFullSheet ? 8.5 * PT_PER_IN : (isMini ? 279.4 : 215.9) * PT_PER_MM;
+  const cx = widthPt * 0.5;
+  const cy = isFullSheet ? heightPt * 0.5 : heightPt * 0.5 + (isMini ? 8 : 5) * PT_PER_MM;
 
-  for (const obj of objects) {
-    offsets.push(byteCursor);
-    body += obj;
-    byteCursor += enc.encode(obj).length;
+  const ops: string[] = [];
+  // Crisp pure white background across entire MediaBox.
+  ops.push('1 1 1 rg');
+  ops.push(`0 0 ${fmt(widthPt)} ${fmt(heightPt)} re f`);
+
+  if (isFullSheet) {
+    // Printer-safe 0.5" (12.7 mm) dashed boundary so corner tags never clip.
+    const inset = 0.5 * PT_PER_IN;
+    ops.push('[5 3.5] 0 d 0.9 w 0.58 0.64 0.72 RG');
+    ops.push(`${fmt(inset)} ${fmt(inset)} ${fmt(widthPt - 2 * inset)} ${fmt(heightPt - 2 * inset)} re S`);
+
+    // Subtle 130 mm reference ring (e.g. Onager Dunecrawler / large walker base) + 190 mm max scan ring.
+    ops.push('[4 3] 0 d 0.75 w 0.78 0.83 0.89 RG');
+    drawPdfCircle(ops, cx, cy, 65 * PT_PER_MM);
+    ops.push('[8 5] 0 d 1.4 w 0.71 0.33 0.04 RG');
+    drawPdfCircle(ops, cx, cy, 95 * PT_PER_MM);
+
+    // Center scan point target bullseye & crosshairs.
+    ops.push('[] 0 d 1.1 w 0.71 0.33 0.04 RG');
+    drawPdfCircle(ops, cx, cy, 6 * PT_PER_MM);
+    const arm = 8.5 * PT_PER_MM;
+    ops.push(`${fmt(cx - arm)} ${fmt(cy)} m ${fmt(cx + arm)} ${fmt(cy)} l S`);
+    ops.push(`${fmt(cx)} ${fmt(cy - arm)} m ${fmt(cx)} ${fmt(cy + arm)} l S`);
+    ops.push('0.71 0.33 0.04 rg');
+    ops.push(`BT /F1 8 Tf ${fmt(cx - 46)} ${fmt(cy - 13 * PT_PER_MM)} Td (${pdfEsc('CENTER SCAN POINT')}) Tj ET`);
+    ops.push(`BT /F1 7.5 Tf ${fmt(cx - 88)} ${fmt(cy + 75 * PT_PER_MM)} Td (${pdfEsc('MAX SCAN ZONE: 190 mm DIA (216 mm CLEAR)')}) Tj ET`);
+    ops.push(`0.01 0.41 0.63 rg BT /F1 7 Tf ${fmt(cx - 84)} ${fmt(cy - 76 * PT_PER_MM)} Td (${pdfEsc('PLACE MODEL ON CENTER - TAGS #36-#39 (222 x 158 mm)')}) Tj ET`);
+    ops.push(`0.48 0.55 0.65 rg BT /F1 6.5 Tf ${fmt(cx - 19)} ${fmt(cy - 61 * PT_PER_MM)} Td (${pdfEsc('130 mm DIA')}) Tj ET`);
+
+    // 100 mm vertical scale verification bar along left corridor (clear of corner tags & center circle).
+    const vX = 20 * PT_PER_MM;
+    const vY0 = cy - 50 * PT_PER_MM;
+    const vY1 = cy + 50 * PT_PER_MM;
+    ops.push('[] 0 d 1.4 w 0.07 0.07 0.07 RG 0.07 0.07 0.07 rg');
+    ops.push(`${fmt(vX)} ${fmt(vY0)} m ${fmt(vX)} ${fmt(vY1)} l S`);
+    ops.push(`${fmt(vX - 5)} ${fmt(vY0)} m ${fmt(vX + 5)} ${fmt(vY0)} l S`);
+    ops.push(`${fmt(vX - 5)} ${fmt(vY1)} m ${fmt(vX + 5)} ${fmt(vY1)} l S`);
+    ops.push(`BT /F1 7.5 Tf 0 1 -1 0 ${fmt(vX + 12)} ${fmt(cy - 92)} Tm (${pdfEsc('VERIFY SCALE: EXACTLY 100 mm (3.94 in)')}) Tj ET`);
+
+    // 50 mm horizontal scale verification bar in top-left clear gap (between #39 and outer scan ring).
+    const hY = heightPt - 16.5 * PT_PER_MM;
+    const hX0 = 52 * PT_PER_MM;
+    const hX1 = 102 * PT_PER_MM;
+    ops.push(`${fmt(hX0)} ${fmt(hY)} m ${fmt(hX1)} ${fmt(hY)} l S`);
+    ops.push(`${fmt(hX0)} ${fmt(hY - 4)} m ${fmt(hX0)} ${fmt(hY + 4)} l S`);
+    ops.push(`${fmt(hX1)} ${fmt(hY - 4)} m ${fmt(hX1)} ${fmt(hY + 4)} l S`);
+    ops.push(`BT /F1 7 Tf ${fmt((hX0 + hX1) * 0.5 - 24)} ${fmt(hY - 10)} Td (${pdfEsc('50 mm CHECK')}) Tj ET`);
+
+    // Right corridor sheet spec note.
+    ops.push(`0.22 0.29 0.39 rg BT /F1 7 Tf 0 1 -1 0 ${fmt(widthPt - 20 * PT_PER_MM)} ${fmt(cy - 102)} Tm (${pdfEsc('FULL-SHEET 360 COASTER - 11" x 8.5" - PRINT 100% ACTUAL SIZE')}) Tj ET`);
+  } else {
+    const ringR = (isMini ? 39 : 66) * PT_PER_MM;
+    const boxW = (isMini ? 175 : 228) * PT_PER_MM;
+    const boxH = (isMini ? 192 : 182) * PT_PER_MM;
+    ops.push('[] 0 d 0.9 w 0.79 0.84 0.89 RG');
+    ops.push(`${fmt(cx - boxW * 0.5)} ${fmt(cy - boxH * 0.5)} ${fmt(boxW)} ${fmt(boxH)} re S`);
+    ops.push('[6 4] 0 d 1.4 w 0.71 0.33 0.04 RG');
+    drawPdfCircle(ops, cx, cy, ringR);
+    ops.push('[] 0 d 0.9 w 0.71 0.33 0.04 RG');
+    const arm = 10 * PT_PER_MM;
+    ops.push(`${fmt(cx - arm)} ${fmt(cy)} m ${fmt(cx + arm)} ${fmt(cy)} l S`);
+    ops.push(`${fmt(cx)} ${fmt(cy - arm)} m ${fmt(cx)} ${fmt(cy + arm)} l S`);
+
+    const barY = cy - boxH * 0.5 + 6 * PT_PER_MM;
+    const barHalf = 50 * PT_PER_MM;
+    ops.push('[] 0 d 1.4 w 0.07 0.07 0.07 RG 0.07 0.07 0.07 rg');
+    ops.push(`${fmt(cx - barHalf)} ${fmt(barY)} m ${fmt(cx + barHalf)} ${fmt(barY)} l S`);
+    ops.push(`${fmt(cx - barHalf)} ${fmt(barY - 4)} m ${fmt(cx - barHalf)} ${fmt(barY + 4)} l S`);
+    ops.push(`${fmt(cx + barHalf)} ${fmt(barY - 4)} m ${fmt(cx + barHalf)} ${fmt(barY + 4)} l S`);
+    ops.push(`BT /F1 7.5 Tf ${fmt(cx - 72)} ${fmt(barY + 7)} Td (${pdfEsc('VERIFY SCALE: EXACTLY 100 mm (3.94 in)')}) Tj ET`);
   }
 
-  const xrefOffset = byteCursor;
-  let xref = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
-  for (let i = 1; i <= objects.length; i++) {
-    xref += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
-  }
-  const trailer = `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+  for (const tag of tags) {
+    const tx = cx + tag.xM * PT_PER_M;
+    const ty = cy + tag.yM * PT_PER_M;
+    const { totalPt } = appendAprilTagPdfOps(ops, tx, ty, tag.blackSizeM, tag.id);
 
-  return enc.encode(body + xref + trailer);
+    // Keep orientation arrow & ID label strictly inward for corner tags near paper edges.
+    const placeBelow = isFullSheet && tag.yM > 0;
+    const triApexY = placeBelow ? ty - totalPt * 0.5 - 1.0 * PT_PER_MM : ty + totalPt * 0.5 + 3.4 * PT_PER_MM;
+    const triBaseY = placeBelow ? ty - totalPt * 0.5 - 3.4 * PT_PER_MM : ty + totalPt * 0.5 + 1.0 * PT_PER_MM;
+    ops.push('0.71 0.33 0.04 rg');
+    ops.push(
+      `${fmt(tx)} ${fmt(triApexY)} m ${fmt(tx - 1.6 * PT_PER_MM)} ${fmt(triBaseY)} l ${fmt(tx + 1.6 * PT_PER_MM)} ${fmt(triBaseY)} l f`,
+    );
+    const labelY = placeBelow ? ty - totalPt * 0.5 - 6.4 * PT_PER_MM : ty + totalPt * 0.5 + 4.4 * PT_PER_MM;
+    ops.push('0.06 0.09 0.16 rg');
+    ops.push(
+      `BT /F1 7.5 Tf ${fmt(tx - 24)} ${fmt(labelY)} Td (${pdfEsc(`TOP #${tag.id} (${Math.round(tag.blackSizeM * 1000)}mm)`)}) Tj ET`,
+    );
+  }
+
+  return serializeSinglePagePdf(widthPt, heightPt, ops);
 }

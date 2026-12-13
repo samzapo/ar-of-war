@@ -9,7 +9,7 @@ import {
   getTagBoardCorners,
   normalizeSiteStateToBattlefieldOrigin,
 } from '../src/board/boardConfig';
-import { buildBoardTrueScalePdf } from '../src/board/bannerPdf';
+import { buildBoardTrueScalePdf, buildScanCoasterTrueScalePdf } from '../src/board/bannerPdf';
 import { buildPrintableHtml, buildScanCoasterHtml } from '../src/board/printableSheet';
 import { buildSampleSkirmish, createDefaultArmyCatalog } from '../src/data/defaultCatalog';
 import {
@@ -50,7 +50,9 @@ import {
   autoCalibrateViewsFromTags,
   exportScanToGlb,
   extractSupportPlanesFromMeshData,
+  getNominalCoasterScanVolume,
   getScanCoasterTags,
+  isFullSheetCoasterTags,
   OrbitScanView,
   reconstructMeshDataFromOrbitViews,
   runOrbitScanReconstruction,
@@ -1034,6 +1036,171 @@ describe('360-degree fiducial orbit 3D scanner', () => {
       const longSide = Math.max(w, h);
       expect(shortSide).toBeLessThanOrEqual(195);
       expect(longSide).toBeLessThanOrEqual(255);
+    }
+  });
+
+  it('generates full-sheet US Letter printable coaster & true-scale PDF with corner tags and center scan point', () => {
+    const tags = getScanCoasterTags('full-sheet');
+    expect(isFullSheetCoasterTags(tags)).toBe(true);
+    expect(tags.map((t) => t.id)).toEqual([36, 37, 38, 39]);
+
+    const sheetW = 279.4;
+    const sheetH = 215.9;
+    for (const tag of tags) {
+      const blackMm = tag.blackSizeM * 1000;
+      const halfBlack = blackMm * 0.5;
+      const halfQuiet = (blackMm * TAG36H11_TOTAL_CELLS) / TAG36H11_BLACK_CELLS * 0.5;
+      const absX = Math.abs(tag.xM * 1000);
+      const absY = Math.abs(tag.yM * 1000);
+      // 8x8 black tag squares stay >= 12.7 mm (0.5") inside paper edges while maximizing corner reach.
+      expect(sheetW * 0.5 - (absX + halfBlack)).toBeGreaterThanOrEqual(12.69);
+      expect(sheetH * 0.5 - (absY + halfBlack)).toBeGreaterThanOrEqual(12.69);
+      // Inner quiet-zone corners clear > 216 mm diameter (> 130 mm Dunecrawler & 190 mm scan zone).
+      const clearRadiusMm = Math.hypot(absX - halfQuiet, absY - halfQuiet);
+      expect(clearRadiusMm).toBeGreaterThan(108);
+    }
+
+    const html = buildScanCoasterHtml('full-sheet');
+    expect(html).toContain('width="279.40mm" height="215.90mm"');
+    expect(html).toContain('CENTER SCAN POINT');
+    expect(html).toContain('VERIFY SCALE: EXACTLY 100 mm (3.94 in)');
+    expect(html).toContain('#36');
+    expect(html).toContain('#39');
+    expect(html).not.toContain('fill="#16181d"');
+
+    const pdfBytes = buildScanCoasterTrueScalePdf('full-sheet');
+    const pdfText = new TextDecoder('latin1').decode(pdfBytes);
+    expect(pdfText.startsWith('%PDF-1.4')).toBe(true);
+    expect(pdfText).toContain('/MediaBox [0 0 792.000 612.000]');
+    expect(pdfText).toContain('CENTER SCAN POINT');
+    expect(pdfText).toContain('TOP #36 \\(32mm\\)');
+    expect(pdfText).toContain('TOP #39 \\(32mm\\)');
+    expect(pdfText).toContain('VERIFY SCALE: EXACTLY 100 mm \\(3.94 in\\)');
+  });
+
+  it('reconstructs a 130 mm base Onager-sized walker on the full-sheet coaster scanned as a mini', async () => {
+    const coasterTags = getScanCoasterTags('full-sheet');
+    const W = 280;
+    const H = 360;
+    const K = estimateCameraIntrinsics(W, H, 60);
+
+    // 130 mm Martian-red base (r = 65 mm) + 136 mm leg span + 102 mm orange hull on full US Letter sheet.
+    const views: OrbitScanView[] = [];
+    for (let k = 0; k < 12; k++) {
+      const azDeg = k * 30;
+      const az = (azDeg * Math.PI) / 180;
+      const elev = (38 * Math.PI) / 180;
+      const dist = 0.48;
+      const eye: [number, number, number] = [
+        Math.cos(az) * Math.cos(elev) * dist,
+        Math.sin(az) * Math.cos(elev) * dist,
+        0.045 + Math.sin(elev) * dist,
+      ];
+      const pose = lookAtBoardPose(eye, [0, 0, 0.045]);
+
+      const rgba = new Uint8ClampedArray(W * H * 4);
+      for (let v = 0; v < H; v++) {
+        for (let u = 0; u < W; u++) {
+          let r = 132, g = 86, b = 62; // wood table
+          if (v < H * 0.16) {
+            r = 210; g = 205; b = 198; // distant wall/tablecloth
+          }
+          const pt = unprojectPixelToPlaneZ(pose, K, u + 0.5, v + 0.5, 0);
+          if (pt) {
+            const [wx, wy] = pt;
+            if (Math.abs(wx) <= 0.1397 && Math.abs(wy) <= 0.108) {
+              r = 236; g = 234; b = 230; // full-sheet US Letter paper
+              if (Math.hypot(wx, wy) < 0.088 && wx * Math.cos(az) + wy * Math.sin(az) < 0.01) {
+                r = 166; g = 162; b = 158; // cast shadow on paper
+              }
+            }
+            for (const tag of coasterTags) {
+              if (Math.abs(wx - tag.xM) <= 0.02 && Math.abs(wy - tag.yM) <= 0.02) {
+                r = 244; g = 244; b = 242;
+                if (Math.abs(wx - tag.xM) <= 0.016 && Math.abs(wy - tag.yM) <= 0.016) {
+                  r = 18; g = 18; b = 20;
+                }
+              }
+            }
+          }
+          const idx = (v * W + u) * 4;
+          rgba[idx] = r; rgba[idx + 1] = g; rgba[idx + 2] = b; rgba[idx + 3] = 255;
+        }
+      }
+
+      const splat = (wx: number, wy: number, wz: number, cr: number, cg: number, cb: number) => {
+        const p = projectBoardPoint(pose, K, [wx, wy, wz]);
+        const px = Math.round(p.u), py = Math.round(p.v);
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = px + dx, ny = py + dy;
+            if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+              const idx = (ny * W + nx) * 4;
+              rgba[idx] = cr; rgba[idx + 1] = cg; rgba[idx + 2] = cb;
+            }
+          }
+        }
+      };
+
+      // 130 mm Martian base (z = 2..8 mm) + 4 splayed black legs + orange hull (z = 42..102 mm)
+      for (let z = 0.002; z <= 0.008; z += 0.003) {
+        for (let x = -0.065; x <= 0.065; x += 0.005) {
+          for (let y = -0.065; y <= 0.065; y += 0.005) {
+            if (x * x + y * y <= 0.065 * 0.065) {
+              splat(x, y, z, 148, 62, 42);
+            }
+          }
+        }
+      }
+      for (let t = 0; t <= 1; t += 0.08) {
+        const rad = 0.068 * (1 - t) + 0.025 * t;
+        const wz = 0.006 * (1 - t) + 0.048 * t;
+        for (const a of [Math.PI * 0.25, Math.PI * 0.75, Math.PI * 1.25, Math.PI * 1.75]) {
+          for (let dr = -0.006; dr <= 0.006; dr += 0.004) {
+            splat(Math.cos(a) * (rad + dr), Math.sin(a) * (rad + dr), wz, 28, 28, 32);
+          }
+        }
+      }
+      for (let z = 0.044; z <= 0.102; z += 0.004) {
+        const rx = 0.038;
+        const ry = 0.032;
+        for (let x = -rx; x <= rx; x += 0.005) {
+          for (let y = -ry; y <= ry; y += 0.005) {
+            if ((x / rx) ** 2 + (y / ry) ** 2 <= 1.0) {
+              splat(x, y, z, 224, 98, 40);
+            }
+          }
+        }
+      }
+
+      const detectedTags: DetectedAprilTag[] = coasterTags.map((tag) => {
+        const wc = getTagBoardCorners(tag);
+        const corners = wc.map((pt) => {
+          const p = projectBoardPoint(pose, K, pt);
+          return { x: p.u, y: p.v };
+        }) as DetectedAprilTag['corners'];
+        return { id: tag.id, corners, center: { x: 0, y: 0 }, hamming: 0, decisionMargin: 90 };
+      });
+
+      views.push({ azimuthDeg: azDeg, elevationDeg: 38, width: W, height: H, rgba, intrinsics: K, pose, detectedTags });
+    }
+
+    const res = await runOrbitScanReconstruction(
+      views,
+      getNominalCoasterScanVolume('full-sheet', 'mini'),
+      'mini',
+      'onager-dunecrawler',
+      { tagSpecs: coasterTags, collectDiagnostics: true },
+    );
+
+    const maxHorizMm = Math.max(res.meshData.sizeM[0], res.meshData.sizeM[1]) * 1000;
+    const heightMm = res.meshData.sizeM[2] * 1000;
+    expect(maxHorizMm).toBeGreaterThan(118);
+    expect(maxHorizMm).toBeLessThan(154);
+    expect(heightMm).toBeGreaterThan(86);
+    expect(heightMm).toBeLessThan(118);
+    for (let k = 0; k < 12; k++) {
+      expect(res.diagnostics!.views[k].maskRle.fgFraction).toBeLessThan(0.25);
     }
   });
 });

@@ -6,7 +6,7 @@ import {
   getTagBoardCorners,
   normalizeSiteStateToBattlefieldOrigin,
 } from './board/boardConfig';
-import { buildBoardTrueScalePdf } from './board/bannerPdf';
+import { buildBoardTrueScalePdf, buildScanCoasterTrueScalePdf } from './board/bannerPdf';
 import { openPrintableCalibrationSheet, openPrintableScanCoaster } from './board/printableSheet';
 import { buildSampleSkirmish, createDefaultArmyCatalog } from './data/defaultCatalog';
 import {
@@ -41,10 +41,14 @@ import { ArTabletopRenderer, LocalRenderStyle, ViewMode } from './render/arScene
 import { ModelPreviewViewer } from './render/modelViewer';
 import { computeProceduralSupportPlanes, parseGlbToBoardObject } from './render/models';
 import {
+  FULL_SHEET_COASTER_TAG_IDS,
+  getNominalCoasterScanVolume,
   getScanCoasterTags,
   OrbitScanView,
+  ScanCoasterVariant,
   ScanTargetKind,
   ScanVolume,
+  STANDARD_COASTER_TAG_IDS,
 } from './scan/orbitScanner';
 import { BackgroundScanQueue, ScanQueueJobSummary } from './scan/scanQueue';
 import type { ScanWorkerSuccess } from './scan/scanWorker';
@@ -113,6 +117,7 @@ const APP_BUILD_ID = typeof __APP_BUILD_ID__ !== 'undefined' ? __APP_BUILD_ID__ 
 interface OrbitScanSession {
   kind: ScanTargetKind;
   usingCoaster: boolean;
+  coasterVariant: ScanCoasterVariant;
   volume: ScanVolume;
   sectors: Map<number, OrbitScanView>;
   currentSector: number;
@@ -174,6 +179,16 @@ function getRoomFromHash(): string {
 function randomFactionColor(): string {
   const palette = ['#3b82f6', '#ef4444', '#22c55e', '#a855f7', '#f59e0b', '#06b6d4'];
   return palette[Math.floor(Math.random() * palette.length)];
+}
+
+function downloadPdfBytes(pdfBytes: Uint8Array, filename: string): void {
+  const blob = new Blob([pdfBytes.slice().buffer], { type: 'application/pdf' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
 function escapeHtml(s: string): string {
@@ -794,14 +809,7 @@ class ArOfWarApp {
     });
     el<HTMLButtonElement>('btn-download-banner-pdf').addEventListener('click', () => {
       const preset = getBoardPreset(this.localState.boardPresetId);
-      const pdfBytes = buildBoardTrueScalePdf(preset);
-      const blob = new Blob([pdfBytes.slice().buffer], { type: 'application/pdf' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `ar-of-war-${preset.id}-true-scale.pdf`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      downloadPdfBytes(buildBoardTrueScalePdf(preset), `ar-of-war-${preset.id}-true-scale.pdf`);
       const wIn = Number((preset.matWidthM / INCH_TO_M).toFixed(2));
       const dIn = Number((preset.matDepthM / INCH_TO_M).toFixed(2));
       this.toast(`Downloaded 100% scale PDF (${wIn}" × ${dIn}").`);
@@ -891,13 +899,21 @@ class ArOfWarApp {
     el<HTMLButtonElement>('btn-scan-terrain').addEventListener('click', () => void this.openOrbitScanner('terrain'));
     el<HTMLButtonElement>('btn-print-mini-coaster').addEventListener('click', () => openPrintableScanCoaster('mini'));
     el<HTMLButtonElement>('btn-print-terrain-coaster').addEventListener('click', () => openPrintableScanCoaster('terrain'));
+    el<HTMLButtonElement>('btn-print-full-coaster').addEventListener('click', () => openPrintableScanCoaster('full-sheet'));
+    el<HTMLButtonElement>('btn-download-full-coaster-pdf').addEventListener('click', () => {
+      downloadPdfBytes(buildScanCoasterTrueScalePdf('full-sheet'), 'ar-of-war-scan-coaster-full-sheet.pdf');
+      this.toast('Downloaded 100% scale Full-Sheet Scan Coaster PDF (11" × 8.5").');
+    });
 
     // Live AR 360-degree Orbit Scanner HUD controls (aim first -> tap Start Scan -> auto-build on 12/12).
     el<HTMLButtonElement>('btn-scan-start').addEventListener('click', () => this.startOrbitScanCapture());
     el<HTMLButtonElement>('btn-scan-next').addEventListener('click', () => this.startNextQueuedScan());
     el<HTMLButtonElement>('btn-scan-reconstruct').addEventListener('click', () => this.enqueueCurrentOrbitScan());
     el<HTMLButtonElement>('btn-scan-print-coaster').addEventListener('click', () => {
-      openPrintableScanCoaster(this.scanSession?.kind ?? 'mini');
+      openPrintableScanCoaster(this.scanSession?.coasterVariant ?? this.scanSession?.kind ?? 'mini');
+    });
+    el<HTMLButtonElement>('btn-scan-print-full-coaster').addEventListener('click', () => {
+      openPrintableScanCoaster('full-sheet');
     });
     el<HTMLButtonElement>('btn-scan-cancel').addEventListener('click', () => void this.closeOrbitScanner());
 
@@ -1362,29 +1378,30 @@ class ArOfWarApp {
 
       const preset = getBoardPreset(this.localState.boardPresetId);
 
-      // If scanning on a 360-degree Scan Coaster (tags #30..#33), automatically switch anchor tags to the coaster!
+      // If scanning on a 360-degree Scan Coaster (#30..#33 standard or #36..#39 full-sheet),
+      // automatically switch anchor tags and scan volume to the detected coaster!
       let activeTagSpecs = getBoardTrackingTags(preset);
       if (this.scanSession) {
-        const coasterTags = getScanCoasterTags(this.scanSession.kind);
-        const coasterIds = new Set(coasterTags.map((t) => t.id));
-        const seesCoaster = tags.some((d) => coasterIds.has(d.id));
-        if (seesCoaster) {
-          activeTagSpecs = coasterTags;
-          if (!this.scanSession.usingCoaster) {
+        const seesFullSheet = tags.some((d) => FULL_SHEET_COASTER_TAG_IDS.has(d.id));
+        const seesStandardCoaster = !seesFullSheet && tags.some((d) => STANDARD_COASTER_TAG_IDS.has(d.id));
+        if (seesFullSheet || seesStandardCoaster) {
+          const detectedVariant: ScanCoasterVariant = seesFullSheet ? 'full-sheet' : this.scanSession.kind;
+          activeTagSpecs = getScanCoasterTags(detectedVariant);
+          if (!this.scanSession.usingCoaster || this.scanSession.coasterVariant !== detectedVariant) {
             this.scanSession.usingCoaster = true;
-            this.scanSession.volume = {
-              centerXM: 0,
-              centerYM: 0,
-              baseZM: 0,
-              radiusM: this.scanSession.kind === 'mini' ? 0.044 : 0.072,
-              heightM: this.scanSession.kind === 'mini' ? 0.092 : 0.155,
-            };
+            this.scanSession.coasterVariant = detectedVariant;
+            this.scanSession.volume = getNominalCoasterScanVolume(detectedVariant, this.scanSession.kind);
             this.renderer.setScanVolumeGuide(this.scanSession.volume);
             this.visualSlam.reset();
-            this.log('Detected 360° Scan Coaster (#30-#33) — auto-scaled scan volume to coaster.');
+            this.trackerFilter.reset();
+            this.log(
+              seesFullSheet
+                ? 'Detected Full-Sheet 360° Scan Coaster (#36-#39) — auto-scaled scan volume to 190 mm Ø.'
+                : 'Detected 360° Scan Coaster (#30-#33) — auto-scaled scan volume to coaster.',
+            );
           }
         } else if (this.scanSession.usingCoaster) {
-          activeTagSpecs = coasterTags;
+          activeTagSpecs = getScanCoasterTags(this.scanSession.coasterVariant);
         }
       }
 
@@ -2975,6 +2992,7 @@ class ArOfWarApp {
     this.scanSession = {
       kind,
       usingCoaster: false,
+      coasterVariant: kind,
       volume: {
         centerXM,
         centerYM,
@@ -3296,7 +3314,7 @@ class ArOfWarApp {
     const rawName = el<HTMLInputElement>('input-scan-name').value.trim() || `Scanned ${sess.kind} ${this.scanSequenceNum}`;
     this.scanSequenceNum++;
     const preset = getBoardPreset(this.localState.boardPresetId);
-    const tagSpecs = sess.usingCoaster ? getScanCoasterTags(sess.kind) : getBoardTrackingTags(preset);
+    const tagSpecs = sess.usingCoaster ? getScanCoasterTags(sess.coasterVariant) : getBoardTrackingTags(preset);
     const { baseId, baseRotationDeg } = this.readNewBaseConfig();
 
     // Pause capture immediately so the old model isn't re-scanned while being swapped off the coaster.

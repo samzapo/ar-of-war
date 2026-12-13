@@ -30,6 +30,7 @@ import {
 } from '../src/render/splatRasterizer';
 import { refineSplatPoseIComMa } from '../src/pose/splatPoseRefiner';
 import { alignRelativeDepthToMetricPlane } from '../src/scan/depthEstimator';
+import { buildFastViewProjectors, computeVisualHullField } from '../src/scan/tsdfFusion';
 import {
   encodeGaussianSplatGlb,
   extractSupportPlanesFromSplatData,
@@ -1463,6 +1464,81 @@ describe('Upgrade C: 3D terrain occlusion, FoundPose 2D-3D patch PnP, Render-and
     expect(arSceneSrc).toContain('this.unitsGroup.visible = showTable');
     expect(arSceneSrc).toContain('this.terrainGroup.visible = showTable');
     expect(arSceneSrc).toContain('this.guideGroup.visible = showTable');
+  });
+
+  it('recovers visual hull from binary masks when neural alphaMask is empty and exposes Rebuild + Site Data tab hooks', async () => {
+    const W = 120;
+    const H = 120;
+    const K = estimateCameraIntrinsics(W, H, 54);
+    const volume: ScanVolume = {
+      centerXM: 0,
+      centerYM: 0,
+      baseZM: 0,
+      radiusM: 0.044,
+      heightM: 0.08,
+    };
+
+    const sphereMaskViews: OrbitScanView[] = [];
+    const masks: Uint8Array[] = [];
+    for (let vi = 0; vi < 6; vi++) {
+      const az = (vi * Math.PI) / 3;
+      const dist = 0.22;
+      const eye: [number, number, number] = [Math.cos(az) * dist, Math.sin(az) * dist, 0.12];
+      const pose = makeLookAtPose(eye, [0, 0, 0.025]);
+      const mask = new Uint8Array(W * H);
+      const proj = projectBoardPoint(pose, K, [0, 0, 0.025]);
+      for (let py = 0; py < H; py++) {
+        for (let px = 0; px < W; px++) {
+          if (Math.hypot(px - proj.u, py - proj.v) <= 16) {
+            mask[py * W + px] = 1;
+          }
+        }
+      }
+      // Simulate neural portrait matting returning all zeros on a dark/metallic miniature
+      const alphaMask = new Float32Array(W * H);
+      sphereMaskViews.push({
+        azimuthDeg: vi * 60,
+        elevationDeg: 28,
+        width: W,
+        height: H,
+        rgba: new Uint8ClampedArray(W * H * 4),
+        mask,
+        alphaMask,
+        intrinsics: K,
+        pose,
+      });
+      masks.push(mask);
+    }
+
+    const projectors = buildFastViewProjectors(sphereMaskViews);
+    const nx = 24;
+    const ny = 24;
+    const nz = 24;
+    const grid = {
+      nx,
+      ny,
+      nz,
+      px: nx + 2,
+      py: ny + 2,
+      pz: nz + 2,
+      dx: (volume.radiusM * 2) / nx,
+      dy: (volume.radiusM * 2) / ny,
+      dz: volume.heightM / nz,
+      xStart: -volume.radiusM,
+      yStart: -volume.radiusM,
+      zStart: volume.baseZM,
+    };
+    const hull = computeVisualHullField(sphereMaskViews, projectors, masks, volume, grid, 0.78);
+    expect(hull.occupiedVoxels).toBeGreaterThanOrEqual(14);
+
+    // Ensure Site Data button switches tab panel with '.active' and failed scans include a Rebuild button + archiveId
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    expect(mainSrc).not.toContain("'tab-panel-active'");
+    expect(mainSrc).toContain("p.classList.toggle('active', p.id === 'tab-compute')");
+    expect(mainSrc).toContain("rebuildBtn.textContent = 'Rebuild'");
+    expect(mainSrc).toContain('handleScanFailureNotice');
   });
 });
 

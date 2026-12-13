@@ -616,6 +616,7 @@ export class NeuralForegroundMatting {
       const isFloat = outData instanceof Float32Array;
       const inv255 = isFloat ? 1 : 1 / 255;
 
+      let fgPixels = 0;
       for (let ry = 0; ry < roiH; ry++) {
         const sy = roi.y0 + ry;
         const ty = (ry * (outH - 1)) / Math.max(1, roiH - 1);
@@ -639,8 +640,16 @@ export class NeuralForegroundMatting {
           const a =
             (v00 * (1 - fx) + v10 * fx) * (1 - fy) +
             (v01 * (1 - fx) + v11 * fx) * fy;
-          fullAlpha[fullIdx] = Math.max(0, Math.min(1, a));
+          const clamped = Math.max(0, Math.min(1, a));
+          fullAlpha[fullIdx] = clamped;
+          if (clamped >= 0.35) fgPixels++;
         }
+      }
+      // Neural portrait mattes can predict near-zero foreground on dark/metallic miniatures;
+      // fall back to deterministic chroma/contrast matting if < 0.5% of the ROI was foreground.
+      const minExpectedFg = Math.max(24, Math.floor(roiW * roiH * 0.005));
+      if (fgPixels < minExpectedFg) {
+        return computeDeterministicAlphaMatte(view, volume, tagSpecs);
       }
       return fullAlpha;
     } catch {

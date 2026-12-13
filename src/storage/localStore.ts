@@ -57,7 +57,13 @@ function openDb(): Promise<IDBDatabase> {
         db.createObjectStore(STORE_SCAN_ARCHIVES);
       }
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        db.close();
+      };
+      resolve(db);
+    };
     req.onerror = () => reject(req.error ?? new Error('Failed to open IndexedDB'));
   });
 }

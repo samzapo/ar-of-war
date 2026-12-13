@@ -199,65 +199,84 @@ export function computeVisualHullField(
   const tmpProj = new Float64Array(3);
   const slice = px * py;
 
-  for (let iz = 0; iz < nz; iz++) {
-    const wz = zStart + (iz + 0.5) * dz;
-    const zOff = (iz + 1) * slice;
-    for (let iy = 0; iy < ny; iy++) {
-      const wy = yStart + (iy + 0.5) * dy;
-      const relY = wy - volume.centerYM;
-      const yOff = zOff + (iy + 1) * px;
-      for (let ix = 0; ix < nx; ix++) {
-        const wx = xStart + (ix + 0.5) * dx;
-        const relX = wx - volume.centerXM;
-        if (relX * relX + relY * relY > r2Lim) continue;
+  const runVisualHullPass = (useAlpha: boolean): {
+    occupiedVoxels: number;
+    effectiveThreshold: number;
+  } => {
+    rawField.fill(0);
+    for (let iz = 0; iz < nz; iz++) {
+      const wz = zStart + (iz + 0.5) * dz;
+      const zOff = (iz + 1) * slice;
+      for (let iy = 0; iy < ny; iy++) {
+        const wy = yStart + (iy + 0.5) * dy;
+        const relY = wy - volume.centerYM;
+        const yOff = zOff + (iy + 1) * px;
+        for (let ix = 0; ix < nx; ix++) {
+          const wx = xStart + (ix + 0.5) * dx;
+          const relX = wx - volume.centerXM;
+          if (relX * relX + relY * relY > r2Lim) continue;
 
-        let seen = 0;
-        let hitSum = 0;
-        let missSum = 0;
-        let aborted = false;
+          let seen = 0;
+          let hitSum = 0;
+          let missSum = 0;
+          let aborted = false;
 
-        for (let k = 0; k < views.length; k++) {
-          const p = projectors[k];
-          if (!projectFastInto(p, wx, wy, wz, tmpProj)) continue;
-          const u = Math.round(tmpProj[0]);
-          const vp = Math.round(tmpProj[1]);
-          if (u < 0 || u >= p.width || vp < 0 || vp >= p.height) continue;
+          for (let k = 0; k < views.length; k++) {
+            const p = projectors[k];
+            if (!projectFastInto(p, wx, wy, wz, tmpProj)) continue;
+            const u = Math.round(tmpProj[0]);
+            const vp = Math.round(tmpProj[1]);
+            if (u < 0 || u >= p.width || vp < 0 || vp >= p.height) continue;
 
-          seen++;
-          const mIdx = vp * p.width + u;
-          const aBuf = alphas[k];
-          const fgVal = aBuf ? aBuf[mIdx] : masks[k][mIdx] > 0 ? 1 : 0;
-          hitSum += fgVal;
-          missSum += 1 - fgVal;
+            seen++;
+            const mIdx = vp * p.width + u;
+            const aBuf = useAlpha ? alphas[k] : null;
+            const fgVal = aBuf ? aBuf[mIdx] : masks[k][mIdx] > 0 ? 1 : 0;
+            hitSum += fgVal;
+            missSum += 1 - fgVal;
 
-          // Early-exit: if total misses already guarantee score < minCandidateThresh even if all
-          // remaining views hit 1.0, skip evaluating remaining views for this air voxel.
-          if (missSum > maxAllowedMissTotal && seen >= minSeen) {
-            aborted = true;
-            break;
+            // Early-exit: if total misses already guarantee score < minCandidateThresh even if all
+            // remaining views hit 1.0, skip evaluating remaining views for this air voxel.
+            if (missSum > maxAllowedMissTotal && seen >= minSeen) {
+              aborted = true;
+              break;
+            }
           }
-        }
 
-        if (!aborted && seen >= minSeen) {
-          rawField[yOff + ix + 1] = hitSum / seen;
+          if (!aborted && seen >= minSeen) {
+            rawField[yOff + ix + 1] = hitSum / seen;
+          }
         }
       }
     }
-  }
 
-  let effectiveThreshold = consensusThreshold;
-  let occupiedVoxels = 0;
-  for (const candThresh of [consensusThreshold, Math.min(consensusThreshold, 0.78), 0.7]) {
-    field.fill(0);
-    for (let i = 0; i < total; i++) {
-      if (rawField[i] >= candThresh) field[i] = rawField[i];
+    let effectiveThreshold = consensusThreshold;
+    let occupiedVoxels = 0;
+    for (const candThresh of [consensusThreshold, Math.min(consensusThreshold, 0.78), 0.7]) {
+      field.fill(0);
+      for (let i = 0; i < total; i++) {
+        if (rawField[i] >= candThresh) field[i] = rawField[i];
+      }
+      occupiedVoxels = keepLargestConnectedComponent3DField(field, px, py, pz, candThresh);
+      effectiveThreshold = candThresh;
+      if (occupiedVoxels >= 14) break;
     }
-    occupiedVoxels = keepLargestConnectedComponent3DField(field, px, py, pz, candThresh);
-    effectiveThreshold = candThresh;
-    if (occupiedVoxels >= 14) break;
+    return { occupiedVoxels, effectiveThreshold };
+  };
+
+  const hasAnyAlpha = alphas.some((a) => a !== null);
+  let passResult = runVisualHullPass(hasAnyAlpha);
+  // If neural/soft alpha masks wiped out the miniature silhouette, fall back to binary parallax masks.
+  if (hasAnyAlpha && passResult.occupiedVoxels < 14) {
+    passResult = runVisualHullPass(false);
   }
 
-  return { rawField, field, occupiedVoxels, effectiveThreshold };
+  return {
+    rawField,
+    field,
+    occupiedVoxels: passResult.occupiedVoxels,
+    effectiveThreshold: passResult.effectiveThreshold,
+  };
 }
 
 function sampleMetricDepth(depthMap: Float32Array, width: number, height: number, u: number, v: number): number {

@@ -17,7 +17,7 @@ import {
   renameTerrainPiece,
   updateUnitAsset,
 } from './data/modelLibrary';
-import { DebugRuntimeMeta, DebugSessionRecorder } from './debug/debugRecorder';
+import { DebugRuntimeMeta, DebugSessionRecorder, ScanReconstructionDiagnostics } from './debug/debugRecorder';
 import { AppPowerLifecycle } from './device/powerManager';
 import {
   getEffectivePlayerId,
@@ -84,12 +84,14 @@ import {
   loadLocalSiteState,
   loadSavedTurnJson,
   loadScanArchive,
+  RetainedScanArchiveSummary,
   saveGlbBlob,
   saveLocalSiteState,
   saveScanArchive,
   saveTurnJson,
   sha256Hex,
   StoredGlbKind,
+  summarizeScanArchive,
 } from './storage/localStore';
 import {
   BoardCameraPose,
@@ -110,7 +112,6 @@ import {
   RemoteScanResult,
   RemoteScanViewPayload,
   RetainedScanArchive,
-  RetainedScanViewRecord,
   SiteState,
   SupportPlane,
   SweepKeyframe,
@@ -391,11 +392,19 @@ class ArOfWarApp {
   private selectedPieces: Array<{ kind: 'unit' | 'terrain'; id: string; siteId: string; label: string; assetId?: string }> = [];
   private activePlaceAssetId: string | null = null;
   private pointerDownPt: { x: number; y: number } | null = null;
-  private readonly failedScanNotices: Array<{ jobId: string; name: string; kind: ScanTargetKind; message: string; timestampMs: number }> = [];
+  private readonly failedScanNotices: Array<{
+    jobId: string;
+    name: string;
+    kind: ScanTargetKind;
+    message: string;
+    timestampMs: number;
+    archiveId?: string;
+  }> = [];
   private readonly scanJobKindById = new Map<string, ScanTargetKind>();
   private readonly preparingScanJobs = new Map<string, ScanQueueJobSummary & { stage?: string }>();
   private readonly knownGlbKinds = new Map<string, StoredGlbKind>();
   private readonly knownScanArchiveIds = new Set<string>();
+  private readonly retainedArchiveFallback = new Map<string, RetainedScanArchive>();
   private readonly scanJobArchiveIdById = new Map<string, string>();
   private readonly scanJobUpgradeTargetById = new Map<string, { kind: 'unit' | 'terrain'; id: string }>();
   private newBaseShape: CustomBaseConfig['shape'] = 'none';
@@ -508,25 +517,7 @@ class ArOfWarApp {
         this.renderModelLibrary();
       },
       onJobError: (jobId, name, message, diagnostics) => {
-        this.debugRecorder.recordScanError(jobId, message, diagnostics);
-        this.syncDebugUi();
-        const queuedKind = this.scanJobKindById.get(jobId) ?? this.preparingScanJobs.get(jobId)?.kind ?? 'mini';
-        this.scanJobKindById.delete(jobId);
-        this.scanJobArchiveIdById.delete(jobId);
-        this.scanJobUpgradeTargetById.delete(jobId);
-        this.preparingScanJobs.delete(jobId);
-        this.failedScanNotices.unshift({
-          jobId,
-          name,
-          kind: queuedKind,
-          message,
-          timestampMs: Date.now(),
-        });
-        if (this.failedScanNotices.length > 5) this.failedScanNotices.length = 5;
-        this.updateBuildQueueBadge();
-        this.renderModelLibrary();
-        this.log(`[Scan Error] "${name}": ${message}`);
-        this.toast(`Scan "${name}" failed: ${message}`, 5500);
+        this.handleScanFailureNotice(jobId, name, 'mini', message, diagnostics);
       },
     });
 
@@ -813,6 +804,9 @@ class ArOfWarApp {
         document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
         btn.classList.add('tab-active');
         document.getElementById(`tab-${target}`)?.classList.add('active');
+        if (target === 'compute') {
+          void this.renderStorageBrowser();
+        }
       });
     });
 
@@ -1222,7 +1216,7 @@ class ArOfWarApp {
         t.classList.toggle('tab-active', t.dataset.tab === 'compute');
       });
       document.querySelectorAll<HTMLElement>('.tab-panel').forEach((p) => {
-        p.classList.toggle('tab-panel-active', p.id === 'tab-compute');
+        p.classList.toggle('active', p.id === 'tab-compute');
       });
       void this.renderStorageBrowser();
       el<HTMLElement>('storage-browser-card').scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -3967,24 +3961,26 @@ class ArOfWarApp {
         detectedTags: v.detectedTags,
       }));
 
+      const archiveId = `rawscan-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const archive: RetainedScanArchive = {
+        archiveId,
+        kind: sess.kind,
+        name: rawName,
+        baseId,
+        baseRotationDeg,
+        usingCoaster: sess.usingCoaster,
+        volume: volumeCopy,
+        tagSpecs,
+        views: payloadViews,
+        capturedAtMs: Date.now(),
+        byteSize: estimateJsonBytes(payloadViews),
+        reconstructionMode: 'gaussian-splat',
+      };
+      this.scanJobArchiveIdById.set(jobId, archiveId);
+      this.retainedArchiveFallback.set(archiveId, archive);
+      this.knownScanArchiveIds.add(archiveId);
+
       if (el<HTMLInputElement>('chk-retain-scan-data').checked) {
-        const archiveId = `rawscan-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-        const retainedViews: RetainedScanViewRecord[] = payloadViews;
-        const archive: RetainedScanArchive = {
-          archiveId,
-          kind: sess.kind,
-          name: rawName,
-          baseId,
-          baseRotationDeg,
-          usingCoaster: sess.usingCoaster,
-          volume: volumeCopy,
-          tagSpecs,
-          views: retainedViews,
-          capturedAtMs: Date.now(),
-          byteSize: estimateJsonBytes(retainedViews),
-          reconstructionMode: 'gaussian-splat',
-        };
-        this.scanJobArchiveIdById.set(jobId, archiveId);
         void saveScanArchive(archive)
           .then(() => {
             this.knownScanArchiveIds.add(archiveId);
@@ -3993,6 +3989,7 @@ class ArOfWarApp {
           })
           .catch((err) => {
             this.log(`[Retain Scan Warning] Could not archive raw frames: ${err instanceof Error ? err.message : String(err)}`);
+            this.toast('Warning: IndexedDB scan archive write failed — keeping in memory for rebuild.', 4500);
           });
       }
 
@@ -4218,16 +4215,52 @@ class ArOfWarApp {
       });
       this.log(`Queued "${params.name}" (${preparedViews.length} views) to background 3D build worker.`);
     } catch (err) {
-      this.scanJobKindById.delete(params.jobId);
-      this.scanJobArchiveIdById.delete(params.jobId);
-      this.scanJobUpgradeTargetById.delete(params.jobId);
-      this.preparingScanJobs.delete(params.jobId);
-      this.updateBuildQueueBadge();
-      this.renderModelLibrary();
       const msg = err instanceof Error ? err.message : String(err);
-      this.log(`[Scan Error] "${params.name}" failed before queue: ${msg}`);
-      this.toast(`Scan "${params.name}" failed: ${msg}`, 5500);
+      this.handleScanFailureNotice(params.jobId, params.name, params.kind, msg);
     }
+  }
+
+  private handleScanFailureNotice(
+    jobId: string,
+    name: string,
+    fallbackKind: ScanTargetKind,
+    message: string,
+    diagnostics?: ScanReconstructionDiagnostics,
+  ): void {
+    this.debugRecorder.recordScanError(jobId, message, diagnostics);
+    this.syncDebugUi();
+    const queuedKind = this.scanJobKindById.get(jobId) ?? this.preparingScanJobs.get(jobId)?.kind ?? fallbackKind;
+    const archiveId = this.scanJobArchiveIdById.get(jobId);
+    this.scanJobKindById.delete(jobId);
+    this.scanJobArchiveIdById.delete(jobId);
+    this.scanJobUpgradeTargetById.delete(jobId);
+    this.preparingScanJobs.delete(jobId);
+
+    // Never discard raw scan frames when a build fails: ensure the archive is saved so it can be rebuilt later.
+    if (archiveId) {
+      const memArchive = this.retainedArchiveFallback.get(archiveId);
+      if (memArchive) {
+        this.knownScanArchiveIds.add(archiveId);
+        void saveScanArchive(memArchive).catch(() => {
+          // Keep memArchive in retainedArchiveFallback so Rebuild still works during this session.
+        });
+      }
+    }
+
+    this.failedScanNotices.unshift({
+      jobId,
+      name,
+      kind: queuedKind,
+      message,
+      timestampMs: Date.now(),
+      archiveId,
+    });
+    if (this.failedScanNotices.length > 5) this.failedScanNotices.length = 5;
+    this.updateBuildQueueBadge();
+    this.renderModelLibrary();
+    void this.renderStorageBrowser();
+    this.log(`[Scan Error] "${name}": ${message}`);
+    this.toast(`Scan "${name}" failed: ${message}`, 5500);
   }
 
   private handleScanQueueChanged(_pending: number, _activeName: string | null): void {
@@ -4281,8 +4314,12 @@ class ArOfWarApp {
     const upgradeTarget = this.scanJobUpgradeTargetById.get(result.jobId);
     try {
       this.scanJobKindById.delete(result.jobId);
-      const failIdx = this.failedScanNotices.findIndex((f) => f.jobId === result.jobId);
-      if (failIdx >= 0) this.failedScanNotices.splice(failIdx, 1);
+      for (let i = this.failedScanNotices.length - 1; i >= 0; i--) {
+        const f = this.failedScanNotices[i];
+        if (f.jobId === result.jobId || (archiveId && f.archiveId === archiveId)) {
+          this.failedScanNotices.splice(i, 1);
+        }
+      }
 
       // Capture worker mesh stats, GLB binary, calibrated poses, and lossless RLE masks when debugging!
       if (this.debugRecorder.enabled || result.diagnostics) {
@@ -5248,7 +5285,14 @@ class ArOfWarApp {
 
     const appendFailedCard = (
       listEl: HTMLUListElement,
-      failure: { jobId: string; name: string; kind: ScanTargetKind; message: string; timestampMs: number },
+      failure: {
+        jobId: string;
+        name: string;
+        kind: ScanTargetKind;
+        message: string;
+        timestampMs: number;
+        archiveId?: string;
+      },
     ): void => {
       const li = document.createElement('li');
       li.className = 'model-item model-item-error';
@@ -5259,10 +5303,30 @@ class ArOfWarApp {
 
       const meta = document.createElement('div');
       meta.className = 'model-item-meta';
-      meta.textContent = failure.message;
+      const hasArchive = Boolean(
+        failure.archiveId &&
+        (this.knownScanArchiveIds.has(failure.archiveId) || this.retainedArchiveFallback.has(failure.archiveId)),
+      );
+      meta.textContent = hasArchive
+        ? `${failure.message} (Raw scan retained — toggle Debug on and click Rebuild anytime to capture a log.)`
+        : failure.message;
 
       const actions = document.createElement('div');
       actions.className = 'model-item-actions';
+
+      if (hasArchive && failure.archiveId) {
+        const archiveId = failure.archiveId;
+        const rebuildBtn = document.createElement('button');
+        rebuildBtn.className = 'btn btn-ok';
+        rebuildBtn.textContent = 'Rebuild';
+        rebuildBtn.addEventListener('click', () => {
+          rebuildBtn.disabled = true;
+          rebuildBtn.textContent = 'Rebuilding...';
+          void this.upgradeScanArchiveById(archiveId);
+        });
+        actions.appendChild(rebuildBtn);
+      }
+
       const dismissBtn = document.createElement('button');
       dismissBtn.className = 'btn btn-secondary';
       dismissBtn.textContent = 'Dismiss';
@@ -5610,11 +5674,38 @@ class ArOfWarApp {
     await this.upgradeScanArchiveById(archiveId, { kind, id: targetId });
   }
 
+  private async loadRetainedArchiveWithFallback(archiveId: string): Promise<RetainedScanArchive | null> {
+    try {
+      const fromDb = await loadScanArchive(archiveId);
+      if (fromDb) return fromDb;
+    } catch {
+      // Fall back to in-memory copy when IndexedDB read fails or is blocked.
+    }
+    return this.retainedArchiveFallback.get(archiveId) ?? null;
+  }
+
+  private async getMergedScanArchiveSummaries(): Promise<RetainedScanArchiveSummary[]> {
+    let dbSummaries: RetainedScanArchiveSummary[] = [];
+    try {
+      dbSummaries = await listScanArchiveSummaries();
+    } catch {
+      dbSummaries = [];
+    }
+    const seen = new Set(dbSummaries.map((s) => s.archiveId));
+    const merged = [...dbSummaries];
+    for (const arch of this.retainedArchiveFallback.values()) {
+      if (seen.has(arch.archiveId)) continue;
+      merged.push(summarizeScanArchive(arch));
+    }
+    merged.sort((a, b) => b.capturedAtMs - a.capturedAtMs);
+    return merged;
+  }
+
   private async upgradeScanArchiveById(
     archiveId: string,
     explicitTarget?: { kind: 'unit' | 'terrain'; id: string },
   ): Promise<void> {
-    const archive = await loadScanArchive(archiveId);
+    const archive = await this.loadRetainedArchiveWithFallback(archiveId);
     if (!archive || archive.views.length < 3) {
       this.toast('Retained raw scan archive not found or has fewer than 3 views.');
       return;
@@ -5675,6 +5766,23 @@ class ArOfWarApp {
       });
     }
 
+    // Record raw views into Debug Session when rebuilding with Debug enabled so the user can
+    // inspect failures without having to re-capture the physical miniature orbit.
+    if (this.debugRecorder.enabled) {
+      this.debugRecorder.recordScanQueued({
+        jobId,
+        kind: archive.kind,
+        name: archive.name,
+        baseId: archive.baseId,
+        baseRotationDeg: archive.baseRotationDeg,
+        usingCoaster: archive.usingCoaster,
+        volume: archive.volume,
+        tagSpecs: archive.tagSpecs,
+        views,
+      });
+      this.syncDebugUi();
+    }
+
     if (peer) {
       void this.offloadOrbitScanToPeer({
         jobId,
@@ -5708,7 +5816,7 @@ class ArOfWarApp {
   }
 
   private async upgradeAllRetainedScans(): Promise<void> {
-    const summaries = await listScanArchiveSummaries();
+    const summaries = await this.getMergedScanArchiveSummaries();
     if (summaries.length === 0) {
       this.toast('No retained raw scan archives stored.');
       return;
@@ -5757,6 +5865,7 @@ class ArOfWarApp {
 
   private async deleteAllRetainedScanArchives(): Promise<void> {
     await clearAllScanArchives();
+    this.retainedArchiveFallback.clear();
     this.knownScanArchiveIds.clear();
     for (const a of this.localState.assets) {
       if (a.scanArchiveId) a.scanArchiveId = undefined;
@@ -5779,7 +5888,7 @@ class ArOfWarApp {
     const [siteEntries, blobSummaries, archiveSummaries, prefEntries] = await Promise.all([
       listSiteStateEntries(),
       listGlbBlobSummaries(),
-      listScanArchiveSummaries(),
+      this.getMergedScanArchiveSummaries(),
       Promise.resolve(listLocalPrefEntries()),
     ]);
 
@@ -5868,7 +5977,7 @@ class ArOfWarApp {
         expBtn.textContent = 'Export JSON';
         expBtn.addEventListener('click', () => {
           void (async () => {
-            const full = await loadScanArchive(arch.archiveId);
+            const full = await this.loadRetainedArchiveWithFallback(arch.archiveId);
             if (!full) return;
             const blob = new Blob([JSON.stringify(full)], { type: 'application/json' });
             const url = URL.createObjectURL(blob);
@@ -5886,6 +5995,7 @@ class ArOfWarApp {
         delBtn.addEventListener('click', () => {
           void (async () => {
             await deleteScanArchive(arch.archiveId);
+            this.retainedArchiveFallback.delete(arch.archiveId);
             this.knownScanArchiveIds.delete(arch.archiveId);
             for (const a of this.localState.assets) {
               if (a.scanArchiveId === arch.archiveId) a.scanArchiveId = undefined;

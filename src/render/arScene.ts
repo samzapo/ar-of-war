@@ -7,6 +7,7 @@ import {
   ColorSignature,
   PlacedUnit,
   SiteState,
+  TerrainPiece,
 } from '../types/game';
 import { ScanVolume } from '../scan/orbitScanner';
 import type { HoldSweepPrompt, SyncFocusTarget } from '../pose/syncSweep';
@@ -28,6 +29,292 @@ export interface PickedBoardPiece {
   kind: 'unit' | 'terrain';
   id: string;
   siteId: string;
+}
+
+export interface RenderedAssetTemplateView {
+  elevationDeg: number;
+  yawRad: number;
+  canvas: HTMLCanvasElement;
+  /** Exact foreground mask (1 = model/base pixel, 0 = background), length = sizePx * sizePx. */
+  alphaMask: Float32Array;
+  /** Camera-space Z depth in meters (0 for background pixels), length = sizePx * sizePx. */
+  depthM: Float32Array;
+  /** Unit-local 3D coordinates (X, Y, Z) in meters packed as [x, y, z, ...], length = sizePx * sizePx * 3. */
+  xyzLocalM: Float32Array;
+  /** Exact pinhole camera intrinsics used for this rendered view. */
+  intrinsics: CameraIntrinsics;
+  /** Exact OpenCV pose (unit-local Z-up frame -> camera frame) used for this rendered view. */
+  pose: BoardCameraPose;
+}
+
+export interface TerrainRenderViewInput {
+  width: number;
+  height: number;
+  pose: BoardCameraPose;
+  intrinsics: CameraIntrinsics;
+}
+
+export interface RenderedTerrainView {
+  width: number;
+  height: number;
+  /** Metric camera-space Z depth in meters (`Infinity` where no static terrain is present). */
+  terrainDepthM: Float32Array;
+  /** Binary mask (1 = static terrain pixel, 0 = open mat / sky). */
+  terrainMask: Uint8Array;
+  /** Rendered RGBA pixels of static terrain (alpha = 0 where no static terrain is present). */
+  terrainRgb: Uint8ClampedArray;
+}
+
+/**
+ * Applies an OpenCV rigid pose (p_cam = R * p_world + t) and pinhole intrinsics K
+ * onto a Three.js PerspectiveCamera (+X right, +Y up, -Z forward).
+ */
+export function applyOpenCvPoseToThreeCamera(
+  camera: THREE.PerspectiveCamera,
+  pose: BoardCameraPose,
+  intrinsics: CameraIntrinsics,
+  near = 0.02,
+  far = 15.0,
+): void {
+  const { R, t } = pose;
+  // Camera center in world/board coordinates: C = -R^T * t
+  const cx = -(R[0] * t[0] + R[3] * t[1] + R[6] * t[2]);
+  const cy = -(R[1] * t[0] + R[4] * t[1] + R[7] * t[2]);
+  const cz = -(R[2] * t[0] + R[5] * t[1] + R[8] * t[2]);
+
+  // R_cam_world = R^T * diag(1, -1, -1)
+  const camWorld = new THREE.Matrix4().set(
+    R[0], -R[3], -R[6], cx,
+    R[1], -R[4], -R[7], cy,
+    R[2], -R[5], -R[8], cz,
+    0, 0, 0, 1,
+  );
+  camera.matrix.copy(camWorld);
+  camera.matrixWorld.copy(camWorld);
+  camera.matrixWorldInverse.copy(camWorld).invert();
+
+  // Exact OpenGL pinhole projection matrix from intrinsics K.
+  const { fx, fy, cx: px, cy: py, width, height } = intrinsics;
+  const p00 = (2 * fx) / width;
+  const p11 = (2 * fy) / height;
+  const p02 = 1 - (2 * px) / width;
+  const p12 = (2 * py) / height - 1;
+  const p22 = -(far + near) / (far - near);
+  const p23 = (-2 * far * near) / (far - near);
+
+  camera.projectionMatrix.set(
+    p00, 0, p02, 0,
+    0, p11, p12, 0,
+    0, 0, p22, p23,
+    0, 0, -1, 0,
+  );
+  camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+}
+
+/**
+ * Extracts OpenCV camera extrinsics `(R, t)` (where `p_cam = R * p_world + t`)
+ * from a Three.js camera's `matrixWorld`.
+ */
+export function computeOpenCvExtrinsicsFromMatrixWorld(
+  matrixWorld: THREE.Matrix4,
+): { R: number[]; t: [number, number, number] } {
+  const m = matrixWorld.elements;
+  // Column 0 (+X right), negated Column 1 (+Y down), negated Column 2 (+Z forward).
+  const R = [
+    m[0], m[1], m[2],
+    -m[4], -m[5], -m[6],
+    -m[8], -m[9], -m[10],
+  ];
+  const cx = m[12];
+  const cy = m[13];
+  const cz = m[14];
+  const t: [number, number, number] = [
+    -(R[0] * cx + R[1] * cy + R[2] * cz),
+    -(R[3] * cx + R[4] * cy + R[5] * cz),
+    -(R[6] * cx + R[7] * cy + R[8] * cz),
+  ];
+  return { R, t };
+}
+
+/** Computes exact pinhole CameraIntrinsics matching a Three.js PerspectiveCamera vertical FOV. */
+export function computePinholeIntrinsics(fovDeg: number, width: number, height: number): CameraIntrinsics {
+  const fovRad = (fovDeg * Math.PI) / 180;
+  const fy = (height * 0.5) / Math.tan(fovRad * 0.5);
+  return {
+    fx: fy,
+    fy,
+    cx: width * 0.5,
+    cy: height * 0.5,
+    width,
+    height,
+  };
+}
+
+/**
+ * Unpacks bottom-up WebGL RGBA8 pixels produced by `createLinearDepthMaterial(maxDepthM)`
+ * into top-down image-order `alphaMask` and metric `depthM`.
+ */
+export function unpackDepthRenderTargetPixels(
+  rgbaPixels: Uint8Array,
+  width: number,
+  height: number,
+  maxDepthM: number,
+  backgroundDepthM = 0,
+): { alphaMask: Float32Array; depthM: Float32Array } {
+  const total = width * height;
+  const alphaMask = new Float32Array(total);
+  const depthM = new Float32Array(total);
+  for (let y = 0; y < height; y++) {
+    const srcRow = (height - 1 - y) * width;
+    const dstRow = y * width;
+    for (let x = 0; x < width; x++) {
+      const sOff = (srcRow + x) * 4;
+      const dIdx = dstRow + x;
+      const alpha = rgbaPixels[sOff + 3];
+      if (alpha > 127) {
+        const packed = rgbaPixels[sOff] * 256 + rgbaPixels[sOff + 1];
+        alphaMask[dIdx] = 1;
+        depthM[dIdx] = (packed / 65535) * maxDepthM;
+      } else {
+        alphaMask[dIdx] = 0;
+        depthM[dIdx] = backgroundDepthM;
+      }
+    }
+  }
+  return { alphaMask, depthM };
+}
+
+/**
+ * Flips bottom-up WebGL RGBA8 pixels into top-down image-order `Uint8ClampedArray`.
+ */
+export function flipWebGlRgbaRows(rgbaPixels: Uint8Array, width: number, height: number): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(width * height * 4);
+  const rowBytes = width * 4;
+  for (let y = 0; y < height; y++) {
+    const srcStart = (height - 1 - y) * rowBytes;
+    const dstStart = y * rowBytes;
+    out.set(rgbaPixels.subarray(srcStart, srcStart + rowBytes), dstStart);
+  }
+  return out;
+}
+
+/**
+ * Unprojects per-pixel metric depth `depthM` into world/unit-local 3D coordinates `(X, Y, Z)`
+ * using camera intrinsics `K` and OpenCV pose `(R, t)` (`p_cam = R * p_world + t`).
+ */
+export function unpackDepthBufferToXyz(
+  depthM: Float32Array,
+  alphaMask: Float32Array,
+  width: number,
+  height: number,
+  intrinsics: CameraIntrinsics,
+  pose: BoardCameraPose,
+): Float32Array {
+  const xyz = new Float32Array(width * height * 3);
+  const { fx, fy, cx, cy } = intrinsics;
+  const { R, t } = pose;
+  for (let y = 0; y < height; y++) {
+    const py = y + 0.5;
+    for (let x = 0; x < width; x++) {
+      const idx = y * width + x;
+      if (alphaMask[idx] <= 0.5) continue;
+      const zCam = depthM[idx];
+      if (!Number.isFinite(zCam) || zCam <= 0) continue;
+      const xCam = ((x + 0.5 - cx) / fx) * zCam;
+      const yCam = ((py - cy) / fy) * zCam;
+      const dx = xCam - t[0];
+      const dy = yCam - t[1];
+      const dz = zCam - t[2];
+      // p_world = R^T * (p_cam - t)
+      const outIdx = idx * 3;
+      xyz[outIdx] = R[0] * dx + R[3] * dy + R[6] * dz;
+      xyz[outIdx + 1] = R[1] * dx + R[4] * dy + R[7] * dz;
+      xyz[outIdx + 2] = R[2] * dx + R[5] * dy + R[8] * dz;
+    }
+  }
+  return xyz;
+}
+
+/**
+ * Aggregates per-pixel 3D coordinates into a coarse `gridSize x gridSize` patch grid
+ * (e.g. `16x16` matching DINOv2-ViT-S/14 spatial tokens) for FoundPose 2D-3D matching.
+ */
+export function samplePatch3dCentroids(
+  xyzLocalM: Float32Array,
+  alphaMask: Float32Array,
+  width: number,
+  height: number,
+  gridSize = 16,
+): { patchPoints: number[]; patchForegroundFrac: number[] } {
+  const patchCount = gridSize * gridSize;
+  const patchPoints = new Array<number>(patchCount * 3).fill(0);
+  const patchForegroundFrac = new Array<number>(patchCount).fill(0);
+
+  for (let gy = 0; gy < gridSize; gy++) {
+    const y0 = Math.floor((gy * height) / gridSize);
+    const y1 = Math.max(y0 + 1, Math.floor(((gy + 1) * height) / gridSize));
+    for (let gx = 0; gx < gridSize; gx++) {
+      const x0 = Math.floor((gx * width) / gridSize);
+      const x1 = Math.max(x0 + 1, Math.floor(((gx + 1) * width) / gridSize));
+      let sumX = 0;
+      let sumY = 0;
+      let sumZ = 0;
+      let fgCount = 0;
+      let totalCount = 0;
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const idx = y * width + x;
+          totalCount++;
+          if (alphaMask[idx] > 0.5) {
+            const o = idx * 3;
+            sumX += xyzLocalM[o];
+            sumY += xyzLocalM[o + 1];
+            sumZ += xyzLocalM[o + 2];
+            fgCount++;
+          }
+        }
+      }
+      const pIdx = gy * gridSize + gx;
+      patchForegroundFrac[pIdx] = totalCount > 0 ? fgCount / totalCount : 0;
+      if (fgCount > 0) {
+        patchPoints[pIdx * 3] = sumX / fgCount;
+        patchPoints[pIdx * 3 + 1] = sumY / fgCount;
+        patchPoints[pIdx * 3 + 2] = sumZ / fgCount;
+      }
+    }
+  }
+  return { patchPoints, patchForegroundFrac };
+}
+
+function createLinearDepthMaterial(maxDepthM: number): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uMaxDepthM: { value: maxDepthM },
+    },
+    vertexShader: `
+      varying float vViewDepth;
+      void main() {
+        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+        vViewDepth = -mvPosition.z;
+        gl_Position = projectionMatrix * mvPosition;
+      }
+    `,
+    fragmentShader: `
+      precision highp float;
+      uniform float uMaxDepthM;
+      varying float vViewDepth;
+      void main() {
+        float d = clamp(vViewDepth / uMaxDepthM, 0.0, 1.0);
+        float scaled = floor(d * 65535.0 + 0.5);
+        float r = floor(scaled / 256.0);
+        float g = scaled - r * 256.0;
+        gl_FragColor = vec4(r / 255.0, g / 255.0, 0.0, 1.0);
+      }
+    `,
+    side: THREE.DoubleSide,
+    depthTest: true,
+    depthWrite: true,
+  });
 }
 
 export class ArTabletopRenderer {
@@ -279,44 +566,7 @@ export class ArTabletopRenderer {
     this.activePose = pose;
     this.activeIntrinsics = intrinsics;
     if (!pose || !intrinsics) return;
-
-    const { R, t } = pose;
-    // Camera center in board coordinates: C = -R^T * t
-    const cx = -(R[0] * t[0] + R[3] * t[1] + R[6] * t[2]);
-    const cy = -(R[1] * t[0] + R[4] * t[1] + R[7] * t[2]);
-    const cz = -(R[2] * t[0] + R[5] * t[1] + R[8] * t[2]);
-
-    // R_cam_world = R^T * diag(1, -1, -1)
-    // Columns of R^T are rows of R:
-    //   col0 = [R0, R1, R2], col1 = [-R3, -R4, -R5], col2 = [-R6, -R7, -R8]
-    const camWorld = new THREE.Matrix4().set(
-      R[0], -R[3], -R[6], cx,
-      R[1], -R[4], -R[7], cy,
-      R[2], -R[5], -R[8], cz,
-      0, 0, 0, 1,
-    );
-    this.arCamera.matrix.copy(camWorld);
-    this.arCamera.matrixWorld.copy(camWorld);
-    this.arCamera.matrixWorldInverse.copy(camWorld).invert();
-
-    // Exact OpenGL pinhole projection matrix from intrinsics K.
-    const near = 0.02;
-    const far = 15.0;
-    const { fx, fy, cx: px, cy: py, width, height } = intrinsics;
-    const p00 = (2 * fx) / width;
-    const p11 = (2 * fy) / height;
-    const p02 = 1 - (2 * px) / width;
-    const p12 = (2 * py) / height - 1;
-    const p22 = -(far + near) / (far - near);
-    const p23 = (-2 * far * near) / (far - near);
-
-    this.arCamera.projectionMatrix.set(
-      p00, 0, p02, 0,
-      0, p11, p12, 0,
-      0, 0, p22, p23,
-      0, 0, -1, 0,
-    );
-    this.arCamera.projectionMatrixInverse.copy(this.arCamera.projectionMatrix).invert();
+    applyOpenCvPoseToThreeCamera(this.arCamera, pose, intrinsics, 0.02, 15.0);
   }
 
   /**
@@ -551,16 +801,19 @@ export class ArTabletopRenderer {
   }
 
   /**
-   * Renders offscreen canonical RGBA snapshots of a unit (for DINOv2-ViT-S multi-view template indexing).
+   * Renders offscreen canonical RGBA snapshots of a unit on `#111418` background alongside
+   * exact foreground alpha mask, metric Z-buffer depth, and unit-local 3D XYZ coordinates
+   * (for FoundPose patch-level 2D-3D pose estimation & DINOv2 template indexing).
    */
   renderAssetTemplateViews(
     unitPreview: PlacedUnit,
     elevationsDeg: number[],
     yawSteps: number,
     sizePx = 160,
-  ): { elevationDeg: number; yawRad: number; canvas: HTMLCanvasElement }[] {
+  ): RenderedAssetTemplateView[] {
     const tmpScene = new THREE.Scene();
-    tmpScene.background = new THREE.Color(0x111418);
+    const bgColor = new THREE.Color(0x111418);
+    tmpScene.background = bgColor;
     tmpScene.add(new THREE.HemisphereLight(0xffffff, 0x22262e, 1.1));
     const dl = new THREE.DirectionalLight(0xffffff, 1.1);
     dl.position.set(0.3, -0.3, 0.5);
@@ -576,39 +829,262 @@ export class ArTabletopRenderer {
     );
     tmpScene.add(unitObj);
 
-    const cam = new THREE.PerspectiveCamera(35, 1, 0.005, 5);
+    // Track helper lines so they don't pollute solid foreground silhouette / depth masks.
+    const helperLines: THREE.Object3D[] = [];
+    unitObj.traverse((obj) => {
+      if ((obj as THREE.Line).isLine) helperLines.push(obj);
+    });
+
+    const fovDeg = 35;
+    const cam = new THREE.PerspectiveCamera(fovDeg, 1, 0.005, 5);
     cam.up.set(0, 0, 1);
 
     const offRenderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
     offRenderer.setSize(sizePx, sizePx);
 
-    const radius = Math.max(unitPreview.heightM, 0.04) * 2.4;
+    const maxDepthM = 2.5;
+    const depthMat = createLinearDepthMaterial(maxDepthM);
+    const depthTarget = new THREE.WebGLRenderTarget(sizePx, sizePx, {
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+      format: THREE.RGBAFormat,
+      type: THREE.UnsignedByteType,
+      depthBuffer: true,
+    });
+    const rawDepthPixels = new Uint8Array(sizePx * sizePx * 4);
+    const intrinsics = computePinholeIntrinsics(fovDeg, sizePx, sizePx);
+
+    const maxSpanM = Math.max(
+      unitPreview.heightM,
+      unitPreview.footprintWidthM ?? 0,
+      unitPreview.footprintDepthM ?? 0,
+      0.04,
+    );
+    const radius = maxSpanM * 2.4;
     const targetZ = unitPreview.heightM * 0.45;
-    const views: { elevationDeg: number; yawRad: number; canvas: HTMLCanvasElement }[] = [];
+    const views: RenderedAssetTemplateView[] = [];
 
-    for (const elevDeg of elevationsDeg) {
-      const elev = (elevDeg * Math.PI) / 180;
-      for (let k = 0; k < yawSteps; k++) {
-        const yawRad = (2 * Math.PI * k) / yawSteps;
-        cam.position.set(
-          Math.cos(yawRad) * Math.cos(elev) * radius,
-          Math.sin(yawRad) * Math.cos(elev) * radius,
-          targetZ + Math.sin(elev) * radius,
-        );
-        cam.lookAt(0, 0, targetZ);
-        offRenderer.render(tmpScene, cam);
+    try {
+      for (const elevDeg of elevationsDeg) {
+        const elev = (elevDeg * Math.PI) / 180;
+        for (let k = 0; k < yawSteps; k++) {
+          const yawRad = (2 * Math.PI * k) / yawSteps;
+          cam.position.set(
+            Math.cos(yawRad) * Math.cos(elev) * radius,
+            Math.sin(yawRad) * Math.cos(elev) * radius,
+            targetZ + Math.sin(elev) * radius,
+          );
+          cam.lookAt(0, 0, targetZ);
+          cam.updateMatrixWorld(true);
 
-        const copy = document.createElement('canvas');
-        copy.width = sizePx;
-        copy.height = sizePx;
-        const ctx = copy.getContext('2d');
-        ctx?.drawImage(offRenderer.domElement, 0, 0);
-        views.push({ elevationDeg: elevDeg, yawRad, canvas: copy });
+          // 1. Canonical RGB render on #111418 background.
+          tmpScene.background = bgColor;
+          tmpScene.overrideMaterial = null;
+          for (const line of helperLines) line.visible = true;
+          offRenderer.setRenderTarget(null);
+          offRenderer.setClearColor(0x111418, 1);
+          offRenderer.render(tmpScene, cam);
+
+          const copy = document.createElement('canvas');
+          copy.width = sizePx;
+          copy.height = sizePx;
+          const ctx = copy.getContext('2d');
+          ctx?.drawImage(offRenderer.domElement, 0, 0);
+
+          // 2. Exact foreground mask + metric linear Z-buffer pass.
+          tmpScene.background = null;
+          tmpScene.overrideMaterial = depthMat;
+          for (const line of helperLines) line.visible = false;
+          offRenderer.setRenderTarget(depthTarget);
+          offRenderer.setClearColor(0x000000, 0);
+          offRenderer.clear(true, true, false);
+          offRenderer.render(tmpScene, cam);
+          offRenderer.readRenderTargetPixels(depthTarget, 0, 0, sizePx, sizePx, rawDepthPixels);
+          offRenderer.setRenderTarget(null);
+
+          const { R, t } = computeOpenCvExtrinsicsFromMatrixWorld(cam.matrixWorld);
+          const pose: BoardCameraPose = {
+            R,
+            t,
+            reprojErrorPx: 0,
+            visibleTagIds: [],
+            timestampMs: 0,
+          };
+          const { alphaMask, depthM } = unpackDepthRenderTargetPixels(
+            rawDepthPixels,
+            sizePx,
+            sizePx,
+            maxDepthM,
+            0,
+          );
+          const xyzLocalM = unpackDepthBufferToXyz(
+            depthM,
+            alphaMask,
+            sizePx,
+            sizePx,
+            intrinsics,
+            pose,
+          );
+
+          views.push({
+            elevationDeg: elevDeg,
+            yawRad,
+            canvas: copy,
+            alphaMask,
+            depthM,
+            xyzLocalM,
+            intrinsics: { ...intrinsics },
+            pose,
+          });
+        }
       }
+    } finally {
+      tmpScene.overrideMaterial = null;
+      for (const line of helperLines) line.visible = true;
+      depthTarget.dispose();
+      depthMat.dispose();
+      offRenderer.dispose();
     }
 
-    offRenderer.dispose();
     return views;
+  }
+
+  /**
+   * Renders the local site's static `TerrainPiece`s into a sequence of calibrated sweep
+   * camera views `(pose, intrinsics)` producing metric `Float32Array` Z-buffer depth maps
+   * (`Infinity` on open mat/sky) and expected RGBA renders (alpha = 0 where no static terrain exists).
+   */
+  renderTerrainDepthAndRgbViews(
+    views: TerrainRenderViewInput[],
+    siteIdOrOptions?: string | { siteId?: string; terrainPieces?: TerrainPiece[]; siteColorHex?: string },
+  ): RenderedTerrainView[] {
+    if (views.length === 0) return [];
+    const opts = typeof siteIdOrOptions === 'string' ? { siteId: siteIdOrOptions } : (siteIdOrOptions ?? {});
+    const targetSiteId = opts.siteId ?? this.localSiteId;
+    const site = this.latestSites.find((s) => s.siteId === targetSiteId);
+    const pieces = opts.terrainPieces ?? site?.terrain ?? [];
+    const siteColorHex = opts.siteColorHex ?? site?.colorHex ?? '#64748b';
+
+    if (pieces.length === 0) {
+      return views.map((v) => {
+        const total = v.width * v.height;
+        const terrainDepthM = new Float32Array(total);
+        terrainDepthM.fill(Number.POSITIVE_INFINITY);
+        return {
+          width: v.width,
+          height: v.height,
+          terrainDepthM,
+          terrainMask: new Uint8Array(total),
+          terrainRgb: new Uint8ClampedArray(total * 4),
+        };
+      });
+    }
+
+    const tmpScene = new THREE.Scene();
+    const hemi = new THREE.HemisphereLight(0xeef5ff, 0x262c38, 0.95);
+    hemi.position.set(0, 0, 3);
+    tmpScene.add(hemi);
+    const dl = new THREE.DirectionalLight(0xfff6e5, 1.35);
+    dl.position.set(1.2, -0.8, 2.4);
+    tmpScene.add(dl);
+
+    for (const piece of pieces) {
+      const glb = piece.glbHash ? this.glbCache.get(piece.glbHash) : null;
+      tmpScene.add(createTerrainObject(piece, siteColorHex, 'solid', glb));
+    }
+
+    const cam = new THREE.PerspectiveCamera(60, 1, 0.02, 15.0);
+    cam.matrixAutoUpdate = false;
+
+    const maxDepthM = 8.0;
+    const depthMat = createLinearDepthMaterial(maxDepthM);
+    const offRenderer = new THREE.WebGLRenderer({ antialias: false, alpha: true, preserveDrawingBuffer: false });
+
+    let curW = 0;
+    let curH = 0;
+    let rgbTarget: THREE.WebGLRenderTarget | null = null;
+    let depthTarget: THREE.WebGLRenderTarget | null = null;
+    const results: RenderedTerrainView[] = [];
+
+    try {
+      for (const v of views) {
+        const w = Math.max(1, Math.round(v.width));
+        const h = Math.max(1, Math.round(v.height));
+        if (w !== curW || h !== curH || !rgbTarget || !depthTarget) {
+          rgbTarget?.dispose();
+          depthTarget?.dispose();
+          offRenderer.setSize(w, h);
+          rgbTarget = new THREE.WebGLRenderTarget(w, h, {
+            minFilter: THREE.LinearFilter,
+            magFilter: THREE.LinearFilter,
+            format: THREE.RGBAFormat,
+            type: THREE.UnsignedByteType,
+            depthBuffer: true,
+          });
+          depthTarget = new THREE.WebGLRenderTarget(w, h, {
+            minFilter: THREE.NearestFilter,
+            magFilter: THREE.NearestFilter,
+            format: THREE.RGBAFormat,
+            type: THREE.UnsignedByteType,
+            depthBuffer: true,
+          });
+          curW = w;
+          curH = h;
+        }
+
+        applyOpenCvPoseToThreeCamera(cam, v.pose, v.intrinsics, 0.02, 15.0);
+
+        const rawRgb = new Uint8Array(w * h * 4);
+        const rawDepth = new Uint8Array(w * h * 4);
+
+        // 1. Expected RGB of static terrain (alpha = 0 on mat/background).
+        tmpScene.overrideMaterial = null;
+        offRenderer.setRenderTarget(rgbTarget);
+        offRenderer.setClearColor(0x000000, 0);
+        offRenderer.clear(true, true, false);
+        offRenderer.render(tmpScene, cam);
+        offRenderer.readRenderTargetPixels(rgbTarget, 0, 0, w, h, rawRgb);
+
+        // 2. Metric Z-buffer depth map (`Infinity` where alpha == 0).
+        tmpScene.overrideMaterial = depthMat;
+        offRenderer.setRenderTarget(depthTarget);
+        offRenderer.setClearColor(0x000000, 0);
+        offRenderer.clear(true, true, false);
+        offRenderer.render(tmpScene, cam);
+        offRenderer.readRenderTargetPixels(depthTarget, 0, 0, w, h, rawDepth);
+
+        offRenderer.setRenderTarget(null);
+
+        const terrainRgb = flipWebGlRgbaRows(rawRgb, w, h);
+        const { alphaMask, depthM } = unpackDepthRenderTargetPixels(
+          rawDepth,
+          w,
+          h,
+          maxDepthM,
+          Number.POSITIVE_INFINITY,
+        );
+        const terrainMask = new Uint8Array(w * h);
+        for (let i = 0; i < alphaMask.length; i++) {
+          terrainMask[i] = alphaMask[i] > 0.5 ? 1 : 0;
+        }
+
+        results.push({
+          width: w,
+          height: h,
+          terrainDepthM: depthM,
+          terrainMask,
+          terrainRgb,
+        });
+      }
+    } finally {
+      tmpScene.overrideMaterial = null;
+      rgbTarget?.dispose();
+      depthTarget?.dispose();
+      depthMat.dispose();
+      offRenderer.dispose();
+    }
+
+    return results;
   }
 
   resize(width?: number, height?: number): void {

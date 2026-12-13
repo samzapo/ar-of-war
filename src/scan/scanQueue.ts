@@ -2,6 +2,7 @@ import type { ScanReconstructionDiagnostics } from '../debug/debugRecorder';
 import { BoardTagSpec, PendingScanInfo } from '../types/game';
 import {
   OrbitScanError,
+  OrbitScanOptions,
   OrbitScanView,
   runOrbitScanReconstruction,
   ScanTargetKind,
@@ -21,6 +22,10 @@ export interface QueuedScanJob {
   tagSpecs: BoardTagSpec[];
   views: OrbitScanView[];
   collectDiagnostics?: boolean;
+  options?: Pick<
+    OrbitScanOptions,
+    'gridXY' | 'gridZ' | 'adaptiveResolution' | 'usePhotometricCarving' | 'bakeUvTexture' | 'textureSize'
+  >;
 }
 
 export interface ScanQueueJobSummary extends PendingScanInfo {
@@ -163,13 +168,26 @@ export class BackgroundScanQueue {
     const worker = this.ensureWorker();
     if (worker) {
       try {
-        // Clone RGBA buffers before transferring so original frames remain intact if the worker errors out.
-        const clonedViews: OrbitScanView[] = entry.job.views.map((v) => ({
-          ...v,
-          rgba: new Uint8ClampedArray(v.rgba),
-        }));
+        // Clone pixel/matte/depth buffers before transferring so original frames remain intact if the worker errors out.
+        const transfers: Transferable[] = [];
+        const clonedViews: OrbitScanView[] = entry.job.views.map((v) => {
+          const rgbaCopy = new Uint8ClampedArray(v.rgba);
+          transfers.push(rgbaCopy.buffer);
+          const maskCopy = v.mask ? new Uint8Array(v.mask) : undefined;
+          if (maskCopy) transfers.push(maskCopy.buffer);
+          const alphaCopy = v.alphaMask ? new Float32Array(v.alphaMask) : undefined;
+          if (alphaCopy) transfers.push(alphaCopy.buffer);
+          const depthCopy = v.depthMap ? new Float32Array(v.depthMap) : undefined;
+          if (depthCopy) transfers.push(depthCopy.buffer);
+          return {
+            ...v,
+            rgba: rgbaCopy,
+            ...(maskCopy ? { mask: maskCopy } : {}),
+            ...(alphaCopy ? { alphaMask: alphaCopy } : {}),
+            ...(depthCopy ? { depthMap: depthCopy } : {}),
+          };
+        });
         const req: ScanWorkerRequest = { ...entry.job, views: clonedViews };
-        const transfers: Transferable[] = clonedViews.map((v) => v.rgba.buffer);
         worker.postMessage(req, transfers);
         return;
       } catch (err) {
@@ -197,6 +215,7 @@ export class BackgroundScanQueue {
     await new Promise((resolve) => setTimeout(resolve, 16));
     try {
       const res = await runOrbitScanReconstruction(job.views, job.volume, job.kind, job.name, {
+        ...job.options,
         tagSpecs: job.tagSpecs,
         collectDiagnostics: job.collectDiagnostics,
       });
@@ -218,6 +237,7 @@ export class BackgroundScanQueue {
         calibratedFovDeg: res.calibratedFovDeg,
         elapsedMs: res.elapsedMs,
         diagnostics: res.diagnostics,
+        reconstructionMode: res.reconstructionMode,
       });
     } catch (err) {
       await this.handleWorkerResponse({

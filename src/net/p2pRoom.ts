@@ -6,6 +6,8 @@ import {
   LocalizationResult,
   LocalizedFrameSnapshot,
   PlacedUnit,
+  RemoteScanRequest,
+  RemoteScanResult,
   SiteState,
   TerrainPiece,
   UnitAssetMeta,
@@ -31,6 +33,7 @@ export interface RoomCallbacks {
   onGlbReceived: (hash: string, buffer: ArrayBuffer, peerId: string) => void;
   onGlbRequested: (hash: string) => Promise<ArrayBuffer | null>;
   onComputeRequest?: (req: LocalizationRequest, peerId: string) => Promise<LocalizationResult>;
+  onScanComputeRequest?: (req: RemoteScanRequest, peerId: string) => Promise<RemoteScanResult>;
   onStatusLog?: (msg: string) => void;
 }
 
@@ -258,6 +261,9 @@ export class P2pBattleRoom {
   private requestComputeAction:
     | ((req: LocalizationRequest, targetPeerId: string) => Promise<LocalizationResult>)
     | null = null;
+  private requestScanComputeAction:
+    | ((req: RemoteScanRequest, targetPeerId: string) => Promise<RemoteScanResult>)
+    | null = null;
 
   constructor(callbacks: RoomCallbacks) {
     this.callbacks = callbacks;
@@ -367,6 +373,24 @@ export class P2pBattleRoom {
       return JSON.stringify(result);
     });
 
+    // 4b. Desktop Compute Peer 3D Orbit Scan reconstruction RPC (phone sends orbit views, desktop returns .glb).
+    const scanComputeAct = room.makeAction<string, string>('compute-scan', { kind: 'request' });
+    this.requestScanComputeAction = async (req, targetPeerId) => {
+      const resp = await scanComputeAct.request(JSON.stringify(req), {
+        target: targetPeerId,
+        timeoutMs: 120_000,
+      });
+      return JSON.parse(resp) as RemoteScanResult;
+    };
+    scanComputeAct.onRequest(async (raw, ctx) => {
+      if (!this.callbacks.onScanComputeRequest) {
+        throw new Error('This peer is not configured as a Scan Compute Peer.');
+      }
+      const req = JSON.parse(raw) as RemoteScanRequest;
+      const result = await this.callbacks.onScanComputeRequest(req, ctx.peerId);
+      return JSON.stringify(result);
+    });
+
     // 5. Well-localized camera snapshot channel (for viewing opponent/team localized angles).
     const locFrameAct = room.makeAction<string>('loc-frame');
     this.sendLocFrameAction = async (raw, target) => {
@@ -447,6 +471,13 @@ export class P2pBattleRoom {
     return this.requestComputeAction(req, computePeerId);
   }
 
+  async runRemoteScanCompute(req: RemoteScanRequest, computePeerId: string): Promise<RemoteScanResult> {
+    if (!this.requestScanComputeAction) {
+      throw new Error('Not connected to a P2P room.');
+    }
+    return this.requestScanComputeAction(req, computePeerId);
+  }
+
   async disconnect(): Promise<void> {
     if (this.room) {
       await this.room.leave();
@@ -458,6 +489,7 @@ export class P2pBattleRoom {
     this.sendLocFrameAction = null;
     this.requestGlbAction = null;
     this.requestComputeAction = null;
+    this.requestScanComputeAction = null;
     this.callbacks.onPeersChanged([]);
   }
 }

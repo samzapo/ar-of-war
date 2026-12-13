@@ -687,12 +687,23 @@ export async function parseGlbToBoardObject(
   targetHeightM?: number,
 ): Promise<{ object: THREE.Group; sizeM: [number, number, number]; supportPlanes: SupportPlane[] }> {
   const cleanBuffer = normalizeGlbArrayBuffer(buffer);
-  const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
-    gltfLoader.parse(cleanBuffer, '', (res) => resolve(res), reject);
-  });
+  const gltf = await parseGlbSceneSafe(cleanBuffer);
 
   const wrapper = new THREE.Group();
   const model = gltf.scene;
+  // When a GLB embeds both baseColorTexture (`map`) and COLOR_0, avoid double-multiplying in Three.js
+  // while keeping COLOR_0 on the geometry intact for extractObjectColorSignature fallback.
+  model.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    for (const mat of mats) {
+      if (mat && 'map' in mat && mat.map && mat.vertexColors) {
+        mat.vertexColors = false;
+        mat.needsUpdate = true;
+      }
+    }
+  });
   // glTF is Y-up; rotate +90 deg about X so +Y becomes +Z (board up).
   model.rotation.x = Math.PI / 2;
   model.updateMatrixWorld(true);
@@ -725,9 +736,325 @@ export async function parseGlbToBoardObject(
   };
 }
 
+interface ParsedGlbImage {
+  width: number;
+  height: number;
+  data: Uint8ClampedArray;
+}
+
+/**
+ * Decodes an uncompressed or zlib-deflated PNG byte buffer into RGBA pixels without DOM APIs.
+ * Used in headless/Vitest runtimes where `document` and `createImageBitmap` are absent.
+ */
+async function decodePngRgbaHeadless(pngBytes: Uint8Array): Promise<ParsedGlbImage | null> {
+  if (pngBytes.length < 33) return null;
+  // Verify PNG signature: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    pngBytes[0] !== 0x89 ||
+    pngBytes[1] !== 0x50 ||
+    pngBytes[2] !== 0x4e ||
+    pngBytes[3] !== 0x47
+  ) {
+    return null;
+  }
+
+  const view = new DataView(pngBytes.buffer, pngBytes.byteOffset, pngBytes.byteLength);
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 8;
+  let colorType = 6;
+  const idatChunks: Uint8Array[] = [];
+
+  while (offset + 12 <= pngBytes.length) {
+    const chunkLen = view.getUint32(offset, false);
+    const type = String.fromCharCode(
+      pngBytes[offset + 4],
+      pngBytes[offset + 5],
+      pngBytes[offset + 6],
+      pngBytes[offset + 7],
+    );
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + chunkLen;
+    if (dataEnd + 4 > pngBytes.length) break;
+
+    if (type === 'IHDR' && chunkLen >= 13) {
+      width = view.getUint32(dataStart, false);
+      height = view.getUint32(dataStart + 4, false);
+      bitDepth = pngBytes[dataStart + 8];
+      colorType = pngBytes[dataStart + 9];
+    } else if (type === 'IDAT') {
+      idatChunks.push(pngBytes.subarray(dataStart, dataEnd));
+    } else if (type === 'IEND') {
+      break;
+    }
+    offset = dataEnd + 4;
+  }
+
+  if (width <= 0 || height <= 0 || bitDepth !== 8 || idatChunks.length === 0) return null;
+  const channels = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 0 ? 1 : colorType === 4 ? 2 : 0;
+  if (channels === 0) return null;
+
+  const totalIdat = idatChunks.reduce((acc, c) => acc + c.length, 0);
+  const compressed = new Uint8Array(totalIdat);
+  let pos = 0;
+  for (const chunk of idatChunks) {
+    compressed.set(chunk, pos);
+    pos += chunk.length;
+  }
+
+  if (typeof DecompressionStream === 'undefined') return null;
+  let raw: Uint8Array;
+  try {
+    const ds = new DecompressionStream('deflate');
+    const writer = ds.writable.getWriter();
+    void writer.write(compressed.slice());
+    void writer.close();
+    const resp = new Response(ds.readable);
+    raw = new Uint8Array(await resp.arrayBuffer());
+  } catch {
+    return null;
+  }
+
+  const stride = width * channels;
+  if (raw.length < height * (stride + 1)) return null;
+
+  const recon = new Uint8Array(height * stride);
+  const paeth = (a: number, b: number, c: number) => {
+    const p = a + b - c;
+    const pa = Math.abs(p - a);
+    const pb = Math.abs(p - b);
+    const pc = Math.abs(p - c);
+    return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+  };
+
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    const srcRow = y * (stride + 1) + 1;
+    const dstRow = y * stride;
+    const prevRow = (y - 1) * stride;
+    for (let x = 0; x < stride; x++) {
+      const val = raw[srcRow + x];
+      const a = x >= channels ? recon[dstRow + x - channels] : 0;
+      const b = y > 0 ? recon[prevRow + x] : 0;
+      const c = y > 0 && x >= channels ? recon[prevRow + x - channels] : 0;
+      let out = val;
+      if (filter === 1) out = (val + a) & 0xff;
+      else if (filter === 2) out = (val + b) & 0xff;
+      else if (filter === 3) out = (val + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) out = (val + paeth(a, b, c)) & 0xff;
+      recon[dstRow + x] = out;
+    }
+  }
+
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < width * height; i++) {
+    const s = i * channels;
+    const d = i * 4;
+    if (channels === 4) {
+      rgba[d] = recon[s];
+      rgba[d + 1] = recon[s + 1];
+      rgba[d + 2] = recon[s + 2];
+      rgba[d + 3] = recon[s + 3];
+    } else if (channels === 3) {
+      rgba[d] = recon[s];
+      rgba[d + 1] = recon[s + 1];
+      rgba[d + 2] = recon[s + 2];
+      rgba[d + 3] = 255;
+    } else if (channels === 2) {
+      rgba[d] = recon[s];
+      rgba[d + 1] = recon[s];
+      rgba[d + 2] = recon[s];
+      rgba[d + 3] = recon[s + 1];
+    } else {
+      rgba[d] = recon[s];
+      rgba[d + 1] = recon[s];
+      rgba[d + 2] = recon[s];
+      rgba[d + 3] = 255;
+    }
+  }
+  return { width, height, data: rgba };
+}
+
+/**
+ * Parses a GLB buffer with `GLTFLoader`. When running headless (no DOM `document`/`self.URL`),
+ * decodes embedded PNG textures via `DecompressionStream` into `THREE.DataTexture`s so
+ * UV-textured `.glb` models load cleanly in Vitest and background Node checks.
+ */
+async function parseGlbSceneSafe(cleanBuffer: ArrayBuffer): Promise<{ scene: THREE.Group }> {
+  if (typeof document !== 'undefined') {
+    return new Promise<{ scene: THREE.Group }>((resolve, reject) => {
+      gltfLoader.parse(cleanBuffer, '', (res) => resolve(res), reject);
+    });
+  }
+
+  const header = new DataView(cleanBuffer);
+  if (cleanBuffer.byteLength < 20 || header.getUint32(0, true) !== 0x46546c67) {
+    return new Promise<{ scene: THREE.Group }>((resolve, reject) => {
+      gltfLoader.parse(cleanBuffer, '', (res) => resolve(res), reject);
+    });
+  }
+
+  const jsonLen = header.getUint32(12, true);
+  const jsonType = header.getUint32(16, true);
+  if (jsonType !== 0x4e4f534a || 20 + jsonLen > cleanBuffer.byteLength) {
+    return new Promise<{ scene: THREE.Group }>((resolve, reject) => {
+      gltfLoader.parse(cleanBuffer, '', (res) => resolve(res), reject);
+    });
+  }
+
+  const jsonStr = new TextDecoder().decode(new Uint8Array(cleanBuffer, 20, jsonLen));
+  const gltfJson = JSON.parse(jsonStr) as {
+    images?: Array<{ bufferView?: number; mimeType?: string; uri?: string }>;
+    textures?: Array<{ source?: number }>;
+    bufferViews?: Array<{ byteOffset?: number; byteLength: number }>;
+    materials?: Array<{ pbrMetallicRoughness?: { baseColorTexture?: { index: number } } }>;
+  };
+
+  const hasEmbeddedTextures = Boolean(gltfJson.images?.length && gltfJson.textures?.length);
+  if (!hasEmbeddedTextures) {
+    return new Promise<{ scene: THREE.Group }>((resolve, reject) => {
+      gltfLoader.parse(cleanBuffer, '', (res) => resolve(res), reject);
+    });
+  }
+
+  // Locate BIN chunk to decode PNG images into DataTextures before stripping DOM-only image refs.
+  const binHeaderOff = 20 + jsonLen;
+  let binBytes: Uint8Array | null = null;
+  if (binHeaderOff + 8 <= cleanBuffer.byteLength) {
+    const binLen = header.getUint32(binHeaderOff, true);
+    const binType = header.getUint32(binHeaderOff + 4, true);
+    if (binType === 0x004e4942 && binHeaderOff + 8 + binLen <= cleanBuffer.byteLength) {
+      binBytes = new Uint8Array(cleanBuffer, binHeaderOff + 8, binLen);
+    }
+  }
+
+  const decodedByImageIdx = new Map<number, THREE.DataTexture>();
+  const images = gltfJson.images ?? [];
+  for (let i = 0; i < images.length; i++) {
+    const img = images[i];
+    let imgBytes: Uint8Array | null = null;
+    if (img.bufferView !== undefined && binBytes && gltfJson.bufferViews?.[img.bufferView]) {
+      const bv = gltfJson.bufferViews[img.bufferView];
+      const off = bv.byteOffset ?? 0;
+      if (off + bv.byteLength <= binBytes.length) {
+        imgBytes = binBytes.subarray(off, off + bv.byteLength);
+      }
+    } else if (img.uri?.startsWith('data:image/png;base64,')) {
+      const b64 = img.uri.slice('data:image/png;base64,'.length);
+      const binStr = atob(b64);
+      imgBytes = new Uint8Array(binStr.length);
+      for (let k = 0; k < binStr.length; k++) imgBytes[k] = binStr.charCodeAt(k);
+    }
+    if (imgBytes) {
+      const decoded = await decodePngRgbaHeadless(imgBytes);
+      if (decoded) {
+        const tex = new THREE.DataTexture(decoded.data, decoded.width, decoded.height, THREE.RGBAFormat);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.flipY = false;
+        tex.needsUpdate = true;
+        decodedByImageIdx.set(i, tex);
+      }
+    }
+  }
+
+  // Map material index -> decoded DataTexture, then strip texture/image entries so GLTFLoader never hits DOM.
+  const matTexMap = new Map<number, THREE.DataTexture>();
+  const textures = gltfJson.textures ?? [];
+  (gltfJson.materials ?? []).forEach((mat, mIdx) => {
+    const texIdx = mat.pbrMetallicRoughness?.baseColorTexture?.index;
+    if (texIdx !== undefined && textures[texIdx]?.source !== undefined) {
+      const dt = decodedByImageIdx.get(textures[texIdx].source!);
+      if (dt) matTexMap.set(mIdx, dt);
+    }
+    if (mat.pbrMetallicRoughness?.baseColorTexture) {
+      delete mat.pbrMetallicRoughness.baseColorTexture;
+    }
+  });
+  delete gltfJson.textures;
+  delete gltfJson.images;
+
+  const strippedJsonBytes = new TextEncoder().encode(JSON.stringify(gltfJson));
+  const paddedJsonLen = (strippedJsonBytes.length + 3) & ~3;
+  const binChunkLen = binBytes ? 8 + ((binBytes.length + 3) & ~3) : 0;
+  const totalLen = 12 + 8 + paddedJsonLen + binChunkLen;
+  const outBuf = new ArrayBuffer(totalLen);
+  const outView = new DataView(outBuf);
+  const outU8 = new Uint8Array(outBuf);
+
+  outView.setUint32(0, 0x46546c67, true);
+  outView.setUint32(4, 2, true);
+  outView.setUint32(8, totalLen, true);
+  outView.setUint32(12, paddedJsonLen, true);
+  outView.setUint32(16, 0x4e4f534a, true);
+  outU8.set(strippedJsonBytes, 20);
+  for (let p = 20 + strippedJsonBytes.length; p < 20 + paddedJsonLen; p++) outU8[p] = 0x20;
+
+  if (binBytes) {
+    const bOff = 20 + paddedJsonLen;
+    const paddedBinLen = (binBytes.length + 3) & ~3;
+    outView.setUint32(bOff, paddedBinLen, true);
+    outView.setUint32(bOff + 4, 0x004e4942, true);
+    outU8.set(binBytes, bOff + 8);
+  }
+
+  const parsed = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
+    gltfLoader.parse(outBuf, '', (res) => resolve(res), reject);
+  });
+
+  if (matTexMap.size > 0) {
+    const defaultTex = matTexMap.get(0) ?? matTexMap.values().next().value;
+    parsed.scene.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+      if (mat && 'map' in mat && !mat.map && defaultTex) {
+        (mat as THREE.MeshStandardMaterial).map = defaultTex;
+        mat.needsUpdate = true;
+      }
+    });
+  }
+
+  return parsed;
+}
+
+interface SampledTexturePixels {
+  width: number;
+  height: number;
+  data: Uint8Array | Uint8ClampedArray;
+  isSrgb: boolean;
+}
+
+function extractTexturePixels(tex: THREE.Texture): SampledTexturePixels | null {
+  const img = tex.image as
+    | { width?: number; height?: number; data?: Uint8Array | Uint8ClampedArray }
+    | undefined;
+  if (!img) return null;
+  const isSrgb = tex.colorSpace === THREE.SRGBColorSpace;
+  if (img.data && img.width && img.height) {
+    return { width: img.width, height: img.height, data: img.data, isSrgb };
+  }
+  if (typeof document !== 'undefined' && img.width && img.height) {
+    const maxDim = 128;
+    const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+    const w = Math.max(1, Math.round(img.width * scale));
+    const h = Math.max(1, Math.round(img.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.drawImage(img as CanvasImageSource, 0, 0, w, h);
+      const imgData = ctx.getImageData(0, 0, w, h);
+      return { width: w, height: h, data: imgData.data, isSrgb: true };
+    }
+  }
+  return null;
+}
+
 /**
  * Extracts a compact sRGB color palette from any parsed GLB / Three.js mesh hierarchy.
- * Converts glTF linear vertex colors (`COLOR_0`) to sRGB so camera pixel comparisons match directly.
+ * Supports vertex colors (`COLOR_0`), UV-mapped `baseColorTexture` (`map`), and flat material colors.
  */
 export function extractObjectColorSignature(root: THREE.Object3D): ColorSignature | undefined {
   let sumR = 0;
@@ -741,47 +1068,105 @@ export function extractObjectColorSignature(root: THREE.Object3D): ColorSignatur
   let satCount = 0;
 
   const toSrgb = (lin: number) => Math.max(0, Math.min(1, Math.pow(Math.max(0, lin), 1 / 2.2)));
+  const recordSample = (r: number, g: number, b: number) => {
+    sumR += r;
+    sumG += g;
+    sumB += b;
+    count++;
+    const sat = Math.max(r, g, b) - Math.min(r, g, b);
+    if (sat > 0.12) {
+      satR += r;
+      satG += g;
+      satB += b;
+      satCount++;
+    }
+  };
 
   root.traverse((obj) => {
     const mesh = obj as THREE.Mesh;
     if (!mesh.isMesh || !mesh.geometry) return;
+    const beforeCount = count;
+    const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+    const tex = mat && 'map' in mat && mat.map instanceof THREE.Texture ? mat.map : null;
+    const texPixels = tex ? extractTexturePixels(tex) : null;
     const colorAttr = mesh.geometry.getAttribute('color');
+
+    if (tex && texPixels) {
+      const tintR = mat && 'color' in mat && mat.color instanceof THREE.Color ? toSrgb(mat.color.r) : 1;
+      const tintG = mat && 'color' in mat && mat.color instanceof THREE.Color ? toSrgb(mat.color.g) : 1;
+      const tintB = mat && 'color' in mat && mat.color instanceof THREE.Color ? toSrgb(mat.color.b) : 1;
+      const uvAttr = mesh.geometry.getAttribute('uv');
+      const index = mesh.geometry.getIndex();
+
+      const sampleTexAtUv = (uRaw: number, vRaw: number) => {
+        const u = ((uRaw % 1) + 1) % 1;
+        const vWrapped = ((vRaw % 1) + 1) % 1;
+        const v = tex.flipY ? 1 - vWrapped : vWrapped;
+        const px = Math.min(texPixels.width - 1, Math.max(0, Math.floor(u * texPixels.width)));
+        const py = Math.min(texPixels.height - 1, Math.max(0, Math.floor(v * texPixels.height)));
+        const pIdx = (py * texPixels.width + px) * 4;
+        if (texPixels.data[pIdx + 3] < 128) return;
+        const rawR = texPixels.data[pIdx] / 255;
+        const rawG = texPixels.data[pIdx + 1] / 255;
+        const rawB = texPixels.data[pIdx + 2] / 255;
+        const r = (texPixels.isSrgb ? rawR : toSrgb(rawR)) * tintR;
+        const g = (texPixels.isSrgb ? rawG : toSrgb(rawG)) * tintG;
+        const b = (texPixels.isSrgb ? rawB : toSrgb(rawB)) * tintB;
+        recordSample(r, g, b);
+      };
+
+      if (uvAttr && uvAttr.count > 0) {
+        const triCount = index ? Math.floor(index.count / 3) : Math.floor(uvAttr.count / 3);
+        if (triCount > 0) {
+          const step = Math.max(1, Math.floor(triCount / 900));
+          for (let t = 0; t < triCount; t += step) {
+            const i0 = index ? index.getX(t * 3) : t * 3;
+            const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
+            const i2 = index ? index.getX(t * 3 + 2) : t * 3 + 2;
+            const uMid = (uvAttr.getX(i0) + uvAttr.getX(i1) + uvAttr.getX(i2)) / 3;
+            const vMid = (uvAttr.getY(i0) + uvAttr.getY(i1) + uvAttr.getY(i2)) / 3;
+            sampleTexAtUv(uMid, vMid);
+          }
+        } else {
+          const step = Math.max(1, Math.floor(uvAttr.count / 1200));
+          for (let i = 0; i < uvAttr.count; i += step) {
+            sampleTexAtUv(uvAttr.getX(i), uvAttr.getY(i));
+          }
+        }
+        if (count > beforeCount) return;
+      }
+
+      // No UV attribute — sample texture pixels uniformly.
+      const totalPx = texPixels.width * texPixels.height;
+      const step = Math.max(1, Math.floor(totalPx / 1200));
+      for (let i = 0; i < totalPx; i += step) {
+        const pIdx = i * 4;
+        if (texPixels.data[pIdx + 3] < 128) continue;
+        const rawR = texPixels.data[pIdx] / 255;
+        const rawG = texPixels.data[pIdx + 1] / 255;
+        const rawB = texPixels.data[pIdx + 2] / 255;
+        recordSample(
+          (texPixels.isSrgb ? rawR : toSrgb(rawR)) * tintR,
+          (texPixels.isSrgb ? rawG : toSrgb(rawG)) * tintG,
+          (texPixels.isSrgb ? rawB : toSrgb(rawB)) * tintB,
+        );
+      }
+      if (count > beforeCount) return;
+    }
+
     if (colorAttr && colorAttr.count > 0) {
       const step = Math.max(1, Math.floor(colorAttr.count / 1200));
       for (let i = 0; i < colorAttr.count; i += step) {
         const r = toSrgb(colorAttr.getX(i));
         const g = toSrgb(colorAttr.getY(i));
         const b = toSrgb(colorAttr.getZ(i));
-        sumR += r;
-        sumG += g;
-        sumB += b;
-        count++;
-        const sat = Math.max(r, g, b) - Math.min(r, g, b);
-        if (sat > 0.12) {
-          satR += r;
-          satG += g;
-          satB += b;
-          satCount++;
-        }
+        recordSample(r, g, b);
       }
       return;
     }
 
-    const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
     if (mat && 'color' in mat && mat.color instanceof THREE.Color) {
-      const r = toSrgb(mat.color.r);
-      const g = toSrgb(mat.color.g);
-      const b = toSrgb(mat.color.b);
-      sumR += r;
-      sumG += g;
-      sumB += b;
-      count++;
-      if (Math.max(r, g, b) - Math.min(r, g, b) > 0.12) {
-        satR += r;
-        satG += g;
-        satB += b;
-        satCount++;
-      }
+      recordSample(toSrgb(mat.color.r), toSrgb(mat.color.g), toSrgb(mat.color.b));
     }
   });
 

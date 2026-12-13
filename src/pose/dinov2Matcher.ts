@@ -2,8 +2,19 @@ import { getEffectiveFootprintM, TemplateViewEmbedding, UnitAssetMeta } from '..
 
 type FeatureExtractorFn = (
   input: unknown,
-  options?: { pooling?: string; normalize?: boolean },
-) => Promise<{ data: Float32Array | number[] }>;
+  options?: { pooling?: string; normalize?: boolean; pool?: boolean },
+) => Promise<{ data: Float32Array | number[]; dims?: number[] }>;
+
+export interface PatchEmbeddingResult {
+  /** Global L2-normalized 384-d descriptor (backward-compatible with `embedCanvas`). */
+  embedding: number[];
+  /** Spatial grid dimension (e.g. 16 for 16x16 patches from DINOv2-ViT-S/14 on 224x224). */
+  gridSize: number;
+  /** Descriptor dimension per patch token (384 for DINOv2-ViT-S). */
+  dim: number;
+  /** Row-major L2-normalized spatial patch descriptors, length = `gridSize * gridSize * dim`. */
+  patchTokens: Float32Array;
+}
 
 const DINOV2_MODEL_ID = 'Xenova/dinov2-small';
 
@@ -114,6 +125,24 @@ export class DinoV2Matcher {
   }
 
   /**
+   * Extracts both the pooled global 384-d DINOv2 vector and the normalized spatial patch grid
+   * `[gridSize * gridSize, 384]` without `pooling: 'mean'` (for FoundPose patch correspondence).
+   */
+  async embedCanvasWithPatches(canvas: HTMLCanvasElement): Promise<PatchEmbeddingResult> {
+    if (!this.extractor) {
+      await this.ensureLoaded();
+    }
+    const { RawImage } = await import('@huggingface/transformers');
+    const rawImage = RawImage.fromCanvas(canvas);
+    const out = await this.extractor!(rawImage, { pool: false });
+    const patches = extractSpatialPatchTokens(out.data, 384);
+    return {
+      embedding: poolDINOv2Embedding(out.data, 384),
+      ...patches,
+    };
+  }
+
+  /**
    * Matches multi-view crop embeddings against candidate assets' precomputed template banks,
    * jointly estimating the closest asset and board-frame yaw angle.
    */
@@ -198,6 +227,48 @@ function findNearestTemplate(
     }
   }
   return best;
+}
+
+export function extractSpatialPatchTokens(
+  data: Float32Array | number[],
+  dim = 384,
+): { gridSize: number; dim: number; patchTokens: Float32Array } {
+  const len = data.length;
+  if (len < dim || len % dim !== 0) {
+    return { gridSize: 0, dim, patchTokens: new Float32Array(0) };
+  }
+  const totalTokens = len / dim;
+  let startToken = 0;
+  let gridSize = 0;
+
+  if (totalTokens > 1 && Number.isInteger(Math.sqrt(totalTokens - 1))) {
+    // Standard ViT hidden state: token 0 is [CLS], remaining tokens are gridSize x gridSize patches.
+    startToken = 1;
+    gridSize = Math.round(Math.sqrt(totalTokens - 1));
+  } else if (Number.isInteger(Math.sqrt(totalTokens))) {
+    startToken = 0;
+    gridSize = Math.round(Math.sqrt(totalTokens));
+  } else {
+    gridSize = Math.floor(Math.sqrt(totalTokens));
+    startToken = totalTokens - gridSize * gridSize;
+  }
+
+  const count = gridSize * gridSize;
+  const patchTokens = new Float32Array(count * dim);
+  for (let t = 0; t < count; t++) {
+    const srcOff = (startToken + t) * dim;
+    const dstOff = t * dim;
+    let normSq = 0;
+    for (let d = 0; d < dim; d++) {
+      const val = data[srcOff + d];
+      normSq += val * val;
+    }
+    const inv = 1 / (Math.sqrt(normSq) + 1e-12);
+    for (let d = 0; d < dim; d++) {
+      patchTokens[dstOff + d] = data[srcOff + d] * inv;
+    }
+  }
+  return { gridSize, dim, patchTokens };
 }
 
 /**

@@ -1,13 +1,23 @@
 import { getBattlefieldBoundsM } from '../board/boardConfig';
-import { BoardCameraPose, BoardPreset, CameraIntrinsics } from '../types/game';
+import { BoardCameraPose, BoardPreset } from '../types/game';
+import {
+  extractRbriefDescriptor,
+  LearnedFeatureBackend,
+  LearnedFeatureMatcher,
+  rbriefSimilarity,
+} from './learnedFeatures';
 import {
   Correspondence2D3D,
+  DistortedCameraIntrinsics,
+  expSO3,
   getCameraCenterInBoard,
   mat3Mul,
   projectBoardPoint,
   projectToSO3,
   refinePoseLM,
   rotationAngleDeg,
+  solveLinearSystem,
+  undistortPixelToNormalized,
   unprojectPixelToPlaneZ,
 } from './pnpSolver';
 
@@ -26,6 +36,8 @@ export interface SlamUpdateResult {
   trackedFeatures: SlamFeatureViz[];
   inlierCount: number;
   mapPointCount: number;
+  keyframeCount?: number;
+  bundleAdjusted?: boolean;
 }
 
 interface GrayPyramid {
@@ -45,18 +57,33 @@ interface ActiveTrack {
   anchorV: number;
   age: number;
   inlier: boolean;
-  /** 5x5 zero-mean normalized patch descriptor (25 floats) for local map re-observation. */
+  /** 256-bit rotation-aware rBRIEF binary descriptor (8 x uint32). */
+  descriptor?: Uint32Array;
+  orientationRad?: number;
+  learnedDescriptor?: Float32Array | null;
+  /** Optional 5x5 zero-mean normalized patch retained for sub-pixel refinement at small rotations. */
   patch?: Float32Array;
 }
 
-interface PersistentMapPoint {
+export interface PersistentMapPoint {
   id: number;
   X: number;
   Y: number;
   Z: number;
   kind: 'triangulated-3d' | 'plane-z0';
-  patch: Float32Array;
+  descriptor: Uint32Array;
+  orientationRad: number;
+  learnedDescriptor?: Float32Array | null;
+  patch?: Float32Array;
   observations: number;
+}
+
+interface SlamKeyframe {
+  id: number;
+  pose: BoardCameraPose;
+  isTagAnchored: boolean;
+  tagCorrs: Correspondence2D3D[];
+  observations: Map<number, { u: number; v: number }>;
 }
 
 /**
@@ -77,14 +104,34 @@ export class VisualFeatureSlam {
   private prevPrevPose: BoardCameraPose | null = null;
   private tracks: ActiveTrack[] = [];
   private readonly mapPoints = new Map<number, PersistentMapPoint>();
+  private keyframes: SlamKeyframe[] = [];
   private nextTrackId = 1;
+  private nextKeyframeId = 1;
   private readonly maxTracks = 140;
   private readonly maxMapPoints = 600;
+  private readonly maxKeyframes = 8;
   private boardBounds: [number, number, number, number] = getBattlefieldBoundsM();
   private waypointDriftFrames = 0;
+  private readonly learnedMatcher = new LearnedFeatureMatcher();
 
   getLatestPose(): BoardCameraPose | null {
     return this.prevPose;
+  }
+
+  getKeyframeCount(): number {
+    return this.keyframes.length;
+  }
+
+  getMapPointCount(): number {
+    return this.mapPoints.size;
+  }
+
+  getLearnedFeatureBackend(): LearnedFeatureBackend {
+    return this.learnedMatcher.activeBackend;
+  }
+
+  async enableLearnedFeatures(allowNetworkLoad = true): Promise<LearnedFeatureBackend> {
+    return this.learnedMatcher.ensureLoaded({ allowNetworkLoad });
   }
 
   setBoardPreset(preset: BoardPreset): void {
@@ -98,18 +145,20 @@ export class VisualFeatureSlam {
     this.prevPrevPose = null;
     this.tracks = [];
     this.mapPoints.clear();
+    this.keyframes = [];
+    this.nextKeyframeId = 1;
     this.waypointDriftFrames = 0;
   }
 
   /**
    * Processes one camera frame, fusing optional AprilTag PnP (anchor / loop closure) with
-   * pyramidal KLT visual feature SLAM.
+   * pyramidal KLT visual feature SLAM, rBRIEF map re-observation, and sliding-window keyframe BA.
    */
   processFrame(
     rgba: Uint8ClampedArray,
     width: number,
     height: number,
-    K: CameraIntrinsics,
+    K: DistortedCameraIntrinsics,
     tagPose: BoardCameraPose | null,
     tagCorrs: Correspondence2D3D[],
     nowMs = Date.now(),
@@ -126,18 +175,23 @@ export class VisualFeatureSlam {
           trackedFeatures: [],
           inlierCount: 0,
           mapPointCount: this.mapPoints.size,
+          keyframeCount: this.keyframes.length,
+          bundleAdjusted: false,
         };
       }
       this.prevPyr = pyr;
       this.prevPrevPose = null;
       this.prevPose = tagPose;
       this.seedNewTracks(pyr.levels[0], K, tagPose);
+      this.recordKeyframe(tagPose, tagCorrs.length >= 4, tagCorrs);
       return {
         pose: tagPose,
         mode: 'tag-lock',
         trackedFeatures: this.toVizList(),
         inlierCount: this.tracks.length,
         mapPointCount: this.mapPoints.size,
+        keyframeCount: this.keyframes.length,
+        bundleAdjusted: false,
       };
     }
 
@@ -339,7 +393,7 @@ export class VisualFeatureSlam {
     }
 
     if (!currentPose) {
-      // Tracking lost temporarily; keep previous mapPoints so relocalizing via Tag #0 is instant.
+      // Tracking lost temporarily; keep previous mapPoints & keyframes so relocalizing is instant.
       this.prevPyr = pyr;
       this.tracks = [];
       return {
@@ -348,6 +402,8 @@ export class VisualFeatureSlam {
         trackedFeatures: [],
         inlierCount: 0,
         mapPointCount: this.mapPoints.size,
+        keyframeCount: this.keyframes.length,
+        bundleAdjusted: false,
       };
     }
 
@@ -389,12 +445,20 @@ export class VisualFeatureSlam {
         if (errPx > 3.8) continue;
       }
 
-      // Promote stable tracks into the persistent board landmark map for local loop closure!
+      // Promote stable tracks into the persistent board landmark map with rotation-aware rBRIEF descriptors!
       if (tr.age >= 4 && tr.inlier) {
-        const patch = tr.patch ?? extractNormalizedPatch5x5(level0, tr.u, tr.v);
-        if (patch) {
-          tr.patch = patch;
-          this.upsertMapPoint(tr, patch);
+        if (!tr.descriptor) {
+          const rbrief = extractRbriefDescriptor(level0.data, level0.width, level0.height, tr.u, tr.v);
+          if (rbrief) {
+            tr.descriptor = rbrief.words;
+            tr.orientationRad = rbrief.orientationRad;
+          }
+        }
+        if (!tr.patch) {
+          tr.patch = extractNormalizedPatch5x5(level0, tr.u, tr.v) ?? undefined;
+        }
+        if (tr.descriptor) {
+          this.upsertMapPoint(tr);
         }
       }
 
@@ -408,7 +472,25 @@ export class VisualFeatureSlam {
       this.reobserveMapPoints(level0, K, currentPose);
     }
 
-    // 5. Replenish fresh Shi-Tomasi corners in empty image buckets to keep tracking uniform.
+    // 5. Sliding-window keyframe Bundle Adjustment (N <= 8 keyframes) on triangulated 3D landmarks.
+    let bundleAdjusted = false;
+    const trustyTagForBa = Boolean(tagPose && tagCorrs.length >= 4 && mode !== 'slam');
+    if (this.shouldPromoteKeyframe(currentPose, trustyTagForBa)) {
+      this.recordKeyframe(currentPose, trustyTagForBa, trustyTagForBa ? tagCorrs : []);
+      if (this.keyframes.length >= 2) {
+        const baPose = this.runSlidingWindowBundleAdjustment(K);
+        if (baPose) {
+          bundleAdjusted = true;
+          currentPose = {
+            ...baPose,
+            visibleTagIds: currentPose.visibleTagIds,
+            timestampMs: nowMs,
+          };
+        }
+      }
+    }
+
+    // 6. Replenish fresh Shi-Tomasi corners in empty image buckets to keep tracking uniform.
     if (this.tracks.length < this.maxTracks - 16) {
       this.seedNewTracks(level0, K, currentPose);
     }
@@ -423,10 +505,13 @@ export class VisualFeatureSlam {
       trackedFeatures: this.toVizList(),
       inlierCount,
       mapPointCount: this.mapPoints.size,
+      keyframeCount: this.keyframes.length,
+      bundleAdjusted,
     };
   }
 
-  private upsertMapPoint(tr: ActiveTrack, patch: Float32Array): void {
+  private upsertMapPoint(tr: ActiveTrack): void {
+    if (!tr.descriptor) return;
     const existing = this.mapPoints.get(tr.id);
     if (existing) {
       // Smooth update for triangulated points.
@@ -458,14 +543,17 @@ export class VisualFeatureSlam {
       Y: tr.Y,
       Z: tr.Z,
       kind: tr.kind,
-      patch,
+      descriptor: tr.descriptor,
+      orientationRad: tr.orientationRad ?? 0,
+      learnedDescriptor: tr.learnedDescriptor ?? null,
+      patch: tr.patch,
       observations: 1,
     });
   }
 
   private reobserveMapPoints(
     level0: { width: number; height: number; data: Uint8Array },
-    K: CameraIntrinsics,
+    K: DistortedCameraIntrinsics,
     pose: BoardCameraPose,
     targetList: ActiveTrack[] = this.tracks,
   ): void {
@@ -492,9 +580,9 @@ export class VisualFeatureSlam {
         continue;
       }
 
-      // Search a small +/- 5 px window for high ZNCC patch match (> 0.88).
-      const match = matchPatchLocalWindow(level0, mp.patch, proj.u, proj.v, 5);
-      if (match && match.zncc > 0.88) {
+      // Search a local +/- 5 px window using rotation-aware rBRIEF binary matching (with optional ZNCC sub-check).
+      const match = matchRbriefLocalWindow(level0, mp.descriptor, proj.u, proj.v, 5);
+      if (match && match.score >= 0.78) {
         targetList.push({
           id: mp.id,
           u: match.u,
@@ -508,16 +596,503 @@ export class VisualFeatureSlam {
           anchorV: match.v,
           age: 5,
           inlier: true,
+          descriptor: mp.descriptor,
+          orientationRad: match.orientationRad,
+          learnedDescriptor: mp.learnedDescriptor,
           patch: mp.patch,
         });
         activeIds.add(mp.id);
+      } else if (mp.patch) {
+        const patchMatch = matchPatchLocalWindow(level0, mp.patch, proj.u, proj.v, 5);
+        if (patchMatch && patchMatch.zncc > 0.9) {
+          targetList.push({
+            id: mp.id,
+            u: patchMatch.u,
+            v: patchMatch.v,
+            X: mp.X,
+            Y: mp.Y,
+            Z: mp.Z,
+            kind: mp.kind,
+            anchorPose: pose,
+            anchorU: patchMatch.u,
+            anchorV: patchMatch.v,
+            age: 5,
+            inlier: true,
+            descriptor: mp.descriptor,
+            orientationRad: mp.orientationRad,
+            learnedDescriptor: mp.learnedDescriptor,
+            patch: mp.patch,
+          });
+          activeIds.add(mp.id);
+        }
       }
     }
   }
 
+  private shouldPromoteKeyframe(pose: BoardCameraPose, hasTagAnchor: boolean): boolean {
+    if (this.keyframes.length === 0) return true;
+    const last = this.keyframes[this.keyframes.length - 1];
+    const curCam = getCameraCenterInBoard(pose);
+    const lastCam = getCameraCenterInBoard(last.pose);
+    const distM = Math.hypot(curCam[0] - lastCam[0], curCam[1] - lastCam[1], curCam[2] - lastCam[2]);
+    const rotDeg = rotationAngleDeg(pose.R, last.pose.R);
+
+    if (distM >= 0.024 || rotDeg >= 4.5) return true;
+
+    let shared = 0;
+    for (const tr of this.tracks) {
+      if (tr.inlier && last.observations.has(tr.id)) shared++;
+    }
+    const overlap = last.observations.size > 0 ? shared / last.observations.size : 0;
+    if (overlap < 0.72 && this.tracks.length >= 12) return true;
+
+    if (hasTagAnchor && !last.isTagAnchored && distM >= 0.012) return true;
+    return false;
+  }
+
+  private recordKeyframe(
+    pose: BoardCameraPose,
+    isTagAnchored: boolean,
+    tagCorrs: Correspondence2D3D[],
+  ): void {
+    const observations = new Map<number, { u: number; v: number }>();
+    for (const tr of this.tracks) {
+      if (tr.inlier) {
+        observations.set(tr.id, { u: tr.u, v: tr.v });
+      }
+    }
+
+    this.keyframes.push({
+      id: this.nextKeyframeId++,
+      pose: {
+        R: pose.R.slice(),
+        t: [pose.t[0], pose.t[1], pose.t[2]],
+        reprojErrorPx: pose.reprojErrorPx,
+        visibleTagIds: pose.visibleTagIds.slice(),
+        timestampMs: pose.timestampMs,
+      },
+      isTagAnchored,
+      tagCorrs: isTagAnchored ? tagCorrs.map((c) => ({ ...c })) : [],
+      observations,
+    });
+
+    while (this.keyframes.length > this.maxKeyframes) {
+      // Keep the oldest tag-anchored keyframe as long as it still shares >= 6 co-visible tracks.
+      const first = this.keyframes[0];
+      const newest = this.keyframes[this.keyframes.length - 1];
+      if (first.isTagAnchored && this.keyframes.length > 2 && !this.keyframes[1].isTagAnchored) {
+        let covisible = 0;
+        for (const id of first.observations.keys()) {
+          if (newest.observations.has(id)) covisible++;
+        }
+        if (covisible >= 6) {
+          this.keyframes.splice(1, 1);
+          continue;
+        }
+      }
+      this.keyframes.shift();
+    }
+  }
+
+  /**
+   * Sliding-window keyframe Bundle Adjustment (N <= 8 keyframes) jointly optimizing
+   * keyframe SE(3) poses and triangulated 3D landmarks via Schur-complement Huber LM.
+   */
+  private runSlidingWindowBundleAdjustment(K: DistortedCameraIntrinsics): BoardCameraPose | null {
+    const M = this.keyframes.length;
+    if (M < 2) return null;
+
+    const trackById = new Map<number, ActiveTrack>();
+    for (const tr of this.tracks) trackById.set(tr.id, tr);
+
+    // Gather triangulated-3d landmarks observed in >= 2 keyframes in the active window.
+    interface BaLandmark {
+      id: number;
+      X: number;
+      Y: number;
+      Z: number;
+      isFloorLocked: boolean;
+      obs: { kfIdx: number; u: number; v: number }[];
+    }
+    const candidateIds = new Set<number>();
+    for (const kf of this.keyframes) {
+      for (const id of kf.observations.keys()) {
+        const tr = trackById.get(id);
+        const mp = this.mapPoints.get(id);
+        if ((tr && tr.kind === 'triangulated-3d') || (mp && mp.kind === 'triangulated-3d')) {
+          candidateIds.add(id);
+        }
+      }
+    }
+
+    const landmarks: BaLandmark[] = [];
+    for (const id of candidateIds) {
+      const obs: { kfIdx: number; u: number; v: number }[] = [];
+      for (let j = 0; j < M; j++) {
+        const uv = this.keyframes[j].observations.get(id);
+        if (uv) obs.push({ kfIdx: j, u: uv.u, v: uv.v });
+      }
+      if (obs.length < 2) continue;
+      const tr = trackById.get(id);
+      const mp = this.mapPoints.get(id);
+      const X = tr ? tr.X : mp!.X;
+      const Y = tr ? tr.Y : mp!.Y;
+      const Z = tr ? tr.Z : mp!.Z;
+      landmarks.push({
+        id,
+        X,
+        Y,
+        Z,
+        isFloorLocked: Math.abs(Z) < 1e-4,
+        obs,
+      });
+    }
+
+    if (landmarks.length < 3) return null;
+    landmarks.sort((a, b) => b.obs.length - a.obs.length);
+    const activeLandmarks = landmarks.slice(0, 64);
+    const L = activeLandmarks.length;
+
+    const hasTagAnchor = this.keyframes.some((kf) => kf.isTagAnchored && kf.tagCorrs.length >= 4);
+    const k1 = K.k1 ?? 0;
+    const k2 = K.k2 ?? 0;
+    const hasDist = k1 !== 0 || k2 !== 0;
+    const huberDelta = 2.5;
+    const C = 6 * M;
+
+    let poses = this.keyframes.map((kf) => ({
+      R: kf.pose.R.slice(),
+      t: [kf.pose.t[0], kf.pose.t[1], kf.pose.t[2]] as [number, number, number],
+    }));
+    let lmCoords = activeLandmarks.map((lm) => [lm.X, lm.Y, lm.Z] as [number, number, number]);
+
+    const evalBaCost = (
+      candPoses: { R: number[]; t: [number, number, number] }[],
+      candLm: [number, number, number][],
+    ): number => {
+      let loss = 0;
+      for (let j = 0; j < M; j++) {
+        const kf = this.keyframes[j];
+        if (!kf.isTagAnchored || kf.tagCorrs.length === 0) continue;
+        const { R, t } = candPoses[j];
+        for (let i = 0; i < kf.tagCorrs.length; i++) {
+          const c = kf.tagCorrs[i];
+          const xc = R[0] * c.X + R[1] * c.Y + R[2] * c.Z + t[0];
+          const yc = R[3] * c.X + R[4] * c.Y + R[5] * c.Z + t[1];
+          const zc = R[6] * c.X + R[7] * c.Y + R[8] * c.Z + t[2];
+          if (zc <= 0.03) return Infinity;
+          const xn = xc / zc;
+          const yn = yc / zc;
+          const r2 = xn * xn + yn * yn;
+          const radial = hasDist ? 1 + k1 * r2 + k2 * r2 * r2 : 1;
+          const ru = K.fx * xn * radial + K.cx - c.u;
+          const rv = K.fy * yn * radial + K.cy - c.v;
+          const e = Math.hypot(ru, rv);
+          loss += 2.0 * (e <= huberDelta ? 0.5 * e * e : huberDelta * (e - 0.5 * huberDelta));
+        }
+      }
+      for (let l = 0; l < L; l++) {
+        const pt = candLm[l];
+        if (pt[2] < -0.04 || pt[2] > 0.55) return Infinity;
+        const obs = activeLandmarks[l].obs;
+        for (let oi = 0; oi < obs.length; oi++) {
+          const { kfIdx, u, v } = obs[oi];
+          const { R, t } = candPoses[kfIdx];
+          const xc = R[0] * pt[0] + R[1] * pt[1] + R[2] * pt[2] + t[0];
+          const yc = R[3] * pt[0] + R[4] * pt[1] + R[5] * pt[2] + t[1];
+          const zc = R[6] * pt[0] + R[7] * pt[1] + R[8] * pt[2] + t[2];
+          if (zc <= 0.03) return Infinity;
+          const xn = xc / zc;
+          const yn = yc / zc;
+          const r2 = xn * xn + yn * yn;
+          const radial = hasDist ? 1 + k1 * r2 + k2 * r2 * r2 : 1;
+          const ru = K.fx * xn * radial + K.cx - u;
+          const rv = K.fy * yn * radial + K.cy - v;
+          const e = Math.hypot(ru, rv);
+          loss += e <= huberDelta ? 0.5 * e * e : huberDelta * (e - 0.5 * huberDelta);
+        }
+      }
+      return loss;
+    };
+
+    let curLoss = evalBaCost(poses, lmCoords);
+    if (!Number.isFinite(curLoss)) return null;
+    let lambda = 1e-2;
+
+    for (let iter = 0; iter < 6; iter++) {
+      const S = new Float64Array(C * C);
+      const rhs = new Float64Array(C);
+
+      // Accumulate AprilTag corner constraints on anchored keyframes.
+      for (let j = 0; j < M; j++) {
+        const kf = this.keyframes[j];
+        if (!kf.isTagAnchored || kf.tagCorrs.length === 0) continue;
+        const { R, t } = poses[j];
+        const jOff = j * 6;
+        for (let i = 0; i < kf.tagCorrs.length; i++) {
+          const c = kf.tagCorrs[i];
+          const deriv = computeProjectionDerivs(R, t, K, c.X, c.Y, c.Z, c.u, c.v, k1, k2, hasDist);
+          if (!deriv) continue;
+          const w = 2.0 * (deriv.err <= huberDelta ? 1 : huberDelta / deriv.err);
+          for (let a = 0; a < 6; a++) {
+            rhs[jOff + a] -= w * (deriv.Jpu[a] * deriv.ru + deriv.Jpv[a] * deriv.rv);
+            for (let b = a; b < 6; b++) {
+              S[(jOff + a) * C + (jOff + b)] += w * (deriv.Jpu[a] * deriv.Jpu[b] + deriv.Jpv[a] * deriv.Jpv[b]);
+            }
+          }
+        }
+      }
+
+      // Accumulate landmark observations & eliminate landmarks via Schur complement.
+      interface CachedLmBlock {
+        invV: number[];
+        gX: [number, number, number];
+        wBlocks: { kfIdx: number; W: Float64Array }[];
+      }
+      const lmBlocks: CachedLmBlock[] = [];
+
+      for (let l = 0; l < L; l++) {
+        const lm = activeLandmarks[l];
+        const pt = lmCoords[l];
+        const V = new Float64Array(9);
+        const gX: [number, number, number] = [0, 0, 0];
+        const wBlocks: { kfIdx: number; W: Float64Array }[] = [];
+
+        for (let oi = 0; oi < lm.obs.length; oi++) {
+          const { kfIdx, u, v } = lm.obs[oi];
+          const { R, t } = poses[kfIdx];
+          const deriv = computeProjectionDerivs(R, t, K, pt[0], pt[1], pt[2], u, v, k1, k2, hasDist);
+          if (!deriv) continue;
+
+          const w = deriv.err <= huberDelta ? 1 : huberDelta / deriv.err;
+          const jOff = kfIdx * 6;
+
+          for (let a = 0; a < 6; a++) {
+            rhs[jOff + a] -= w * (deriv.Jpu[a] * deriv.ru + deriv.Jpv[a] * deriv.rv);
+            for (let b = a; b < 6; b++) {
+              S[(jOff + a) * C + (jOff + b)] += w * (deriv.Jpu[a] * deriv.Jpu[b] + deriv.Jpv[a] * deriv.Jpv[b]);
+            }
+          }
+
+          for (let a = 0; a < 3; a++) {
+            gX[a] += w * (deriv.JXu[a] * deriv.ru + deriv.JXv[a] * deriv.rv);
+            for (let b = 0; b < 3; b++) {
+              V[a * 3 + b] += w * (deriv.JXu[a] * deriv.JXu[b] + deriv.JXv[a] * deriv.JXv[b]);
+            }
+          }
+
+          const W = new Float64Array(18); // 6x3
+          for (let a = 0; a < 6; a++) {
+            for (let b = 0; b < 3; b++) {
+              W[a * 3 + b] = w * (deriv.Jpu[a] * deriv.JXu[b] + deriv.Jpv[a] * deriv.JXv[b]);
+            }
+          }
+          wBlocks.push({ kfIdx, W });
+        }
+
+        if (wBlocks.length < 2) {
+          lmBlocks.push({ invV: [0, 0, 0, 0, 0, 0, 0, 0, 0], gX: [0, 0, 0], wBlocks: [] });
+          continue;
+        }
+
+        // LM damping + gentle metric scale regularizer (stronger Z prior for confirmed floor landmarks).
+        const regXY = hasTagAnchor ? 1e-2 : 12.0;
+        const regZ = lm.isFloorLocked ? 350.0 : regXY;
+        V[0] += regXY + lambda * (V[0] + 1e-3);
+        V[4] += regXY + lambda * (V[4] + 1e-3);
+        V[8] += regZ + lambda * (V[8] + 1e-3);
+
+        const invV = invert3x3(V);
+        if (!invV) {
+          lmBlocks.push({ invV: [0, 0, 0, 0, 0, 0, 0, 0, 0], gX: [0, 0, 0], wBlocks: [] });
+          continue;
+        }
+
+        // M_a = W_a * invV (6x3)
+        const mList = wBlocks.map((wb) => {
+          const M63 = new Float64Array(18);
+          for (let r = 0; r < 6; r++) {
+            for (let c = 0; c < 3; c++) {
+              M63[r * 3 + c] =
+                wb.W[r * 3 + 0] * invV[0 * 3 + c] +
+                wb.W[r * 3 + 1] * invV[1 * 3 + c] +
+                wb.W[r * 3 + 2] * invV[2 * 3 + c];
+            }
+          }
+          return M63;
+        });
+
+        const invVgX: [number, number, number] = [
+          invV[0] * gX[0] + invV[1] * gX[1] + invV[2] * gX[2],
+          invV[3] * gX[0] + invV[4] * gX[1] + invV[5] * gX[2],
+          invV[6] * gX[0] + invV[7] * gX[1] + invV[8] * gX[2],
+        ];
+
+        for (let ia = 0; ia < wBlocks.length; ia++) {
+          const ka = wBlocks[ia].kfIdx * 6;
+          const Wa = wBlocks[ia].W;
+          const Ma = mList[ia];
+          for (let r = 0; r < 6; r++) {
+            rhs[ka + r] += Wa[r * 3 + 0] * invVgX[0] + Wa[r * 3 + 1] * invVgX[1] + Wa[r * 3 + 2] * invVgX[2];
+          }
+          for (let ib = ia; ib < wBlocks.length; ib++) {
+            const kb = wBlocks[ib].kfIdx * 6;
+            const Wb = wBlocks[ib].W;
+            for (let r = 0; r < 6; r++) {
+              const cStart = ia === ib ? r : 0;
+              for (let c = cStart; c < 6; c++) {
+                const dot =
+                  Ma[r * 3 + 0] * Wb[c * 3 + 0] +
+                  Ma[r * 3 + 1] * Wb[c * 3 + 1] +
+                  Ma[r * 3 + 2] * Wb[c * 3 + 2];
+                S[(ka + r) * C + (kb + c)] -= dot;
+              }
+            }
+          }
+        }
+
+        lmBlocks.push({ invV, gX, wBlocks });
+      }
+
+      // Symmetrize upper-triangular S and apply gauge pins + LM damping.
+      for (let r = 0; r < C; r++) {
+        for (let c = 0; c < r; c++) {
+          S[r * C + c] = S[c * C + r];
+        }
+        S[r * C + r] += lambda * (Math.abs(S[r * C + r]) + 1e-4);
+      }
+
+      if (!hasTagAnchor) {
+        // Off-tag gauge anchor: pin keyframe 0 (all 6 DoF) and softly anchor keyframe 1 baseline.
+        for (let a = 0; a < 6; a++) S[a * C + a] += 1e6;
+        for (let a = 9; a < 12; a++) S[a * C + a] += 5e2;
+      }
+
+      const dp = solveLinearSystem(S, rhs, C);
+      if (!dp) {
+        lambda = Math.min(1e5, lambda * 5);
+        continue;
+      }
+
+      const candPoses: { R: number[]; t: [number, number, number] }[] = [];
+      let maxPoseStep = 0;
+      for (let j = 0; j < M; j++) {
+        const jOff = j * 6;
+        const step = Math.hypot(
+          dp[jOff],
+          dp[jOff + 1],
+          dp[jOff + 2],
+          dp[jOff + 3],
+          dp[jOff + 4],
+          dp[jOff + 5],
+        );
+        if (step > maxPoseStep) maxPoseStep = step;
+        const dR = expSO3(dp[jOff], dp[jOff + 1], dp[jOff + 2]);
+        candPoses.push({
+          R: projectToSO3(mat3Mul(dR, poses[j].R)),
+          t: [poses[j].t[0] + dp[jOff + 3], poses[j].t[1] + dp[jOff + 4], poses[j].t[2] + dp[jOff + 5]],
+        });
+      }
+      if (maxPoseStep > 0.25) {
+        lambda = Math.min(1e5, lambda * 5);
+        continue;
+      }
+
+      const candLm: [number, number, number][] = [];
+      let invalidLm = false;
+      for (let l = 0; l < L; l++) {
+        const blk = lmBlocks[l];
+        if (blk.wBlocks.length < 2) {
+          candLm.push([lmCoords[l][0], lmCoords[l][1], lmCoords[l][2]]);
+          continue;
+        }
+        const rhsX: [number, number, number] = [-blk.gX[0], -blk.gX[1], -blk.gX[2]];
+        for (const wb of blk.wBlocks) {
+          const jOff = wb.kfIdx * 6;
+          for (let b = 0; b < 3; b++) {
+            let sum = 0;
+            for (let a = 0; a < 6; a++) sum += wb.W[a * 3 + b] * dp[jOff + a];
+            rhsX[b] -= sum;
+          }
+        }
+        const dx = blk.invV[0] * rhsX[0] + blk.invV[1] * rhsX[1] + blk.invV[2] * rhsX[2];
+        const dy = blk.invV[3] * rhsX[0] + blk.invV[4] * rhsX[1] + blk.invV[5] * rhsX[2];
+        const dz = blk.invV[6] * rhsX[0] + blk.invV[7] * rhsX[1] + blk.invV[8] * rhsX[2];
+        if (Math.hypot(dx, dy, dz) > 0.12) {
+          invalidLm = true;
+          break;
+        }
+        candLm.push([lmCoords[l][0] + dx, lmCoords[l][1] + dy, lmCoords[l][2] + dz]);
+      }
+
+      if (invalidLm) {
+        lambda = Math.min(1e5, lambda * 5);
+        continue;
+      }
+
+      const candLoss = evalBaCost(candPoses, candLm);
+      if (candLoss < curLoss) {
+        poses = candPoses;
+        lmCoords = candLm;
+        curLoss = candLoss;
+        lambda = Math.max(1e-5, lambda * 0.4);
+        if (maxPoseStep < 1e-5) break;
+      } else {
+        lambda = Math.min(1e5, lambda * 5);
+      }
+    }
+
+    // Sanity check newest keyframe pose before writing back.
+    const latestOrig = this.keyframes[M - 1].pose;
+    const latestOpt = poses[M - 1];
+    const origC = getCameraCenterInBoard(latestOrig);
+    const optC = getCameraCenterInBoard({
+      R: latestOpt.R,
+      t: latestOpt.t,
+      reprojErrorPx: 0,
+      visibleTagIds: [],
+      timestampMs: 0,
+    });
+    if (
+      !optC.every(Number.isFinite) ||
+      optC[2] < 0.025 ||
+      Math.hypot(optC[0] - origC[0], optC[1] - origC[1], optC[2] - origC[2]) > 0.12
+    ) {
+      return null;
+    }
+
+    // Write BA-refined poses and 3D landmarks back to keyframes, active tracks, and persistent map.
+    for (let j = 0; j < M; j++) {
+      this.keyframes[j].pose = {
+        ...this.keyframes[j].pose,
+        R: poses[j].R,
+        t: poses[j].t,
+      };
+    }
+
+    for (let l = 0; l < L; l++) {
+      const id = activeLandmarks[l].id;
+      const [X, Y, Z] = lmCoords[l];
+      const tr = trackById.get(id);
+      if (tr) {
+        tr.X = X;
+        tr.Y = Y;
+        tr.Z = Z;
+      }
+      const mp = this.mapPoints.get(id);
+      if (mp) {
+        mp.X = X;
+        mp.Y = Y;
+        mp.Z = Z;
+      }
+    }
+
+    return this.keyframes[M - 1].pose;
+  }
+
   private seedNewTracks(
     level0: { width: number; height: number; data: Uint8Array },
-    K: CameraIntrinsics,
+    K: DistortedCameraIntrinsics,
     pose: BoardCameraPose,
   ): void {
     const needed = this.maxTracks - this.tracks.length;
@@ -564,7 +1139,7 @@ export class VisualFeatureSlam {
  */
 function solvePoseRansacLm(
   tracks: ActiveTrack[],
-  K: CameraIntrinsics,
+  K: DistortedCameraIntrinsics,
   priorPose: BoardCameraPose,
 ): { R: number[]; t: [number, number, number]; reprojErrorPx: number; inlierIndices: number[] } | null {
   const n = tracks.length;
@@ -636,7 +1211,7 @@ function solvePoseRansacLm(
 
 function collectInliers(
   corrs: Correspondence2D3D[],
-  K: CameraIntrinsics,
+  K: DistortedCameraIntrinsics,
   R: number[],
   t: [number, number, number],
   threshPx: number,
@@ -659,7 +1234,7 @@ function collectInliers(
 function triangulateTwoView(
   pose1: BoardCameraPose,
   pose2: BoardCameraPose,
-  K: CameraIntrinsics,
+  K: DistortedCameraIntrinsics,
   u1: number,
   v1: number,
   u2: number,
@@ -703,13 +1278,12 @@ function triangulateTwoView(
 
 function pixelRayBoardDir(
   pose: BoardCameraPose,
-  K: CameraIntrinsics,
+  K: DistortedCameraIntrinsics,
   u: number,
   v: number,
 ): [number, number, number] {
   const { R } = pose;
-  const dx = (u - K.cx) / K.fx;
-  const dy = (v - K.cy) / K.fy;
+  const [dx, dy] = undistortPixelToNormalized(u, v, K);
   const dz = 1;
   const bx = R[0] * dx + R[3] * dy + R[6] * dz;
   const by = R[1] * dx + R[4] * dy + R[7] * dz;
@@ -1006,6 +1580,55 @@ function extractNormalizedPatch5x5(
   return out;
 }
 
+function matchRbriefLocalWindow(
+  img: { width: number; height: number; data: Uint8Array },
+  refDesc: Uint32Array,
+  u0: number,
+  v0: number,
+  radius: number,
+): { u: number; v: number; score: number; orientationRad: number } | null {
+  let bestScore = -1;
+  let bestU = u0;
+  let bestV = v0;
+  let bestOri = 0;
+
+  const cu = Math.round(u0);
+  const cv = Math.round(v0);
+  for (let dv = -radius; dv <= radius; dv += 2) {
+    for (let du = -radius; du <= radius; du += 2) {
+      const desc = extractRbriefDescriptor(img.data, img.width, img.height, cu + du, cv + dv);
+      if (!desc) continue;
+      const score = rbriefSimilarity(desc.words, refDesc);
+      if (score > bestScore) {
+        bestScore = score;
+        bestU = cu + du;
+        bestV = cv + dv;
+        bestOri = desc.orientationRad;
+      }
+    }
+  }
+  if (bestScore < 0.65) return null;
+
+  // Fine 1-px refinement around coarse peak.
+  const fu = bestU;
+  const fv = bestV;
+  for (let dv = -1; dv <= 1; dv++) {
+    for (let du = -1; du <= 1; du++) {
+      if (du === 0 && dv === 0) continue;
+      const desc = extractRbriefDescriptor(img.data, img.width, img.height, fu + du, fv + dv);
+      if (!desc) continue;
+      const score = rbriefSimilarity(desc.words, refDesc);
+      if (score > bestScore) {
+        bestScore = score;
+        bestU = fu + du;
+        bestV = fv + dv;
+        bestOri = desc.orientationRad;
+      }
+    }
+  }
+  return { u: bestU, v: bestV, score: bestScore, orientationRad: bestOri };
+}
+
 function matchPatchLocalWindow(
   img: { width: number; height: number; data: Uint8Array },
   refPatch: Float32Array,
@@ -1214,4 +1837,124 @@ function blendPoses(
     visibleTagIds,
     timestampMs,
   };
+}
+
+function computeProjectionDerivs(
+  R: number[],
+  t: [number, number, number],
+  K: DistortedCameraIntrinsics,
+  X: number,
+  Y: number,
+  Z: number,
+  uObs: number,
+  vObs: number,
+  k1: number,
+  k2: number,
+  hasDist: boolean,
+): {
+  ru: number;
+  rv: number;
+  err: number;
+  Jpu: [number, number, number, number, number, number];
+  Jpv: [number, number, number, number, number, number];
+  JXu: [number, number, number];
+  JXv: [number, number, number];
+} | null {
+  const rx = R[0] * X + R[1] * Y + R[2] * Z;
+  const ry = R[3] * X + R[4] * Y + R[5] * Z;
+  const rz = R[6] * X + R[7] * Y + R[8] * Z;
+  const xc = rx + t[0];
+  const yc = ry + t[1];
+  const zc = rz + t[2];
+  if (zc <= 0.03) return null;
+
+  const invZ = 1 / zc;
+  const xn = xc * invZ;
+  const yn = yc * invZ;
+  let xd = xn;
+  let yd = yn;
+  let dux: number;
+  let duy: number;
+  let duz: number;
+  let dvx: number;
+  let dvy: number;
+  let dvz: number;
+
+  if (!hasDist) {
+    const invZ2 = invZ * invZ;
+    dux = K.fx * invZ;
+    duy = 0;
+    duz = -K.fx * xc * invZ2;
+    dvx = 0;
+    dvy = K.fy * invZ;
+    dvz = -K.fy * yc * invZ2;
+  } else {
+    const r2 = xn * xn + yn * yn;
+    const D = 1 + k1 * r2 + k2 * r2 * r2;
+    const dDdr2 = k1 + 2 * k2 * r2;
+    xd = xn * D;
+    yd = yn * D;
+    const dxd_dxn = D + 2 * xn * xn * dDdr2;
+    const dxd_dyn = 2 * xn * yn * dDdr2;
+    const dyd_dxn = dxd_dyn;
+    const dyd_dyn = D + 2 * yn * yn * dDdr2;
+    dux = K.fx * dxd_dxn * invZ;
+    duy = K.fx * dxd_dyn * invZ;
+    duz = -K.fx * (dxd_dxn * xn + dxd_dyn * yn) * invZ;
+    dvx = K.fy * dyd_dxn * invZ;
+    dvy = K.fy * dyd_dyn * invZ;
+    dvz = -K.fy * (dyd_dxn * xn + dyd_dyn * yn) * invZ;
+  }
+
+  const ru = K.fx * xd + K.cx - uObs;
+  const rv = K.fy * yd + K.cy - vObs;
+  const err = Math.hypot(ru, rv);
+
+  const Jpu: [number, number, number, number, number, number] = [
+    -duy * rz + duz * ry,
+    dux * rz - duz * rx,
+    -dux * ry + duy * rx,
+    dux,
+    duy,
+    duz,
+  ];
+  const Jpv: [number, number, number, number, number, number] = [
+    -dvy * rz + dvz * ry,
+    dvx * rz - dvz * rx,
+    -dvx * ry + dvy * rx,
+    dvx,
+    dvy,
+    dvz,
+  ];
+  const JXu: [number, number, number] = [
+    dux * R[0] + duy * R[3] + duz * R[6],
+    dux * R[1] + duy * R[4] + duz * R[7],
+    dux * R[2] + duy * R[5] + duz * R[8],
+  ];
+  const JXv: [number, number, number] = [
+    dvx * R[0] + dvy * R[3] + dvz * R[6],
+    dvx * R[1] + dvy * R[4] + dvz * R[7],
+    dvx * R[2] + dvy * R[5] + dvz * R[8],
+  ];
+
+  return { ru, rv, err, Jpu, Jpv, JXu, JXv };
+}
+
+function invert3x3(M: Float64Array): number[] | null {
+  const a = M[0], b = M[1], c = M[2];
+  const d = M[3], e = M[4], f = M[5];
+  const g = M[6], h = M[7], i = M[8];
+  const A = e * i - f * h;
+  const B = -(d * i - f * g);
+  const C = d * h - e * g;
+  const D = -(b * i - c * h);
+  const E = a * i - c * g;
+  const F = -(a * h - b * g);
+  const G = b * f - c * e;
+  const H = -(a * f - c * d);
+  const I = a * e - b * d;
+  const det = a * A + b * B + c * C;
+  if (Math.abs(det) < 1e-12) return null;
+  const inv = 1 / det;
+  return [A * inv, D * inv, G * inv, B * inv, E * inv, H * inv, C * inv, F * inv, I * inv];
 }

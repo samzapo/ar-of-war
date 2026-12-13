@@ -2,6 +2,7 @@ import type { ScanReconstructionDiagnostics } from '../debug/debugRecorder';
 import { BoardTagSpec, SupportPlane } from '../types/game';
 import {
   OrbitScanError,
+  OrbitScanOptions,
   OrbitScanView,
   runOrbitScanReconstruction,
   ScanTargetKind,
@@ -19,6 +20,10 @@ export interface ScanWorkerRequest {
   tagSpecs: BoardTagSpec[];
   views: OrbitScanView[];
   collectDiagnostics?: boolean;
+  options?: Pick<
+    OrbitScanOptions,
+    'gridXY' | 'gridZ' | 'adaptiveResolution' | 'usePhotometricCarving' | 'bakeUvTexture' | 'textureSize'
+  >;
 }
 
 export interface ScanWorkerSuccess {
@@ -39,6 +44,7 @@ export interface ScanWorkerSuccess {
   calibratedFovDeg: number;
   elapsedMs: number;
   diagnostics?: ScanReconstructionDiagnostics;
+  reconstructionMode?: 'tsdf' | 'photometric-vh' | 'visual-hull';
 }
 
 export interface ScanWorkerError {
@@ -51,7 +57,7 @@ export interface ScanWorkerError {
 
 export type ScanWorkerResponse = ScanWorkerSuccess | ScanWorkerError;
 
-// Dedicated module Web Worker: runs 3D carving, Surface Nets, coloring, and GLB encoding off the UI thread.
+// Dedicated module Web Worker: runs 3D TSDF/photometric carving, Surface Nets, UV atlas baking, and GLB encoding off the UI thread.
 const workerScope = self as unknown as {
   onmessage: ((ev: MessageEvent<ScanWorkerRequest>) => void) | null;
   postMessage: (msg: ScanWorkerResponse, transfer?: Transferable[]) => void;
@@ -61,6 +67,7 @@ workerScope.onmessage = async (ev: MessageEvent<ScanWorkerRequest>) => {
   const req = ev.data;
   try {
     const result = await runOrbitScanReconstruction(req.views, req.volume, req.kind, req.name, {
+      ...req.options,
       tagSpecs: req.tagSpecs,
       collectDiagnostics: req.collectDiagnostics,
     });
@@ -82,6 +89,7 @@ workerScope.onmessage = async (ev: MessageEvent<ScanWorkerRequest>) => {
       calibratedFovDeg: result.calibratedFovDeg,
       elapsedMs: result.elapsedMs,
       diagnostics: result.diagnostics,
+      reconstructionMode: result.reconstructionMode,
     };
     workerScope.postMessage(msg, [result.glbBuffer]);
   } catch (err) {

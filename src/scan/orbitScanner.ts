@@ -12,7 +12,7 @@ import {
   solveBoardPoseFromTags,
 } from '../vision/pnpSolver';
 import { precomputeDepthMapsForViews } from './depthEstimator';
-import { computeDeterministicAlphaMatte, precomputeNeuralMattesForViews } from './neuralMatting';
+import { precomputeNeuralMattesForViews } from './neuralMatting';
 import {
   buildFastViewProjectors,
   carvePhotometricConcavities,
@@ -110,7 +110,7 @@ export interface OrbitScanOptions {
   usePhotometricCarving?: boolean;
   /** Bake a UV-mapped PNG texture atlas into the reconstructed mesh & .glb (default true). */
   bakeUvTexture?: boolean;
-  /** Target square UV texture atlas size in pixels (default 256, or 512 in adaptive/depth/16+ view mode). */
+  /** Target square UV texture atlas size in pixels (default 256, or 384 in adaptive/depth/16+ view mode). */
   textureSize?: number;
 }
 
@@ -188,28 +188,62 @@ export function getNominalCoasterScanVolume(
   };
 }
 
+function pnpSupportsRadialDistortion(): boolean {
+  const pose: BoardCameraPose = {
+    R: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+    t: [0, 0, 1],
+    reprojErrorPx: 0,
+    visibleTagIds: [],
+    timestampMs: 0,
+  };
+  const base = projectBoardPoint(pose, { fx: 500, fy: 500, cx: 250, cy: 250, width: 500, height: 500 }, [0.25, 0.25, 0]);
+  const dist = projectBoardPoint(
+    pose,
+    { fx: 500, fy: 500, cx: 250, cy: 250, width: 500, height: 500, k1: 0.2 } as ScanCameraIntrinsics,
+    [0.25, 0.25, 0],
+  );
+  return Math.abs(base.u - dist.u) > 0.1;
+}
+
 /**
  * Automatically detects whether the user printed the current 60 mm ink-saver mini coaster
  * or the legacy 62 mm dark coaster, discovers the phone camera's true vertical FOV (focal length)
- * via 1D golden-section minimization of mean PnP reprojection error, and re-solves every captured
- * view's instantaneous 6-DoF pose with the calibrated intrinsics.
+ * and optional radial distortion (k1, k2) via golden-section / coordinate minimization of mean PnP
+ * reprojection error, and re-solves every captured view's instantaneous 6-DoF pose.
  */
 export function autoCalibrateViewsFromTags(
   views: OrbitScanView[],
   tagSpecs: BoardTagSpec[],
   fallbackFovDeg = 60,
-): { views: OrbitScanView[]; calibratedFovDeg: number; resolvedTagSpecs: BoardTagSpec[] } {
+  options: { calibrateDistortion?: boolean } = {},
+): {
+  views: OrbitScanView[];
+  calibratedFovDeg: number;
+  resolvedTagSpecs: BoardTagSpec[];
+  calibratedDistortion?: { k1: number; k2: number };
+} {
   const multiTagViews = views.filter((v) => (v.detectedTags?.length ?? 0) >= 2);
   if (multiTagViews.length < 2) {
     return { views, calibratedFovDeg: fallbackFovDeg, resolvedTagSpecs: tagSpecs };
   }
 
+  const seedK1 = views.find((v) => Number.isFinite(v.intrinsics.k1))?.intrinsics.k1 ?? 0;
+  const seedK2 = views.find((v) => Number.isFinite(v.intrinsics.k2))?.intrinsics.k2 ?? 0;
+
+  const makeK = (w: number, h: number, fovDeg: number, k1 = seedK1, k2 = seedK2): ScanCameraIntrinsics => {
+    const base = estimateCameraIntrinsics(w, h, fovDeg);
+    if (Math.abs(k1) > 1e-8 || Math.abs(k2) > 1e-8) {
+      return { ...base, k1, k2 };
+    }
+    return base;
+  };
+
   const calibrateForSpecs = (specs: BoardTagSpec[]) => {
-    const evalFov = (fovDeg: number): number => {
+    const evalParams = (fovDeg: number, k1 = seedK1, k2 = seedK2): number => {
       let errSum = 0;
       let count = 0;
       for (const v of multiTagViews) {
-        const K = estimateCameraIntrinsics(v.width, v.height, fovDeg);
+        const K = makeK(v.width, v.height, fovDeg, k1, k2);
         const pose = solveBoardPoseFromTags(v.detectedTags!, specs, K, v.pose.timestampMs, v.pose);
         if (pose && Number.isFinite(pose.reprojErrorPx)) {
           // Cap outlier contribution cleanly so 1 blurry view cannot pull focal length calibration.
@@ -229,8 +263,8 @@ export function autoCalibrateViewsFromTags(
     const invPhi = (Math.sqrt(5) - 1) / 2;
     let c = hi - invPhi * (hi - lo);
     let d = lo + invPhi * (hi - lo);
-    let fc = evalFov(c);
-    let fd = evalFov(d);
+    let fc = evalParams(c);
+    let fd = evalParams(d);
 
     for (let iter = 0; iter < 14; iter++) {
       if (fc < fd) {
@@ -238,19 +272,61 @@ export function autoCalibrateViewsFromTags(
         d = c;
         fd = fc;
         c = hi - invPhi * (hi - lo);
-        fc = evalFov(c);
+        fc = evalParams(c);
       } else {
         lo = c;
         c = d;
         fc = fd;
         d = lo + invPhi * (hi - lo);
-        fd = evalFov(d);
+        fd = evalParams(d);
       }
     }
 
-    const bestFov = 0.5 * (lo + hi);
-    const meanErr = evalFov(bestFov);
-    return { bestFov, meanErr, specs };
+    let bestFov = 0.5 * (lo + hi);
+    let bestK1 = seedK1;
+    let bestK2 = seedK2;
+    let meanErr = evalParams(bestFov, bestK1, bestK2);
+
+    // Optional joint radial distortion (k1, k2) coordinate search when >= 3 multi-tag views & PnP supports it.
+    if (options.calibrateDistortion !== false && multiTagViews.length >= 3 && pnpSupportsRadialDistortion()) {
+      const baseErr = meanErr;
+      let curK1 = bestK1;
+      let curK2 = bestK2;
+      let curFov = bestFov;
+      let curErr = baseErr;
+      for (const step of [0.08, 0.03, 0.01]) {
+        for (const dk1 of [-step, 0, step]) {
+          for (const dk2 of [-step * 0.5, 0, step * 0.5]) {
+            if (dk1 === 0 && dk2 === 0) continue;
+            const nk1 = Math.max(-0.35, Math.min(0.35, curK1 + dk1));
+            const nk2 = Math.max(-0.25, Math.min(0.25, curK2 + dk2));
+            const e = evalParams(curFov, nk1, nk2);
+            if (e + 1e-4 < curErr) {
+              curErr = e;
+              curK1 = nk1;
+              curK2 = nk2;
+            }
+          }
+        }
+        for (const df of [-1.2, 0, 1.2]) {
+          if (df === 0) continue;
+          const nf = Math.max(36, Math.min(92, curFov + df));
+          const e = evalParams(nf, curK1, curK2);
+          if (e + 1e-4 < curErr) {
+            curErr = e;
+            curFov = nf;
+          }
+        }
+      }
+      if (curErr + 0.08 < baseErr) {
+        bestFov = curFov;
+        bestK1 = curK1;
+        bestK2 = curK2;
+        meanErr = curErr;
+      }
+    }
+
+    return { bestFov, bestK1, bestK2, meanErr, specs };
   };
 
   // Check if these are the 4 cardinal mini coaster tags (#30..#33); if so, test both 60 mm (current)
@@ -278,7 +354,13 @@ export function autoCalibrateViewsFromTags(
   }
 
   const refinedViews = views.map((v) => {
-    const K = estimateCameraIntrinsics(v.width, v.height, best.bestFov);
+    const k1 = best.bestK1 !== 0 ? best.bestK1 : v.intrinsics.k1;
+    const k2 = best.bestK2 !== 0 ? best.bestK2 : v.intrinsics.k2;
+    const baseK = estimateCameraIntrinsics(v.width, v.height, best.bestFov);
+    const K: ScanCameraIntrinsics =
+      k1 !== undefined || k2 !== undefined
+        ? { ...baseK, ...(k1 !== undefined ? { k1 } : {}), ...(k2 !== undefined ? { k2 } : {}) }
+        : baseK;
     if (v.detectedTags && v.detectedTags.length >= 1) {
       const solved = solveBoardPoseFromTags(v.detectedTags, best.specs, K, v.pose.timestampMs, v.pose);
       if (solved && solved.reprojErrorPx < 5.0) {
@@ -288,7 +370,17 @@ export function autoCalibrateViewsFromTags(
     return { ...v, intrinsics: K };
   });
 
-  return { views: refinedViews, calibratedFovDeg: best.bestFov, resolvedTagSpecs: best.specs };
+  const calibratedDistortion =
+    Math.abs(best.bestK1) > 1e-6 || Math.abs(best.bestK2) > 1e-6
+      ? { k1: best.bestK1, k2: best.bestK2 }
+      : undefined;
+
+  return {
+    views: refinedViews,
+    calibratedFovDeg: best.bestFov,
+    resolvedTagSpecs: best.specs,
+    ...(calibratedDistortion ? { calibratedDistortion } : {}),
+  };
 }
 
 /** Projects the 3D scan cylinder into an image ROI `[x0, y0, x1, y1]` plus per-row cylinder left/right edges. */
@@ -346,6 +438,13 @@ export function extractOrbitForegroundMask(
 ): Uint8Array {
   if (view.mask && view.mask.length === view.width * view.height) {
     return view.mask;
+  }
+  if (view.alphaMask && view.alphaMask.length === view.width * view.height) {
+    const out = new Uint8Array(view.alphaMask.length);
+    for (let i = 0; i < out.length; i++) {
+      if (view.alphaMask[i] >= 0.45) out[i] = 1;
+    }
+    return out;
   }
 
   const { width, height, rgba, pose, intrinsics } = view;
@@ -1232,6 +1331,9 @@ export function extractMultiViewPlaneParallaxMasks(
   if (views.every((v) => v.mask && v.mask.length === v.width * v.height)) {
     return views.map((v) => v.mask!);
   }
+  if (views.every((v) => (v.mask && v.mask.length === v.width * v.height) || (v.alphaMask && v.alphaMask.length === v.width * v.height))) {
+    return views.map((v) => extractOrbitForegroundMask(v, volume, tagSpecs));
+  }
   if (views.length < 4) {
     return views.map((v) => extractOrbitForegroundMask(v, volume, tagSpecs));
   }
@@ -1842,12 +1944,13 @@ function selectInlierViewIndices(views: OrbitScanView[]): number[] {
 }
 
 /**
- * Reconstructs a watertight, vertex-colored, metric 3D surface mesh from calibrated multi-view
- * orbit images around a fiducial anchor using:
- *  1. High-resolution strict visual-hull voxel carving (auto-discovers exact metric object scale!)
- *  2. Largest-component 3D denoising + subtle smoothing
- *  3. Naive Surface Nets watertight surface extraction + Taubin zero-shrink smoothing
- *  4. Normal-weighted, visibility-checked multi-view RGB vertex coloring
+ * Reconstructs a watertight, UV-textured & vertex-colored, metric 3D surface mesh from calibrated
+ * multi-view orbit images around a fiducial anchor using:
+ *  1. Weighted Volumetric TSDF Fusion (when per-view depth maps are present) OR Soft-Alpha Visual Hull +
+ *     Multi-View Photometric Consistency Space Carving (carves concavities when depth maps are absent)
+ *  2. Largest-component 3D denoising + subtle scalar smoothing
+ *  3. Naive Surface Nets watertight surface extraction + gentle 1-pass curvature-preserving Taubin smoothing
+ *  4. Visibility-checked, normal-weighted multi-view vertex coloring + UV PNG texture atlas baking
  */
 export function reconstructMeshDataFromOrbitViews(
   views: OrbitScanView[],
@@ -1859,15 +1962,20 @@ export function reconstructMeshDataFromOrbitViews(
     tagSpecs?: BoardTagSpec[];
     precomputedMasks?: Uint8Array[];
     normalizedRgbas?: Uint8ClampedArray[];
+    adaptiveResolution?: boolean;
+    usePhotometricCarving?: boolean;
+    bakeUvTexture?: boolean;
+    textureSize?: number;
   } = {},
 ): ReconstructedMeshData {
   if (views.length < 3) {
     throw new Error('Need at least 3 orbit viewpoints to reconstruct a 3D mesh.');
   }
 
-  const nx = options.gridXY ?? 56;
-  const ny = options.gridXY ?? 56;
-  const nz = options.gridZ ?? 64;
+  const hasDepth = views.filter((v) => v.depthMap && v.depthMap.length === v.width * v.height).length >= 3;
+  const nx = options.gridXY ?? (options.adaptiveResolution || hasDepth || views.length >= 16 ? 88 : 56);
+  const ny = options.gridXY ?? (options.adaptiveResolution || hasDepth || views.length >= 16 ? 88 : 56);
+  const nz = options.gridZ ?? (options.adaptiveResolution || hasDepth || views.length >= 16 ? 96 : 64);
   // Strict visual-hull consensus prevents uncarved wings and shadow halos from inflating metric bounds.
   const defaultConsensus =
     views.length >= 11 ? 0.89 : views.length >= 9 ? 0.85 : views.length >= 7 ? 0.81 : 0.78;
@@ -1888,13 +1996,12 @@ export function reconstructMeshDataFromOrbitViews(
   const activeViews = inlierIdxs.map((i) => views[i]);
   const activeMasks = inlierIdxs.map((i) => masks[i]);
   const activeRgbas = inlierIdxs.map((i) => prepared.normRgbas[i]);
+  const projectors = buildFastViewProjectors(activeViews);
 
   // 2. Carve padded 3D occupancy scalar field (1-voxel zero border guarantees watertight surface).
   const px = nx + 2;
   const py = ny + 2;
   const pz = nz + 2;
-  const rawField = new Float32Array(px * py * pz);
-  const field = new Float32Array(px * py * pz);
   const dx = (volume.radiusM * 2) / nx;
   const dy = (volume.radiusM * 2) / ny;
   const dz = volume.heightM / nz;
@@ -1903,59 +2010,32 @@ export function reconstructMeshDataFromOrbitViews(
   // Lift carving 1.5 mm above z = 0 so flat coaster ink/crosshairs and floor shadows never carve as a bottom slab.
   const zStart = volume.baseZM + 0.0015;
 
-  const idx3 = (ix: number, iy: number, iz: number) => (iz * py + iy) * px + ix;
+  const grid: GridSpec = { nx, ny, nz, px, py, pz, dx, dy, dz, xStart, yStart, zStart };
 
-  for (let iz = 0; iz < nz; iz++) {
-    const wz = zStart + (iz + 0.5) * dz;
-    for (let iy = 0; iy < ny; iy++) {
-      const wy = yStart + (iy + 0.5) * dy;
-      for (let ix = 0; ix < nx; ix++) {
-        const wx = xStart + (ix + 0.5) * dx;
-        const relX = wx - volume.centerXM;
-        const relY = wy - volume.centerYM;
-        if (relX * relX + relY * relY > volume.radiusM * volume.radiusM * 1.05) continue;
+  const activeDepthCount = activeViews.filter(
+    (v) => v.depthMap && v.depthMap.length === v.width * v.height,
+  ).length;
 
-        let seen = 0;
-        let hits = 0;
-        for (let k = 0; k < activeViews.length; k++) {
-          const v = activeViews[k];
-          const p = projectBoardPoint(v.pose, v.intrinsics, [wx, wy, wz]);
-          if (p.zCam <= 0.03) continue;
-          const u = Math.round(p.u);
-          const vp = Math.round(p.v);
-          if (u < 0 || u >= v.width || vp < 0 || vp >= v.height) continue;
-          seen++;
-          if (activeMasks[k][vp * v.width + u] > 0) hits++;
-        }
+  let carved =
+    activeDepthCount >= 3
+      ? fuseDepthMapsToTsdf(activeViews, projectors, activeMasks, volume, grid, consensusThreshold)
+      : (() => {
+          const vh = computeVisualHullField(activeViews, projectors, activeMasks, volume, grid, consensusThreshold);
+          if (options.usePhotometricCarving !== false && activeViews.length >= 4 && vh.occupiedVoxels >= 28) {
+            return carvePhotometricConcavities(vh, activeViews, projectors, activeMasks, activeRgbas, grid);
+          }
+          return { ...vh, mode: 'visual-hull' as const, carvedConcavityVoxels: 0 };
+        })();
 
-        if (seen >= Math.min(4, activeViews.length)) {
-          rawField[idx3(ix + 1, iy + 1, iz + 1)] = hits / seen;
-        }
-      }
-    }
-  }
-
-  let effectiveThreshold = consensusThreshold;
-  let occupiedVoxels = 0;
-  for (const candThresh of [consensusThreshold, Math.min(consensusThreshold, 0.78), 0.7]) {
-    field.fill(0);
-    for (let i = 0; i < rawField.length; i++) {
-      if (rawField[i] >= candThresh) field[i] = rawField[i];
-    }
-    keepLargestConnectedComponent3D(field, px, py, pz, candThresh);
-    occupiedVoxels = 0;
-    for (let i = 0; i < field.length; i++) {
-      if (field[i] >= candThresh) occupiedVoxels++;
-    }
-    effectiveThreshold = candThresh;
-    if (occupiedVoxels >= 14) break;
-  }
-
-  if (occupiedVoxels < 10) {
+  if (carved.occupiedVoxels < 10) {
     throw new Error(
       'Could not isolate the model inside the fiducial ring. Keep the coaster flat, avoid overlapping the tags, and ensure good lighting.',
     );
   }
+
+  const field = carved.field;
+  const effectiveThreshold = carved.effectiveThreshold;
+  const occupiedVoxels = carved.occupiedVoxels;
 
   const smooth = smoothScalarField3D(field, px, py, pz);
   // Iso-level 0.52 aligns the Surface Nets mesh cleanly on the true silhouette boundary rather than +1 voxel outside.
@@ -1964,13 +2044,17 @@ export function reconstructMeshDataFromOrbitViews(
     throw new Error('Surface extraction produced an empty mesh.');
   }
 
-  taubinSmoothMesh(rawMesh.positions, rawMesh.indices, 2);
-  const normals = computeVertexNormals(rawMesh.positions, rawMesh.indices);
-  const colors = projectVertexColorsFromViews(
-    rawMesh.positions,
-    normals,
-    rawMesh.indices,
+  // Gentle 1-pass curvature-preserving Taubin smoothing keeps miniature sharp details crisp.
+  taubinSmoothMesh(rawMesh.positions, rawMesh.indices, 1);
+  let finalPositions = rawMesh.positions;
+  let finalIndices = rawMesh.indices;
+  let finalNormals = computeVertexNormals(finalPositions, finalIndices);
+  let finalColors = projectVertexColorsFromViews(
+    finalPositions,
+    finalNormals,
+    finalIndices,
     activeViews,
+    projectors,
     activeMasks,
     activeRgbas,
     field,
@@ -1986,6 +2070,48 @@ export function reconstructMeshDataFromOrbitViews(
     effectiveThreshold,
   );
 
+  let uvs: Float32Array | undefined;
+  let texturePng: Uint8Array | undefined;
+  let textureWidth: number | undefined;
+  let textureHeight: number | undefined;
+
+  if (options.bakeUvTexture !== false) {
+    const texSize =
+      options.textureSize ??
+      (activeDepthCount >= 3 || activeViews.length >= 16 || options.adaptiveResolution ? 384 : 256);
+    const baked = bakeUvTextureAtlas(
+      finalPositions,
+      finalNormals,
+      finalColors,
+      finalIndices,
+      activeViews,
+      projectors,
+      activeMasks,
+      activeRgbas,
+      field,
+      px,
+      py,
+      pz,
+      xStart - dx,
+      yStart - dy,
+      zStart - dz,
+      dx,
+      dy,
+      dz,
+      effectiveThreshold,
+      texSize,
+      texSize,
+    );
+    finalPositions = baked.positions;
+    finalNormals = baked.normals;
+    finalColors = baked.colors;
+    finalIndices = baked.indices;
+    uvs = baked.uvs;
+    texturePng = baked.texturePng;
+    textureWidth = baked.textureWidth;
+    textureHeight = baked.textureHeight;
+  }
+
   // Auto-tight-crop into centered object-local coordinates with exact metric base at Z = 0.
   let minX = Infinity;
   let maxX = -Infinity;
@@ -1993,11 +2119,11 @@ export function reconstructMeshDataFromOrbitViews(
   let maxY = -Infinity;
   let minZ = Infinity;
   let maxZ = -Infinity;
-  const vCount = rawMesh.positions.length / 3;
+  const vCount = finalPositions.length / 3;
   for (let i = 0; i < vCount; i++) {
-    const x = rawMesh.positions[i * 3];
-    const y = rawMesh.positions[i * 3 + 1];
-    const z = rawMesh.positions[i * 3 + 2];
+    const x = finalPositions[i * 3];
+    const y = finalPositions[i * 3 + 1];
+    const z = finalPositions[i * 3 + 2];
     if (x < minX) minX = x;
     if (x > maxX) maxX = x;
     if (y < minY) minY = y;
@@ -2009,18 +2135,20 @@ export function reconstructMeshDataFromOrbitViews(
   const cx = 0.5 * (minX + maxX);
   const cy = 0.5 * (minY + maxY);
   for (let i = 0; i < vCount; i++) {
-    rawMesh.positions[i * 3] -= cx;
-    rawMesh.positions[i * 3 + 1] -= cy;
-    rawMesh.positions[i * 3 + 2] -= minZ;
+    finalPositions[i * 3] -= cx;
+    finalPositions[i * 3 + 1] -= cy;
+    finalPositions[i * 3 + 2] -= minZ;
   }
 
   return {
-    positions: rawMesh.positions,
-    normals,
-    colors,
-    indices: rawMesh.indices,
+    positions: finalPositions,
+    normals: finalNormals,
+    colors: finalColors,
+    indices: finalIndices,
+    ...(uvs ? { uvs } : {}),
+    ...(texturePng ? { texturePng, textureWidth, textureHeight } : {}),
     vertexCount: vCount,
-    triangleCount: rawMesh.indices.length / 3,
+    triangleCount: finalIndices.length / 3,
     sizeM: [maxX - minX, maxY - minY, maxZ - minZ],
     occupiedVoxels,
   };
@@ -2103,6 +2231,7 @@ export function extractSupportPlanesFromMeshData(
  * Encodes a Board Z-up ReconstructedMeshData into a standard glTF 2.0 binary (.glb) ArrayBuffer
  * (converted to glTF Y-up convention: x' = x, y' = z, z' = -y) with zero browser-only FileReader
  * dependencies—works identically on mobile browsers, Web Workers, and Node tests.
+ * Embeds `TEXCOORD_0` + `baseColorTexture` PNG image buffer when present alongside `COLOR_0`.
  */
 export function encodeScanToGlbBinary(meshData: ReconstructedMeshData, name = 'scanned-asset'): ArrayBuffer {
   const vCount = meshData.vertexCount;
@@ -2142,24 +2271,68 @@ export function encodeScanToGlbBinary(meshData: ReconstructedMeshData, name = 's
 
   const colGltf = new Float32Array(meshData.colors);
   const idxGltf = new Uint32Array(meshData.indices);
+  const hasTexturedAtlas =
+    Boolean(meshData.uvs && meshData.uvs.length === vCount * 2) &&
+    Boolean(meshData.texturePng && meshData.texturePng.byteLength > 0);
+  const uvGltf = hasTexturedAtlas ? new Float32Array(meshData.uvs!) : null;
+  const pngBytes = hasTexturedAtlas ? meshData.texturePng! : null;
 
   const posBytes = posGltf.byteLength;
   const normBytes = normGltf.byteLength;
   const colBytes = colGltf.byteLength;
+  const uvBytes = uvGltf ? uvGltf.byteLength : 0;
   const idxBytes = idxGltf.byteLength;
-  const binRawLength = posBytes + normBytes + colBytes + idxBytes;
+  const pngBytesLen = pngBytes ? pngBytes.byteLength : 0;
+  const binRawLength = posBytes + normBytes + colBytes + uvBytes + idxBytes + pngBytesLen;
   const binPaddedLength = (binRawLength + 3) & ~3;
 
-  const gltfJson = {
+  const bufferViews: Array<Record<string, unknown>> = [
+    { buffer: 0, byteOffset: 0, byteLength: posBytes, target: 34962 },
+    { buffer: 0, byteOffset: posBytes, byteLength: normBytes, target: 34962 },
+    { buffer: 0, byteOffset: posBytes + normBytes, byteLength: colBytes, target: 34962 },
+  ];
+  const accessors: Array<Record<string, unknown>> = [
+    { bufferView: 0, componentType: 5126, count: vCount, type: 'VEC3', min: [minX, minY, minZ], max: [maxX, maxY, maxZ] },
+    { bufferView: 1, componentType: 5126, count: vCount, type: 'VEC3' },
+    { bufferView: 2, componentType: 5126, count: vCount, type: 'VEC3' },
+  ];
+
+  let nextOffset = posBytes + normBytes + colBytes;
+  const attributes: Record<string, number> = { POSITION: 0, NORMAL: 1, COLOR_0: 2 };
+
+  if (uvGltf) {
+    const uvBvIdx = bufferViews.length;
+    bufferViews.push({ buffer: 0, byteOffset: nextOffset, byteLength: uvBytes, target: 34962 });
+    const uvAccIdx = accessors.length;
+    accessors.push({ bufferView: uvBvIdx, componentType: 5126, count: vCount, type: 'VEC2' });
+    attributes.TEXCOORD_0 = uvAccIdx;
+    nextOffset += uvBytes;
+  }
+
+  const idxBvIdx = bufferViews.length;
+  bufferViews.push({ buffer: 0, byteOffset: nextOffset, byteLength: idxBytes, target: 34963 });
+  const idxAccIdx = accessors.length;
+  accessors.push({ bufferView: idxBvIdx, componentType: 5125, count: iCount, type: 'SCALAR' });
+  nextOffset += idxBytes;
+
+  let pngBvIdx = -1;
+  if (pngBytes) {
+    pngBvIdx = bufferViews.length;
+    bufferViews.push({ buffer: 0, byteOffset: nextOffset, byteLength: pngBytesLen });
+    nextOffset += pngBytesLen;
+  }
+
+  const gltfJson: Record<string, unknown> = {
     asset: { version: '2.0', generator: 'AR-of-War OrbitScanner' },
     scene: 0,
     scenes: [{ name, nodes: [0] }],
     nodes: [{ name, mesh: 0 }],
     materials: [
       {
-        name: 'ScannedVertexColorMat',
+        name: hasTexturedAtlas ? 'ScannedTexturedMat' : 'ScannedVertexColorMat',
         pbrMetallicRoughness: {
           baseColorFactor: [1, 1, 1, 1],
+          ...(hasTexturedAtlas ? { baseColorTexture: { index: 0 } } : {}),
           metallicFactor: 0.14,
           roughnessFactor: 0.72,
         },
@@ -2170,27 +2343,23 @@ export function encodeScanToGlbBinary(meshData: ReconstructedMeshData, name = 's
         name,
         primitives: [
           {
-            attributes: { POSITION: 0, NORMAL: 1, COLOR_0: 2 },
-            indices: 3,
+            attributes,
+            indices: idxAccIdx,
             material: 0,
           },
         ],
       },
     ],
     buffers: [{ byteLength: binRawLength }],
-    bufferViews: [
-      { buffer: 0, byteOffset: 0, byteLength: posBytes, target: 34962 },
-      { buffer: 0, byteOffset: posBytes, byteLength: normBytes, target: 34962 },
-      { buffer: 0, byteOffset: posBytes + normBytes, byteLength: colBytes, target: 34962 },
-      { buffer: 0, byteOffset: posBytes + normBytes + colBytes, byteLength: idxBytes, target: 34963 },
-    ],
-    accessors: [
-      { bufferView: 0, componentType: 5126, count: vCount, type: 'VEC3', min: [minX, minY, minZ], max: [maxX, maxY, maxZ] },
-      { bufferView: 1, componentType: 5126, count: vCount, type: 'VEC3' },
-      { bufferView: 2, componentType: 5126, count: vCount, type: 'VEC3' },
-      { bufferView: 3, componentType: 5125, count: iCount, type: 'SCALAR' },
-    ],
+    bufferViews,
+    accessors,
   };
+
+  if (hasTexturedAtlas && pngBvIdx >= 0) {
+    gltfJson.samplers = [{ magFilter: 9729, minFilter: 9987, wrapS: 33071, wrapT: 33071 }];
+    gltfJson.images = [{ bufferView: pngBvIdx, mimeType: 'image/png', name: `${name}-albedo` }];
+    gltfJson.textures = [{ sampler: 0, source: 0, name: `${name}-texture` }];
+  }
 
   const jsonBytes = new TextEncoder().encode(JSON.stringify(gltfJson));
   const jsonPaddedLength = (jsonBytes.byteLength + 3) & ~3;
@@ -2221,7 +2390,15 @@ export function encodeScanToGlbBinary(meshData: ReconstructedMeshData, name = 's
   offset += normBytes;
   u8.set(new Uint8Array(colGltf.buffer), offset);
   offset += colBytes;
+  if (uvGltf) {
+    u8.set(new Uint8Array(uvGltf.buffer), offset);
+    offset += uvBytes;
+  }
   u8.set(new Uint8Array(idxGltf.buffer), offset);
+  offset += idxBytes;
+  if (pngBytes) {
+    u8.set(pngBytes, offset);
+  }
 
   return glb;
 }
@@ -2240,27 +2417,28 @@ export async function exportScanToGlb(
 }
 
 /**
- * Fast (< 1 s total!) automatic 3D scan runner:
- *  1. Auto-calibrates phone camera focal length from fiducials (no manual FOV slider)
- *  2. Runs fast 3D-guided row-wise + palette GrabCut + hole-fill foreground cutouts (~5-10 ms/view)
- *  3. Carves 3D voxel visual hull + Surface Nets + multi-view vertex colors + binary .glb export
+ * Automatic 3D scan reconstruction runner:
+ *  1. Auto-calibrates phone camera focal length & optional radial distortion (k1, k2) from fiducials
+ *  2. Optionally runs WebGPU/WASM neural foreground matting & monocular depth estimation (or uses
+ *     precomputed view.alphaMask / view.depthMap, or fast plane-parallax + GrabCut cutouts)
+ *  3. Runs Weighted Volumetric TSDF Fusion (when depth maps are available) or Photometric Space
+ *     Carving + Visual Hull, Surface Nets, gentle Taubin smoothing, UV texture atlas baking, and GLB export
  */
 export async function runOrbitScanReconstruction(
   rawViews: OrbitScanView[],
   volume: ScanVolume,
   kind: ScanTargetKind,
   name: string,
-  options: {
-    tagSpecs?: BoardTagSpec[];
-    onProgress?: (msg: string) => void;
-    collectDiagnostics?: boolean;
-  } = {},
+  options: OrbitScanOptions = {},
 ): Promise<OrbitScanResult> {
   const t0 = performance.now();
   const initialTagSpecs = options.tagSpecs ?? getScanCoasterTags(kind);
 
   options.onProgress?.('Auto-calibrating camera lens from fiducials...');
-  const { views, calibratedFovDeg, resolvedTagSpecs } = autoCalibrateViewsFromTags(rawViews, initialTagSpecs);
+  const { views: calibratedViews, calibratedFovDeg, resolvedTagSpecs } = autoCalibrateViewsFromTags(
+    rawViews,
+    initialTagSpecs,
+  );
 
   const isFullSheet = isFullSheetCoasterTags(resolvedTagSpecs);
 
@@ -2273,8 +2451,28 @@ export async function runOrbitScanReconstruction(
     heightM: Math.max(volume.heightM, isFullSheet ? 0.19 : kind === 'mini' ? 0.14 : 0.2),
   };
 
-  const gridXY = kind === 'mini' ? 68 : 64;
-  const gridZ = kind === 'mini' ? 76 : 56;
+  let views = calibratedViews;
+  if (options.useNeuralMatting) {
+    const matted = await precomputeNeuralMattesForViews(views, searchVolume, {
+      tagSpecs: resolvedTagSpecs,
+      useNeural: true,
+      onProgress: options.onProgress,
+    });
+    views = matted.views;
+  }
+  if (options.useDepthEstimation) {
+    const depthRes = await precomputeDepthMapsForViews(views, searchVolume, {
+      tagSpecs: resolvedTagSpecs,
+      onProgress: options.onProgress,
+    });
+    views = depthRes.views;
+  }
+
+  const hasDepthMaps = views.filter((v) => v.depthMap && v.depthMap.length === v.width * v.height).length >= 3;
+  const useHighRes = Boolean(options.adaptiveResolution || hasDepthMaps || views.length >= 16);
+  const gridXY = options.gridXY ?? (useHighRes ? (kind === 'mini' ? 96 : 88) : kind === 'mini' ? 68 : 64);
+  const gridZ = options.gridZ ?? (useHighRes ? (kind === 'mini' ? 108 : 76) : kind === 'mini' ? 76 : 56);
+
   const inlierIdxs = selectInlierViewIndices(views);
   const inlierViews = inlierIdxs.map((i) => views[i]);
   const consensusThreshold =
@@ -2324,6 +2522,10 @@ export async function runOrbitScanReconstruction(
       tagSpecs: resolvedTagSpecs,
       precomputedMasks: masks,
       normalizedRgbas: prepared.normRgbas,
+      adaptiveResolution: options.adaptiveResolution,
+      usePhotometricCarving: options.usePhotometricCarving,
+      bakeUvTexture: options.bakeUvTexture,
+      textureSize: options.textureSize,
     });
   } catch (err) {
     if (diagnostics) {
@@ -2340,6 +2542,7 @@ export async function runOrbitScanReconstruction(
     calibratedFovDeg,
     elapsedMs: Math.round(performance.now() - t0),
     diagnostics,
+    reconstructionMode: hasDepthMaps ? 'tsdf' : options.usePhotometricCarving !== false ? 'photometric-vh' : 'visual-hull',
   };
 }
 
@@ -2588,15 +2791,21 @@ function taubinSmoothMesh(positions: Float32Array, indices: Uint32Array, iterati
         mz += tmp[j * 3 + 2];
       }
       const inv = 1 / nb.size;
-      positions[v * 3] = tmp[v * 3] + factor * (mx * inv - tmp[v * 3]);
-      positions[v * 3 + 1] = tmp[v * 3 + 1] + factor * (my * inv - tmp[v * 3 + 1]);
-      positions[v * 3 + 2] = tmp[v * 3 + 2] + factor * (mz * inv - tmp[v * 3 + 2]);
+      const dx = mx * inv - tmp[v * 3];
+      const dy = my * inv - tmp[v * 3 + 1];
+      const dz = mz * inv - tmp[v * 3 + 2];
+      // Curvature-preserving damping: soften high-frequency stair-stepping while preserving sharp edges.
+      const disp = Math.hypot(dx, dy, dz);
+      const damp = disp > 0.0012 ? 0.55 : 1.0;
+      positions[v * 3] = tmp[v * 3] + factor * damp * dx;
+      positions[v * 3 + 1] = tmp[v * 3 + 1] + factor * damp * dy;
+      positions[v * 3 + 2] = tmp[v * 3 + 2] + factor * damp * dz;
     }
   };
 
   for (let it = 0; it < iterations; it++) {
-    step(0.38);
-    step(-0.4);
+    step(0.24);
+    step(-0.25);
   }
 }
 
@@ -2637,6 +2846,7 @@ function projectVertexColorsFromViews(
   normals: Float32Array,
   indices: Uint32Array,
   views: OrbitScanView[],
+  projectors: FastViewProjector[],
   masks: Uint8Array[],
   normRgbas: Uint8ClampedArray[],
   field: Float32Array,
@@ -2654,12 +2864,9 @@ function projectVertexColorsFromViews(
   const nVerts = positions.length / 3;
   const colors = new Float32Array(nVerts * 3);
   const hasColor = new Uint8Array(nVerts);
-  const camCenters = views.map((v) => getCameraCenterInBoard(v.pose));
-  const poseQualities = views.map((v) => {
-    const err = Number.isFinite(v.pose.reprojErrorPx) ? v.pose.reprojErrorPx : 0.5;
-    return 1 / (1 + (err / 0.75) ** 2);
-  });
   const stepDist = Math.min(dx, dy, dz) * 1.35;
+  const maxBoxDiag = Math.max(px * dx, py * dy, pz * dz);
+  const tmpProj = new Float64Array(3);
 
   // Build 1-px eroded interior masks so edge anti-aliasing against coaster/paper never bleeds onto the mesh.
   const erodedMasks = masks.map((m, k) => {
@@ -2677,7 +2884,7 @@ function projectVertexColorsFromViews(
   });
 
   const isOccluded = (vx: number, vy: number, vz: number, dirX: number, dirY: number, dirZ: number, dist: number): boolean => {
-    const maxMarch = Math.min(dist - stepDist * 2, Math.max(px * dx, py * dy, pz * dz));
+    const maxMarch = Math.min(dist - stepDist * 2, maxBoxDiag);
     for (let s = stepDist * 1.6; s < maxMarch; s += stepDist) {
       const gx = Math.floor((vx + dirX * s - originX) / dx);
       const gy = Math.floor((vy + dirY * s - originY) / dy);
@@ -2707,10 +2914,10 @@ function projectVertexColorsFromViews(
     let nearW = 0;
 
     for (let k = 0; k < views.length; k++) {
-      const cam = camCenters[k];
-      const toX = cam[0] - vx;
-      const toY = cam[1] - vy;
-      const toZ = cam[2] - vz;
+      const p = projectors[k];
+      const toX = p.camX - vx;
+      const toY = p.camY - vy;
+      const toZ = p.camZ - vz;
       const dist = Math.hypot(toX, toY, toZ) + 1e-9;
       const ux = toX / dist;
       const uy = toY / dist;
@@ -2719,18 +2926,16 @@ function projectVertexColorsFromViews(
       const cosAngle = nx * ux + ny * uy + nz * uz;
       if (cosAngle < 0.08) continue;
 
-      const v = views[k];
-      const proj = projectBoardPoint(v.pose, v.intrinsics, [vx, vy, vz]);
-      if (proj.zCam <= 0.03) continue;
-      const u = Math.round(proj.u);
-      const vp = Math.round(proj.v);
-      if (u < 1 || u >= v.width - 1 || vp < 1 || vp >= v.height - 1) continue;
+      if (!projectFastInto(p, vx, vy, vz, tmpProj)) continue;
+      const u = Math.round(tmpProj[0]);
+      const vp = Math.round(tmpProj[1]);
+      if (u < 1 || u >= p.width - 1 || vp < 1 || vp >= p.height - 1) continue;
 
       if (isOccluded(vx, vy, vz, ux, uy, uz, dist)) continue;
 
-      const baseW = cosAngle * cosAngle * poseQualities[k];
+      const baseW = cosAngle * cosAngle * p.poseQuality;
       const rgba = normRgbas[k];
-      const mIdx = vp * v.width + u;
+      const mIdx = vp * p.width + u;
 
       if (masks[k][mIdx] > 0) {
         const pIdx = mIdx * 4;
@@ -2746,7 +2951,7 @@ function projectVertexColorsFromViews(
         // Check 1-px neighborhood for a foreground pixel (never sample background coaster/table!).
         let foundNb = -1;
         for (const [ox, oy] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
-          const nIdx = (vp + oy) * v.width + (u + ox);
+          const nIdx = (vp + oy) * p.width + (u + ox);
           if (erodedMasks[k][nIdx] > 0) {
             foundNb = nIdx;
             break;
@@ -2827,3 +3032,33 @@ function projectVertexColorsFromViews(
 function srgbToLinear(c: number): number {
   return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
 }
+
+export {
+  computeDeterministicAlphaMatte,
+  computeScanRoiBox,
+  getSharedNeuralMatting,
+  NeuralForegroundMatting,
+  precomputeNeuralMattesForViews,
+} from './neuralMatting';
+export type { NeuralMattingBackend, NeuralMattingOptions, ScanRoiBox } from './neuralMatting';
+export {
+  alignRelativeDepthToMetricPlane,
+  getSharedDepthEstimator,
+  MonocularDepthEstimator,
+  precomputeDepthMapsForViews,
+} from './depthEstimator';
+export type { DepthAlignmentResult, DepthBackend, DepthEstimatorOptions } from './depthEstimator';
+export {
+  buildFastViewProjectors,
+  carvePhotometricConcavities,
+  computeVisualHullField,
+  fuseDepthMapsToTsdf,
+} from './tsdfFusion';
+export type { FastViewProjector, GridSpec, VolumetricCarveResult } from './tsdfFusion';
+export {
+  bakeUvTextureAtlas,
+  encodeRgbaToPngAsync,
+  encodeRgbaToPngSync,
+  unwrapMeshToUvAtlas,
+} from './uvTextureBaker';
+export type { BakedUvTextureResult, UnwrappedAtlasMesh } from './uvTextureBaker';

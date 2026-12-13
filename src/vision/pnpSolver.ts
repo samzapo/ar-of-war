@@ -2,6 +2,39 @@ import { getTagBoardCorners } from '../board/boardConfig';
 import { BoardCameraPose, BoardTagSpec, CameraIntrinsics } from '../types/game';
 import { DetectedAprilTag } from './apriltagDetector';
 
+export interface DistortedCameraIntrinsics extends CameraIntrinsics {
+  /** First Brown-Conrady radial distortion coefficient (dimensionless, on normalized image plane). */
+  k1?: number;
+  /** Second Brown-Conrady radial distortion coefficient (dimensionless, on normalized image plane). */
+  k2?: number;
+}
+
+export interface MultiTagCalibrationFrame {
+  detections: DetectedAprilTag[];
+  /** Optional per-frame board tag specs; defaults to the shared `boardTags` argument. */
+  boardTags?: BoardTagSpec[];
+  /** Optional initial pose guess for this frame. */
+  priorPose?: BoardCameraPose | null;
+}
+
+export interface IntrinsicsCalibrationOptions {
+  initialFovDeg?: number;
+  minFovDeg?: number;
+  maxFovDeg?: number;
+  optimizeK2?: boolean;
+  maxIterations?: number;
+}
+
+export interface IntrinsicsCalibrationResult {
+  intrinsics: DistortedCameraIntrinsics;
+  fovDeg: number;
+  k1: number;
+  k2: number;
+  reprojErrorPx: number;
+  frameCount: number;
+  observationCount: number;
+}
+
 export interface Correspondence2D3D {
   /** World point on board (meters, Z-up). */
   X: number;
@@ -29,38 +62,85 @@ export function estimateCameraIntrinsics(
   };
 }
 
-/** Projects a 3D board point (meters, Z-up) into camera pixel coordinates. */
+/**
+ * Inverts Brown-Conrady radial distortion `(k1, k2)` from distorted pixel `(u, v)` to
+ * undistorted normalized camera coordinates `(xn, yn)`.
+ */
+export function undistortPixelToNormalized(
+  u: number,
+  v: number,
+  K: DistortedCameraIntrinsics,
+): [number, number] {
+  const xd = (u - K.cx) / K.fx;
+  const yd = (v - K.cy) / K.fy;
+  const k1 = K.k1 ?? 0;
+  const k2 = K.k2 ?? 0;
+  if (k1 === 0 && k2 === 0) return [xd, yd];
+
+  const rd = Math.hypot(xd, yd);
+  if (rd < 1e-12) return [xd, yd];
+
+  let r = rd;
+  for (let iter = 0; iter < 10; iter++) {
+    const r2 = r * r;
+    const r4 = r2 * r2;
+    const f = r * (1 + k1 * r2 + k2 * r4) - rd;
+    const df = 1 + 3 * k1 * r2 + 5 * k2 * r4;
+    if (df <= 0.1) break;
+    const step = f / df;
+    r = Math.max(0, r - step);
+    if (Math.abs(step) < 1e-11) break;
+  }
+
+  const scale = r / rd;
+  return [xd * scale, yd * scale];
+}
+
+/** Projects a 3D board point (meters, Z-up) into camera pixel coordinates (supporting optional k1, k2). */
 export function projectBoardPoint(
   pose: BoardCameraPose,
-  K: CameraIntrinsics,
+  K: DistortedCameraIntrinsics,
   pt: [number, number, number],
 ): { u: number; v: number; zCam: number } {
   const { R, t } = pose;
   const xCam = R[0] * pt[0] + R[1] * pt[1] + R[2] * pt[2] + t[0];
   const yCam = R[3] * pt[0] + R[4] * pt[1] + R[5] * pt[2] + t[1];
   const zCam = R[6] * pt[0] + R[7] * pt[1] + R[8] * pt[2] + t[2];
+  const k1 = K.k1 ?? 0;
+  const k2 = K.k2 ?? 0;
+  if (k1 === 0 && k2 === 0) {
+    return {
+      u: (K.fx * xCam) / zCam + K.cx,
+      v: (K.fy * yCam) / zCam + K.cy,
+      zCam,
+    };
+  }
+  const xn = xCam / zCam;
+  const yn = yCam / zCam;
+  const r2 = xn * xn + yn * yn;
+  const radial = 1 + k1 * r2 + k2 * r2 * r2;
   return {
-    u: (K.fx * xCam) / zCam + K.cx,
-    v: (K.fy * yCam) / zCam + K.cy,
+    u: K.fx * xn * radial + K.cx,
+    v: K.fy * yn * radial + K.cy,
     zCam,
   };
 }
 
 /**
  * Intersects the camera ray through pixel (u, v) with a horizontal board plane Z = zPlaneM.
+ * Supports optional Brown-Conrady radial distortion `(k1, k2)`.
  * Returns null if the ray is parallel to or points away from the plane.
  */
 export function unprojectPixelToPlaneZ(
   pose: BoardCameraPose,
-  K: CameraIntrinsics,
+  K: DistortedCameraIntrinsics,
   u: number,
   v: number,
   zPlaneM = 0,
 ): [number, number, number] | null {
   const { R, t } = pose;
-  // Camera ray direction in camera frame:
-  const dCamX = (u - K.cx) / K.fx;
-  const dCamY = (v - K.cy) / K.fy;
+  // Undistorted camera ray direction in camera frame:
+  const [dCamX, dCamY] = undistortPixelToNormalized(u, v, K);
   const dCamZ = 1.0;
 
   // Transform ray direction & camera center into board frame: p_board = R^T * (p_cam - t).
@@ -98,7 +178,7 @@ export function getCameraCenterInBoard(pose: BoardCameraPose): [number, number, 
 export function solveBoardPoseFromTags(
   detections: DetectedAprilTag[],
   boardTags: BoardTagSpec[],
-  K: CameraIntrinsics,
+  K: DistortedCameraIntrinsics,
   timestampMs = Date.now(),
   priorPose?: BoardCameraPose | null,
 ): BoardCameraPose | null {
@@ -191,11 +271,11 @@ export function solveBoardPoseFromTags(
  */
 function initializePoseFromPlanarHomography(
   corrs: Correspondence2D3D[],
-  K: CameraIntrinsics,
+  K: DistortedCameraIntrinsics,
 ): { R: number[]; t: [number, number, number] } | null {
   const n = corrs.length;
 
-  // Hartley normalization for world (X, Y) and normalized camera coords (xn, yn).
+  // Hartley normalization for world (X, Y) and undistorted normalized camera coords (xn, yn).
   let mx = 0;
   let my = 0;
   let mun = 0;
@@ -206,8 +286,7 @@ function initializePoseFromPlanarHomography(
   for (let i = 0; i < n; i++) {
     mx += corrs[i].X;
     my += corrs[i].Y;
-    const xn = (corrs[i].u - K.cx) / K.fx;
-    const yn = (corrs[i].v - K.cy) / K.fy;
+    const [xn, yn] = undistortPixelToNormalized(corrs[i].u, corrs[i].v, K);
     xnArr[i] = xn;
     ynArr[i] = yn;
     mun += xn;
@@ -305,12 +384,12 @@ function initializePoseFromPlanarHomography(
 }
 
 /**
- * Huber-weighted Levenberg-Marquardt refinement on SE(3):
+ * Huber-weighted Levenberg-Marquardt refinement on SE(3) with optional Brown-Conrady `(k1, k2)`:
  *   R_new = exp([w]_x) * R,  t_new = t + dt
  */
 export function refinePoseLM(
   corrs: Correspondence2D3D[],
-  K: CameraIntrinsics,
+  K: DistortedCameraIntrinsics,
   initR: number[],
   initT: [number, number, number],
   maxIters = 20,
@@ -319,6 +398,9 @@ export function refinePoseLM(
   let t: [number, number, number] = [initT[0], initT[1], initT[2]];
   let lambda = 1e-3;
   const huberDelta = 3.0; // pixels
+  const k1 = K.k1 ?? 0;
+  const k2 = K.k2 ?? 0;
+  const hasDist = k1 !== 0 || k2 !== 0;
 
   const evalCost = (Rc: number[], tc: [number, number, number]) => {
     let huberLoss = 0;
@@ -330,8 +412,18 @@ export function refinePoseLM(
       const yc = Rc[3] * c.X + Rc[4] * c.Y + Rc[5] * c.Z + tc[1];
       const zc = Rc[6] * c.X + Rc[7] * c.Y + Rc[8] * c.Z + tc[2];
       if (zc <= 1e-4) return { huberLoss: Infinity, meanErr: Infinity };
-      const ru = (K.fx * xc) / zc + K.cx - c.u;
-      const rv = (K.fy * yc) / zc + K.cy - c.v;
+      const xn = xc / zc;
+      const yn = yc / zc;
+      let xd = xn;
+      let yd = yn;
+      if (hasDist) {
+        const r2 = xn * xn + yn * yn;
+        const radial = 1 + k1 * r2 + k2 * r2 * r2;
+        xd *= radial;
+        yd *= radial;
+      }
+      const ru = K.fx * xd + K.cx - c.u;
+      const rv = K.fy * yd + K.cy - c.v;
       const e = Math.hypot(ru, rv);
       errSum += e;
       valid++;
@@ -358,39 +450,69 @@ export function refinePoseLM(
       if (zc <= 1e-4) continue;
 
       const invZ = 1 / zc;
-      const invZ2 = invZ * invZ;
-      const ru = K.fx * xc * invZ + K.cx - c.u;
-      const rv = K.fy * yc * invZ + K.cy - c.v;
+      const xn = xc * invZ;
+      const yn = yc * invZ;
+
+      let dux: number;
+      let duy: number;
+      let duz: number;
+      let dvx: number;
+      let dvy: number;
+      let dvz: number;
+      let ru: number;
+      let rv: number;
+
+      if (!hasDist) {
+        const invZ2 = invZ * invZ;
+        ru = K.fx * xn + K.cx - c.u;
+        rv = K.fy * yn + K.cy - c.v;
+        dux = K.fx * invZ;
+        duy = 0;
+        duz = -K.fx * xc * invZ2;
+        dvx = 0;
+        dvy = K.fy * invZ;
+        dvz = -K.fy * yc * invZ2;
+      } else {
+        const r2 = xn * xn + yn * yn;
+        const D = 1 + k1 * r2 + k2 * r2 * r2;
+        const dDdr2 = k1 + 2 * k2 * r2;
+        const xd = xn * D;
+        const yd = yn * D;
+        ru = K.fx * xd + K.cx - c.u;
+        rv = K.fy * yd + K.cy - c.v;
+
+        const dxd_dxn = D + 2 * xn * xn * dDdr2;
+        const dxd_dyn = 2 * xn * yn * dDdr2;
+        const dyd_dxn = dxd_dyn;
+        const dyd_dyn = D + 2 * yn * yn * dDdr2;
+
+        // dxn/d(xc,yc,zc) = [invZ, 0, -xn*invZ], dyn/d(xc,yc,zc) = [0, invZ, -yn*invZ]
+        dux = K.fx * dxd_dxn * invZ;
+        duy = K.fx * dxd_dyn * invZ;
+        duz = -K.fx * (dxd_dxn * xn + dxd_dyn * yn) * invZ;
+
+        dvx = K.fy * dyd_dxn * invZ;
+        dvy = K.fy * dyd_dyn * invZ;
+        dvz = -K.fy * (dyd_dxn * xn + dyd_dyn * yn) * invZ;
+      }
+
       const e = Math.hypot(ru, rv);
       const w = e <= huberDelta ? 1.0 : huberDelta / e;
 
-      // d(p_cam)/d(w) = -[R*p_w]_x,  d(p_cam)/d(dt) = I
-      // Note: p_cam' = (I + [w]_x) R p_w + t + dt = p_cam + w x (R p_w) + dt.
-      // For row u: du/d(xc, yc, zc) = [fx/z, 0, -fx*x/z^2]
-      const dux = K.fx * invZ;
-      const duz = -K.fx * xc * invZ2;
-      // For row v: dv/d(xc, yc, zc) = [0, fy/z, -fy*y/z^2]
-      const dvy = K.fy * invZ;
-      const dvz = -K.fy * yc * invZ2;
-
-      // w x r = [wy*rz - wz*ry, wz*rx - wx*rz, wx*ry - wy*rx]
-      // d(rx, ry, rz)/d(wx, wy, wz) =
-      //   [ 0,  rz, -ry]
-      //   [-rz,  0,  rx]
-      //   [ ry, -rx,  0]
+      // d(rx, ry, rz)/d(wx, wy, wz) = [[0, rz, -ry], [-rz, 0, rx], [ry, -rx, 0]]
       const Ju = [
-        duz * ry,
+        -duy * rz + duz * ry,
         dux * rz - duz * rx,
-        -dux * ry,
+        -dux * ry + duy * rx,
         dux,
-        0,
+        duy,
         duz,
       ];
       const Jv = [
         -dvy * rz + dvz * ry,
-        -dvz * rx,
-        dvy * rx,
-        0,
+        dvx * rz - dvz * rx,
+        -dvx * ry + dvy * rx,
+        dvx,
         dvy,
         dvz,
       ];
@@ -522,7 +644,7 @@ function mat3InverseTranspose(M: number[]): number[] | null {
 }
 
 /** Gaussian elimination with partial pivoting for small n x n systems. */
-function solveLinearSystem(A: Float64Array, b: Float64Array, n: number): Float64Array | null {
+export function solveLinearSystem(A: Float64Array, b: Float64Array, n: number): Float64Array | null {
   const M = new Float64Array(A);
   const rhs = new Float64Array(b);
 
@@ -708,4 +830,470 @@ export function calibrateFovFromMultiTagFrame(
   const reprojErrorPx = evalFov(bestFov);
   if (!Number.isFinite(reprojErrorPx) || reprojErrorPx > 1.8) return null;
   return { fovDeg: bestFov, reprojErrorPx };
+}
+
+/**
+ * Jointly optimizes camera focal length (vertical FOV), Brown-Conrady radial distortion `(k1, k2)`,
+ * and per-frame `SE(3)` board poses across one or more multi-tag views using Schur-complement
+ * Huber-weighted Levenberg-Marquardt bundle adjustment.
+ */
+export function calibrateIntrinsicsAndDistortionFromMultiTagFrames(
+  frames: MultiTagCalibrationFrame[],
+  boardTags: BoardTagSpec[],
+  width: number,
+  height: number,
+  options: IntrinsicsCalibrationOptions = {},
+): IntrinsicsCalibrationResult | null {
+  if (width <= 0 || height <= 0 || frames.length === 0) return null;
+
+  const minFov = options.minFovDeg ?? 32;
+  const maxFov = options.maxFovDeg ?? 96;
+  const optimizeK2 = options.optimizeK2 ?? true;
+  const maxIters = options.maxIterations ?? 24;
+  const numIntr = optimizeK2 ? 3 : 2;
+  const cx = width * 0.5;
+  const cy = height * 0.5;
+
+  const preparedFrames: {
+    corrs: Correspondence2D3D[];
+    detections: DetectedAprilTag[];
+    tags: BoardTagSpec[];
+    priorPose?: BoardCameraPose | null;
+    R: number[];
+    t: [number, number, number];
+  }[] = [];
+
+  let totalObs = 0;
+  let maxSingleFrameBaseline = 0;
+  const allTagCenters = new Map<number, [number, number]>();
+
+  for (const frame of frames) {
+    const tags = frame.boardTags ?? boardTags;
+    const tagMap = new Map(tags.map((t) => [t.id, t]));
+    const corrs: Correspondence2D3D[] = [];
+    const matchedDets: DetectedAprilTag[] = [];
+
+    for (const det of frame.detections) {
+      const spec = tagMap.get(det.id);
+      if (!spec) continue;
+      matchedDets.push(det);
+      allTagCenters.set(spec.id, [spec.xM, spec.yM]);
+      const wc = getTagBoardCorners(spec);
+      for (let i = 0; i < 4; i++) {
+        corrs.push({
+          X: wc[i][0],
+          Y: wc[i][1],
+          Z: wc[i][2],
+          u: det.corners[i].x,
+          v: det.corners[i].y,
+        });
+      }
+    }
+
+    if (corrs.length < 4) continue;
+    for (let i = 0; i < matchedDets.length; i++) {
+      const a = tagMap.get(matchedDets[i].id)!;
+      for (let j = i + 1; j < matchedDets.length; j++) {
+        const b = tagMap.get(matchedDets[j].id)!;
+        maxSingleFrameBaseline = Math.max(maxSingleFrameBaseline, Math.hypot(a.xM - b.xM, a.yM - b.yM));
+      }
+    }
+    totalObs += corrs.length;
+    preparedFrames.push({
+      corrs,
+      detections: matchedDets,
+      tags,
+      priorPose: frame.priorPose,
+      R: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+      t: [0, 0, 0.5],
+    });
+  }
+
+  if (preparedFrames.length === 0 || totalObs < 8) return null;
+  // Require geometric observability: either >= 2 separated tags in one view or >= 2 distinct frames.
+  if (preparedFrames.length === 1 && maxSingleFrameBaseline < 0.06) return null;
+
+  // 1. Coarse FOV initialization across candidate angles.
+  const fovCandidates: number[] = [];
+  if (options.initialFovDeg !== undefined && Number.isFinite(options.initialFovDeg)) {
+    fovCandidates.push(Math.max(minFov, Math.min(maxFov, options.initialFovDeg)));
+  }
+  for (let f = minFov + 4; f <= maxFov - 4; f += 8) {
+    fovCandidates.push(f);
+  }
+
+  let bestInitFov = fovCandidates[0] ?? 60;
+  let bestInitErr = Infinity;
+
+  for (const candFov of fovCandidates) {
+    const K0 = estimateCameraIntrinsics(width, height, candFov);
+    let errSum = 0;
+    let solvedCount = 0;
+    for (let j = 0; j < preparedFrames.length; j++) {
+      const fr = preparedFrames[j];
+      const p = solveBoardPoseFromTags(fr.detections, fr.tags, K0, 0, fr.priorPose);
+      if (p && Number.isFinite(p.reprojErrorPx)) {
+        errSum += p.reprojErrorPx * fr.corrs.length;
+        solvedCount += fr.corrs.length;
+      }
+    }
+    if (solvedCount >= 8) {
+      const meanErr = errSum / solvedCount;
+      if (meanErr < bestInitErr) {
+        bestInitErr = meanErr;
+        bestInitFov = candFov;
+      }
+    }
+  }
+
+  // Initialize each frame's SE(3) pose at bestInitFov.
+  const initK = estimateCameraIntrinsics(width, height, bestInitFov);
+  const activeFrames: typeof preparedFrames = [];
+  for (const fr of preparedFrames) {
+    const p = solveBoardPoseFromTags(fr.detections, fr.tags, initK, 0, fr.priorPose);
+    if (p) {
+      fr.R = p.R;
+      fr.t = p.t;
+      activeFrames.push(fr);
+    }
+  }
+  if (activeFrames.length === 0) return null;
+
+  const activeObs = activeFrames.reduce((acc, fr) => acc + fr.corrs.length, 0);
+  if (activeObs < 8) return null;
+
+  // Parameterize focal length via normalized alphaF = f / height so [alphaF, k1, k2] are O(1).
+  const fMin = (height * 0.5) / Math.tan((maxFov * Math.PI) / 360);
+  const fMax = (height * 0.5) / Math.tan((minFov * Math.PI) / 360);
+  let alphaF = initK.fx / height;
+  let k1 = 0;
+  let k2 = 0;
+
+  const huberDelta = 3.0;
+  const kPriorW = 0.25; // gentle regularizer if radial span is narrow
+
+  const evalBundle = (
+    aF: number,
+    ck1: number,
+    ck2: number,
+    poses: { R: number[]; t: [number, number, number] }[],
+  ): { huberLoss: number; meanErr: number } => {
+    const f = aF * height;
+    let huberLoss = 0.5 * kPriorW * (ck1 * ck1 + ck2 * ck2);
+    let errSum = 0;
+    let cnt = 0;
+
+    for (let j = 0; j < activeFrames.length; j++) {
+      const corrs = activeFrames[j].corrs;
+      const { R, t } = poses[j];
+      for (let i = 0; i < corrs.length; i++) {
+        const c = corrs[i];
+        const xc = R[0] * c.X + R[1] * c.Y + R[2] * c.Z + t[0];
+        const yc = R[3] * c.X + R[4] * c.Y + R[5] * c.Z + t[1];
+        const zc = R[6] * c.X + R[7] * c.Y + R[8] * c.Z + t[2];
+        if (zc <= 1e-4) return { huberLoss: Infinity, meanErr: Infinity };
+        const xn = xc / zc;
+        const yn = yc / zc;
+        const r2 = xn * xn + yn * yn;
+        const radial = 1 + ck1 * r2 + ck2 * r2 * r2;
+        const ru = f * xn * radial + cx - c.u;
+        const rv = f * yn * radial + cy - c.v;
+        const e = Math.hypot(ru, rv);
+        errSum += e;
+        cnt++;
+        huberLoss += e <= huberDelta ? 0.5 * e * e : huberDelta * (e - 0.5 * huberDelta);
+      }
+    }
+    return { huberLoss, meanErr: cnt > 0 ? errSum / cnt : Infinity };
+  };
+
+  let curPoses = activeFrames.map((fr) => ({ R: fr.R.slice(), t: [...fr.t] as [number, number, number] }));
+  let curCost = evalBundle(alphaF, k1, k2, curPoses);
+  let lambda = 1e-3;
+
+  // 2. Schur-complement Levenberg-Marquardt joint optimization over [alphaF, k1, k2] + all frame poses.
+  for (let iter = 0; iter < maxIters; iter++) {
+    const f = alphaF * height;
+    const Hcc = new Float64Array(numIntr * numIntr);
+    const gc = new Float64Array(numIntr);
+    if (numIntr >= 2) {
+      Hcc[1 * numIntr + 1] += kPriorW;
+      gc[1] += kPriorW * k1;
+    }
+    if (numIntr >= 3) {
+      Hcc[2 * numIntr + 2] += kPriorW;
+      gc[2] += kPriorW * k2;
+    }
+
+    const HcpList: Float64Array[] = [];
+    const HppInvList: Float64Array[] = [];
+    const gpList: Float64Array[] = [];
+
+    let abortStep = false;
+    for (let j = 0; j < activeFrames.length; j++) {
+      const corrs = activeFrames[j].corrs;
+      const { R, t } = curPoses[j];
+      const Hpp = new Float64Array(36);
+      const Hcp = new Float64Array(numIntr * 6);
+      const gp = new Float64Array(6);
+
+      for (let i = 0; i < corrs.length; i++) {
+        const c = corrs[i];
+        const rx = R[0] * c.X + R[1] * c.Y + R[2] * c.Z;
+        const ry = R[3] * c.X + R[4] * c.Y + R[5] * c.Z;
+        const rz = R[6] * c.X + R[7] * c.Y + R[8] * c.Z;
+        const xc = rx + t[0];
+        const yc = ry + t[1];
+        const zc = rz + t[2];
+        if (zc <= 1e-4) continue;
+
+        const invZ = 1 / zc;
+        const xn = xc * invZ;
+        const yn = yc * invZ;
+        const r2 = xn * xn + yn * yn;
+        const r4 = r2 * r2;
+        const D = 1 + k1 * r2 + k2 * r4;
+        const dDdr2 = k1 + 2 * k2 * r2;
+        const xd = xn * D;
+        const yd = yn * D;
+
+        const ru = f * xd + cx - c.u;
+        const rv = f * yd + cy - c.v;
+        const e = Math.hypot(ru, rv);
+        const w = e <= huberDelta ? 1.0 : huberDelta / e;
+
+        // Pose Jacobian (2x6)
+        const dxd_dxn = D + 2 * xn * xn * dDdr2;
+        const dxd_dyn = 2 * xn * yn * dDdr2;
+        const dyd_dxn = dxd_dyn;
+        const dyd_dyn = D + 2 * yn * yn * dDdr2;
+
+        const dux = f * dxd_dxn * invZ;
+        const duy = f * dxd_dyn * invZ;
+        const duz = -f * (dxd_dxn * xn + dxd_dyn * yn) * invZ;
+        const dvx = f * dyd_dxn * invZ;
+        const dvy = f * dyd_dyn * invZ;
+        const dvz = -f * (dyd_dxn * xn + dyd_dyn * yn) * invZ;
+
+        const Jpu = [-duy * rz + duz * ry, dux * rz - duz * rx, -dux * ry + duy * rx, dux, duy, duz];
+        const Jpv = [-dvy * rz + dvz * ry, dvx * rz - dvz * rx, -dvx * ry + dvy * rx, dvx, dvy, dvz];
+
+        // Intrinsics Jacobian (2xnumIntr): [alphaF, k1, (k2)]
+        const Jcu = [height * xd, f * xn * r2, f * xn * r4];
+        const Jcv = [height * yd, f * yn * r2, f * yn * r4];
+
+        for (let a = 0; a < numIntr; a++) {
+          gc[a] += w * (Jcu[a] * ru + Jcv[a] * rv);
+          for (let b = a; b < numIntr; b++) {
+            Hcc[a * numIntr + b] += w * (Jcu[a] * Jcu[b] + Jcv[a] * Jcv[b]);
+          }
+          for (let b = 0; b < 6; b++) {
+            Hcp[a * 6 + b] += w * (Jcu[a] * Jpu[b] + Jcv[a] * Jpv[b]);
+          }
+        }
+
+        for (let a = 0; a < 6; a++) {
+          gp[a] += w * (Jpu[a] * ru + Jpv[a] * rv);
+          for (let b = a; b < 6; b++) {
+            Hpp[a * 6 + b] += w * (Jpu[a] * Jpu[b] + Jpv[a] * Jpv[b]);
+          }
+        }
+      }
+
+      for (let a = 0; a < 6; a++) {
+        for (let b = 0; b < a; b++) Hpp[a * 6 + b] = Hpp[b * 6 + a];
+        Hpp[a * 6 + a] += lambda * (Hpp[a * 6 + a] + 1e-6);
+      }
+
+      const invHpp = invertSymmetric6x6(Hpp);
+      if (!invHpp) {
+        abortStep = true;
+        break;
+      }
+
+      HcpList.push(Hcp);
+      HppInvList.push(invHpp);
+      gpList.push(gp);
+    }
+
+    if (abortStep) {
+      lambda = Math.min(1e6, lambda * 5);
+      continue;
+    }
+
+    for (let a = 0; a < numIntr; a++) {
+      for (let b = 0; b < a; b++) Hcc[a * numIntr + b] = Hcc[b * numIntr + a];
+      Hcc[a * numIntr + a] += lambda * (Hcc[a * numIntr + a] + 1e-4);
+    }
+
+    // Schur complement: S = Hcc - sum_j Hcp_j * invHpp_j * Hcp_j^T
+    const S = new Float64Array(Hcc);
+    const rhsC = new Float64Array(numIntr);
+    for (let a = 0; a < numIntr; a++) rhsC[a] = -gc[a];
+
+    for (let j = 0; j < activeFrames.length; j++) {
+      const Hcp = HcpList[j];
+      const invHpp = HppInvList[j];
+      const gp = gpList[j];
+
+      // tmp = invHpp * gp (6x1)
+      const invGp = new Float64Array(6);
+      for (let r = 0; r < 6; r++) {
+        let sum = 0;
+        for (let c = 0; c < 6; c++) sum += invHpp[r * 6 + c] * gp[c];
+        invGp[r] = sum;
+      }
+      for (let a = 0; a < numIntr; a++) {
+        let sum = 0;
+        for (let c = 0; c < 6; c++) sum += Hcp[a * 6 + c] * invGp[c];
+        rhsC[a] += sum;
+      }
+
+      // M = Hcp * invHpp (numIntr x 6)
+      const M = new Float64Array(numIntr * 6);
+      for (let a = 0; a < numIntr; a++) {
+        for (let c = 0; c < 6; c++) {
+          let sum = 0;
+          for (let k = 0; k < 6; k++) sum += Hcp[a * 6 + k] * invHpp[k * 6 + c];
+          M[a * 6 + c] = sum;
+        }
+      }
+
+      for (let a = 0; a < numIntr; a++) {
+        for (let b = 0; b < numIntr; b++) {
+          let sum = 0;
+          for (let c = 0; c < 6; c++) sum += M[a * 6 + c] * Hcp[b * 6 + c];
+          S[a * numIntr + b] -= sum;
+        }
+      }
+    }
+
+    const dc = solveLinearSystem(S, rhsC, numIntr);
+    if (!dc) {
+      lambda = Math.min(1e6, lambda * 5);
+      continue;
+    }
+
+    const candAlphaF = Math.max(fMin / height, Math.min(fMax / height, alphaF + dc[0]));
+    const candK1 = Math.max(-0.85, Math.min(0.85, k1 + (numIntr >= 2 ? dc[1] : 0)));
+    const candK2 = Math.max(-0.85, Math.min(0.85, k2 + (numIntr >= 3 ? dc[2] : 0)));
+    const actualDc = [candAlphaF - alphaF, candK1 - k1, candK2 - k2];
+
+    const candPoses: { R: number[]; t: [number, number, number] }[] = [];
+    let maxStep = Math.hypot(actualDc[0], actualDc[1], actualDc[2]);
+
+    for (let j = 0; j < activeFrames.length; j++) {
+      const Hcp = HcpList[j];
+      const invHpp = HppInvList[j];
+      const gp = gpList[j];
+
+      const rhsP = new Float64Array(6);
+      for (let c = 0; c < 6; c++) {
+        let sum = -gp[c];
+        for (let a = 0; a < numIntr; a++) sum -= Hcp[a * 6 + c] * actualDc[a];
+        rhsP[c] = sum;
+      }
+
+      const dp = new Float64Array(6);
+      for (let r = 0; r < 6; r++) {
+        let sum = 0;
+        for (let c = 0; c < 6; c++) sum += invHpp[r * 6 + c] * rhsP[c];
+        dp[r] = sum;
+      }
+      maxStep = Math.max(maxStep, Math.hypot(dp[0], dp[1], dp[2], dp[3], dp[4], dp[5]));
+
+      const dR = expSO3(dp[0], dp[1], dp[2]);
+      candPoses.push({
+        R: projectToSO3(mat3Mul(dR, curPoses[j].R)),
+        t: [curPoses[j].t[0] + dp[3], curPoses[j].t[1] + dp[4], curPoses[j].t[2] + dp[5]],
+      });
+    }
+
+    const candCost = evalBundle(candAlphaF, candK1, candK2, candPoses);
+    if (candCost.huberLoss < curCost.huberLoss) {
+      alphaF = candAlphaF;
+      k1 = candK1;
+      k2 = candK2;
+      curPoses = candPoses;
+      curCost = candCost;
+      lambda = Math.max(1e-7, lambda * 0.3);
+      if (maxStep < 1e-6) break;
+    } else {
+      lambda = Math.min(1e6, lambda * 5);
+    }
+  }
+
+  if (!Number.isFinite(curCost.meanErr) || curCost.meanErr > 4.5) return null;
+
+  const finalF = alphaF * height;
+  const fovDeg = (2 * Math.atan(height / (2 * finalF)) * 180) / Math.PI;
+  const cleanK1 = Math.abs(k1) < 1e-6 ? 0 : k1;
+  const cleanK2 = optimizeK2 && Math.abs(k2) < 1e-6 ? 0 : optimizeK2 ? k2 : 0;
+
+  return {
+    intrinsics: {
+      fx: finalF,
+      fy: finalF,
+      cx,
+      cy,
+      width,
+      height,
+      k1: cleanK1,
+      k2: cleanK2,
+    },
+    fovDeg,
+    k1: cleanK1,
+    k2: cleanK2,
+    reprojErrorPx: curCost.meanErr,
+    frameCount: activeFrames.length,
+    observationCount: activeObs,
+  };
+}
+
+function invertSymmetric6x6(A: Float64Array): Float64Array | null {
+  const inv = new Float64Array(36);
+  const M = new Float64Array(A);
+  for (let i = 0; i < 6; i++) inv[i * 6 + i] = 1;
+
+  for (let col = 0; col < 6; col++) {
+    let pivotRow = col;
+    let maxVal = Math.abs(M[col * 6 + col]);
+    for (let r = col + 1; r < 6; r++) {
+      const v = Math.abs(M[r * 6 + col]);
+      if (v > maxVal) {
+        maxVal = v;
+        pivotRow = r;
+      }
+    }
+    if (maxVal < 1e-12) return null;
+
+    if (pivotRow !== col) {
+      for (let c = 0; c < 6; c++) {
+        const tmpM = M[col * 6 + c];
+        M[col * 6 + c] = M[pivotRow * 6 + c];
+        M[pivotRow * 6 + c] = tmpM;
+        const tmpI = inv[col * 6 + c];
+        inv[col * 6 + c] = inv[pivotRow * 6 + c];
+        inv[pivotRow * 6 + c] = tmpI;
+      }
+    }
+
+    const diag = M[col * 6 + col];
+    const invDiag = 1 / diag;
+    for (let c = 0; c < 6; c++) {
+      M[col * 6 + c] *= invDiag;
+      inv[col * 6 + c] *= invDiag;
+    }
+
+    for (let r = 0; r < 6; r++) {
+      if (r === col) continue;
+      const factor = M[r * 6 + col];
+      if (factor === 0) continue;
+      for (let c = 0; c < 6; c++) {
+        M[r * 6 + c] -= factor * M[col * 6 + c];
+        inv[r * 6 + c] -= factor * inv[col * 6 + c];
+      }
+    }
+  }
+  return inv;
 }

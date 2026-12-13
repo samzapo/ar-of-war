@@ -1,0 +1,1018 @@
+import * as THREE from 'three';
+import { describe, expect, it } from 'vitest';
+import { renderTag36h11ToRgba } from '../src/board/apriltag36h11';
+import { getBoardPreset, getBoardTrackingTags, getTagBoardCorners } from '../src/board/boardConfig';
+import { DinoV2Matcher } from '../src/pose/dinov2Matcher';
+import { estimateFoundPose, FoundPoseAssetMeta, FoundPoseCropObservation } from '../src/pose/foundPose';
+import { solveLinearSumAssignment } from '../src/pose/hungarian';
+import { BinaryMaskFrame, executeLocalizationJob, localizeMinisFromMasks } from '../src/pose/miniLocalizer';
+import { refinePoseRenderAndCompare } from '../src/pose/renderCompare';
+import { computeTerrainAwareForegroundMask } from '../src/pose/terrainBaseline';
+import {
+  applyOpenCvPoseToThreeCamera,
+  computeOpenCvExtrinsicsFromMatrixWorld,
+  computePinholeIntrinsics,
+  flipWebGlRgbaRows,
+  samplePatch3dCentroids,
+  unpackDepthBufferToXyz,
+  unpackDepthRenderTargetPixels,
+} from '../src/render/arScene';
+import { extractObjectColorSignature, parseGlbToBoardObject } from '../src/render/models';
+import { alignRelativeDepthToMetricPlane } from '../src/scan/depthEstimator';
+import { computeDeterministicAlphaMatte } from '../src/scan/neuralMatting';
+import {
+  getScanCoasterTags,
+  OrbitScanView,
+  runOrbitScanReconstruction,
+  ScanVolume,
+} from '../src/scan/orbitScanner';
+import { BoardCameraPose, PlacedUnit, SupportPlane, TerrainPiece } from '../src/types/game';
+import { detectAprilTags36h11, DetectedAprilTag } from '../src/vision/apriltagDetector';
+import { extractRbriefDescriptor, rbriefSimilarity } from '../src/vision/learnedFeatures';
+import {
+  calibrateIntrinsicsAndDistortionFromMultiTagFrames,
+  Correspondence2D3D,
+  DistortedCameraIntrinsics,
+  estimateCameraIntrinsics,
+  getCameraCenterInBoard,
+  projectBoardPoint,
+  unprojectPixelToPlaneZ,
+} from '../src/vision/pnpSolver';
+import { PoseTrackerFilter } from '../src/vision/poseFilter';
+import { VisualFeatureSlam } from '../src/vision/visualSlam';
+
+function norm3(v: [number, number, number]): [number, number, number] {
+  const n = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0] / n, v[1] / n, v[2] / n];
+}
+
+function cross3v(a: [number, number, number], b: [number, number, number]): [number, number, number] {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+}
+
+function makeLookAtPose(eye: [number, number, number], target: [number, number, number]): BoardCameraPose {
+  const f = norm3([target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]]);
+  const r = norm3(cross3v(f, [0, 0, 1]));
+  const d = cross3v(f, r);
+  const R = [r[0], r[1], r[2], d[0], d[1], d[2], f[0], f[1], f[2]];
+  const t: [number, number, number] = [
+    -(R[0] * eye[0] + R[1] * eye[1] + R[2] * eye[2]),
+    -(R[3] * eye[0] + R[4] * eye[1] + R[5] * eye[2]),
+    -(R[6] * eye[0] + R[7] * eye[1] + R[8] * eye[2]),
+  ];
+  return { R, t, reprojErrorPx: 0, visibleTagIds: [], timestampMs: 0 };
+}
+
+function crc32(bytes: Uint8Array): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    c ^= bytes[i];
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type: string, data: Uint8Array): Uint8Array {
+  const out = new Uint8Array(12 + data.length);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, data.length, false);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  out.set(data, 8);
+  const crc = crc32(out.subarray(4, 8 + data.length));
+  dv.setUint32(8 + data.length, crc, false);
+  return out;
+}
+
+async function encodeTestPngRgba(width: number, height: number, rgba: Uint8ClampedArray): Promise<Uint8Array> {
+  const raw = new Uint8Array(height * (1 + width * 4));
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * (1 + width * 4);
+    raw[rowOff] = 0; // filter None
+    raw.set(rgba.subarray(y * width * 4, (y + 1) * width * 4), rowOff + 1);
+  }
+  const cs = new CompressionStream('deflate');
+  const writer = cs.writable.getWriter();
+  void writer.write(raw);
+  void writer.close();
+  const idatBytes = new Uint8Array(await new Response(cs.readable).arrayBuffer());
+
+  const ihdr = new Uint8Array(13);
+  const ihdrView = new DataView(ihdr.buffer);
+  ihdrView.setUint32(0, width, false);
+  ihdrView.setUint32(4, height, false);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const sig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const cIhdr = makePngChunk('IHDR', ihdr);
+  const cIdat = makePngChunk('IDAT', idatBytes);
+  const cIend = makePngChunk('IEND', new Uint8Array(0));
+
+  const out = new Uint8Array(sig.length + cIhdr.length + cIdat.length + cIend.length);
+  let off = 0;
+  for (const part of [sig, cIhdr, cIdat, cIend]) {
+    out.set(part, off);
+    off += part.length;
+  }
+  return out;
+}
+
+/** Builds a minimal UV-textured GLB (no COLOR_0) with an embedded PNG baseColorTexture. */
+async function buildTestUvTexturedGlb(texRgba: Uint8ClampedArray, texW: number, texH: number): Promise<ArrayBuffer> {
+  const pngBytes = await encodeTestPngRgba(texW, texH, texRgba);
+
+  // Single upright quad / triangle pair in glTF Y-up: height = 0.05 m (Y in 0..0.05)
+  const positions = new Float32Array([
+    -0.015, 0.0, 0.0,
+     0.015, 0.0, 0.0,
+     0.015, 0.05, 0.0,
+    -0.015, 0.05, 0.0,
+  ]);
+  const uvs = new Float32Array([
+    0.1, 0.1,
+    0.9, 0.1,
+    0.9, 0.9,
+    0.1, 0.9,
+  ]);
+  const indices = new Uint16Array([0, 1, 2, 0, 2, 3]);
+
+  const posBytes = new Uint8Array(positions.buffer);
+  const uvBytes = new Uint8Array(uvs.buffer);
+  const idxBytes = new Uint8Array(indices.buffer);
+
+  const posOff = 0;
+  const uvOff = posBytes.length;
+  const idxOff = uvOff + uvBytes.length;
+  const pngOff = (idxOff + idxBytes.length + 3) & ~3;
+  const binLen = (pngOff + pngBytes.length + 3) & ~3;
+
+  const bin = new Uint8Array(binLen);
+  bin.set(posBytes, posOff);
+  bin.set(uvBytes, uvOff);
+  bin.set(idxBytes, idxOff);
+  bin.set(pngBytes, pngOff);
+
+  const jsonObj = {
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    nodes: [{ mesh: 0 }],
+    meshes: [
+      {
+        primitives: [
+          {
+            attributes: { POSITION: 0, TEXCOORD_0: 1 },
+            indices: 2,
+            material: 0,
+          },
+        ],
+      },
+    ],
+    materials: [
+      {
+        pbrMetallicRoughness: {
+          baseColorFactor: [1, 1, 1, 1],
+          baseColorTexture: { index: 0 },
+          metallicFactor: 0.1,
+          roughnessFactor: 0.7,
+        },
+      },
+    ],
+    textures: [{ source: 0 }],
+    images: [{ bufferView: 3, mimeType: 'image/png' }],
+    bufferViews: [
+      { buffer: 0, byteOffset: posOff, byteLength: posBytes.length, target: 34962 },
+      { buffer: 0, byteOffset: uvOff, byteLength: uvBytes.length, target: 34962 },
+      { buffer: 0, byteOffset: idxOff, byteLength: idxBytes.length, target: 34963 },
+      { buffer: 0, byteOffset: pngOff, byteLength: pngBytes.length },
+    ],
+    accessors: [
+      {
+        bufferView: 0,
+        componentType: 5126,
+        count: 4,
+        type: 'VEC3',
+        min: [-0.015, 0, 0],
+        max: [0.015, 0.05, 0],
+      },
+      { bufferView: 1, componentType: 5126, count: 4, type: 'VEC2' },
+      { bufferView: 2, componentType: 5123, count: 6, type: 'SCALAR' },
+    ],
+    buffers: [{ byteLength: binLen }],
+  };
+
+  const jsonBytes = new TextEncoder().encode(JSON.stringify(jsonObj));
+  const paddedJsonLen = (jsonBytes.length + 3) & ~3;
+  const totalLen = 12 + 8 + paddedJsonLen + 8 + binLen;
+  const out = new ArrayBuffer(totalLen);
+  const dv = new DataView(out);
+  const u8 = new Uint8Array(out);
+
+  dv.setUint32(0, 0x46546c67, true);
+  dv.setUint32(4, 2, true);
+  dv.setUint32(8, totalLen, true);
+  dv.setUint32(12, paddedJsonLen, true);
+  dv.setUint32(16, 0x4e4f534a, true);
+  u8.set(jsonBytes, 20);
+  for (let i = 20 + jsonBytes.length; i < 20 + paddedJsonLen; i++) u8[i] = 0x20;
+  const bOff = 20 + paddedJsonLen;
+  dv.setUint32(bOff, binLen, true);
+  dv.setUint32(bOff + 4, 0x004e4942, true);
+  u8.set(bin, bOff + 8);
+  return out;
+}
+
+describe('Phase 1 rendering & GLB UV-texture foundations', () => {
+  it('parses UV-textured GLB models and extracts accurate sRGB colorSignature from map textures', async () => {
+    const texW = 8;
+    const texH = 8;
+    const texRgba = new Uint8ClampedArray(texW * texH * 4);
+    for (let i = 0; i < texW * texH; i++) {
+      // Rich crimson red armor texture (sRGB ~ [0.85, 0.12, 0.15])
+      texRgba[i * 4] = 217;
+      texRgba[i * 4 + 1] = 31;
+      texRgba[i * 4 + 2] = 38;
+      texRgba[i * 4 + 3] = 255;
+    }
+    const glbBuf = await buildTestUvTexturedGlb(texRgba, texW, texH);
+    const parsed = await parseGlbToBoardObject(glbBuf);
+
+    expect(parsed.sizeM[2]).toBeCloseTo(0.05, 3);
+    const sig = extractObjectColorSignature(parsed.object);
+    expect(sig).toBeDefined();
+    expect(sig!.meanRgb[0]).toBeGreaterThan(0.75);
+    expect(sig!.meanRgb[1]).toBeLessThan(0.2);
+    expect(sig!.meanRgb[2]).toBeLessThan(0.25);
+    expect(sig!.saturatedFrac).toBeGreaterThan(0.9);
+  });
+
+  it('round-trips Three.js camera matrixWorld <-> OpenCV pose and unprojects depth buffers to exact 3D XYZ & 16x16 patches', () => {
+    const size = 32;
+    const fovDeg = 35;
+    const K = computePinholeIntrinsics(fovDeg, size, size);
+
+    const cam = new THREE.PerspectiveCamera(fovDeg, 1, 0.005, 5);
+    cam.up.set(0, 0, 1);
+    cam.position.set(0.18, -0.14, 0.16);
+    cam.lookAt(0, 0, 0.02);
+    cam.updateMatrixWorld(true);
+
+    const ext = computeOpenCvExtrinsicsFromMatrixWorld(cam.matrixWorld);
+    const pose: BoardCameraPose = {
+      R: ext.R,
+      t: ext.t,
+      reprojErrorPx: 0,
+      visibleTagIds: [],
+      timestampMs: 0,
+    };
+
+    const cam2 = new THREE.PerspectiveCamera(fovDeg, 1, 0.02, 15);
+    cam2.matrixAutoUpdate = false;
+    applyOpenCvPoseToThreeCamera(cam2, pose, K, 0.02, 15);
+    for (let i = 0; i < 16; i++) {
+      expect(cam2.matrixWorld.elements[i]).toBeCloseTo(cam.matrixWorld.elements[i], 5);
+    }
+
+    // Encode a known 3D world point P = (0.01, -0.005, 0.025) into a synthetic WebGL bottom-up RGBA depth buffer.
+    const worldPt: [number, number, number] = [0.01, -0.005, 0.025];
+    const pCamX = ext.R[0] * worldPt[0] + ext.R[1] * worldPt[1] + ext.R[2] * worldPt[2] + ext.t[0];
+    const pCamY = ext.R[3] * worldPt[0] + ext.R[4] * worldPt[1] + ext.R[5] * worldPt[2] + ext.t[1];
+    const pCamZ = ext.R[6] * worldPt[0] + ext.R[7] * worldPt[1] + ext.R[8] * worldPt[2] + ext.t[2];
+    const u = K.fx * (pCamX / pCamZ) + K.cx;
+    const v = K.fy * (pCamY / pCamZ) + K.cy;
+    const px = Math.floor(u);
+    const py = Math.floor(v);
+
+    const maxDepthM = 2.5;
+    const scaled = Math.round((pCamZ / maxDepthM) * 65535);
+    const rByte = Math.floor(scaled / 256);
+    const gByte = scaled - rByte * 256;
+
+    const rawWebGlRgba = new Uint8Array(size * size * 4);
+    const webGlRow = size - 1 - py;
+    const off = (webGlRow * size + px) * 4;
+    rawWebGlRgba[off] = rByte;
+    rawWebGlRgba[off + 1] = gByte;
+    rawWebGlRgba[off + 2] = 0;
+    rawWebGlRgba[off + 3] = 255;
+
+    const flipped = flipWebGlRgbaRows(rawWebGlRgba, size, size);
+    expect(flipped[(py * size + px) * 4 + 3]).toBe(255);
+
+    const { alphaMask, depthM } = unpackDepthRenderTargetPixels(rawWebGlRgba, size, size, maxDepthM, 0);
+    expect(alphaMask[py * size + px]).toBe(1);
+    expect(depthM[py * size + px]).toBeCloseTo(pCamZ, 4);
+
+    // Exact pixel center (px + 0.5, py + 0.5) unprojection error <= 1 pixel ray offset (~2 mm)
+    const xyz = unpackDepthBufferToXyz(depthM, alphaMask, size, size, K, pose);
+    const pIdx = (py * size + px) * 3;
+    expect(Math.hypot(xyz[pIdx] - worldPt[0], xyz[pIdx + 1] - worldPt[1], xyz[pIdx + 2] - worldPt[2])).toBeLessThan(0.004);
+
+    const { patchPoints, patchForegroundFrac } = samplePatch3dCentroids(xyz, alphaMask, size, size, 16);
+    const gx = Math.floor((px * 16) / size);
+    const gy = Math.floor((py * 16) / size);
+    const patchIdx = gy * 16 + gx;
+    expect(patchForegroundFrac[patchIdx]).toBeGreaterThan(0);
+    expect(patchPoints[patchIdx * 3 + 2]).toBeCloseTo(xyz[pIdx + 2], 5);
+  });
+});
+
+describe('Upgrade A: Edge-gradient AprilTag, Brown-Conrady calibration, rBRIEF + BA SLAM, Continuous Gyro & WebXR', () => {
+  it('detects AprilTag #21 on a dark cutting mat with uneven shadow gradient', () => {
+    const W = 280;
+    const H = 220;
+    const rgba = new Uint8ClampedArray(W * H * 4);
+    // Dark cutting mat background with soft diagonal shadow gradient
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const idx = (y * W + x) * 4;
+        const shade = Math.round(32 + (x / W) * 18 + (y / H) * 12);
+        rgba[idx] = shade;
+        rgba[idx + 1] = shade + 2;
+        rgba[idx + 2] = shade + 5;
+        rgba[idx + 3] = 255;
+      }
+    }
+    // Render tag #21 with cellPx = 10 (100x100 px including quiet zone) inside dark mat
+    const cellPx = 10;
+    const tagRendered = renderTag36h11ToRgba(21, cellPx);
+    const ox = 90;
+    const oy = 60;
+    for (let y = 0; y < tagRendered.height; y++) {
+      for (let x = 0; x < tagRendered.width; x++) {
+        const s = (y * tagRendered.width + x) * 4;
+        const d = ((oy + y) * W + (ox + x)) * 4;
+        // Smooth uneven shadow gradient across the tag on a dark cutting mat
+        const shadowMul = 0.65 + 0.35 * (x / tagRendered.width);
+        rgba[d] = Math.round(tagRendered.data[s] * shadowMul);
+        rgba[d + 1] = Math.round(tagRendered.data[s + 1] * shadowMul);
+        rgba[d + 2] = Math.round(tagRendered.data[s + 2] * shadowMul);
+        rgba[d + 3] = 255;
+      }
+    }
+
+    const dets = detectAprilTags36h11(rgba, W, H);
+    const hit = dets.find((d) => d.id === 21);
+    expect(hit).toBeDefined();
+    expect(hit!.hamming).toBe(0);
+    expect(Math.hypot(hit!.corners[0].x - (ox + cellPx), hit!.corners[0].y - (oy + cellPx))).toBeLessThan(3.0);
+  });
+
+  it('calibrates FOV + Brown-Conrady radial distortion (k1, k2) across multi-tag frames and round-trips projection/unprojection', () => {
+    const preset = getBoardPreset('banner-24x48');
+    const boardTags = getBoardTrackingTags(preset);
+    const W = 640;
+    const H = 480;
+    const trueFov = 65;
+    const trueK: DistortedCameraIntrinsics = {
+      ...estimateCameraIntrinsics(W, H, trueFov),
+      k1: -0.18,
+      k2: 0.05,
+    };
+
+    const eyes: [number, number, number][] = [
+      [0.0, -0.58, 0.42],
+      [0.24, -0.52, 0.36],
+      [-0.22, -0.49, 0.38],
+      [0.12, -0.64, 0.48],
+    ];
+    const calFrames = eyes.map((eye, idx) => {
+      const pose = makeLookAtPose(eye, [0, 0, 0]);
+      const detections: DetectedAprilTag[] = boardTags.map((tag) => {
+        const worldCorners = getTagBoardCorners(tag);
+        const corners = worldCorners.map((pt) => {
+          const p = projectBoardPoint(pose, trueK, pt);
+          return { x: p.u, y: p.v };
+        }) as DetectedAprilTag['corners'];
+        return {
+          id: tag.id,
+          hamming: 0,
+          decisionMargin: 85,
+          corners,
+          center: {
+            x: (corners[0].x + corners[2].x) * 0.5,
+            y: (corners[0].y + corners[2].y) * 0.5,
+          },
+        };
+      });
+      return { detections, boardTags, timestampMs: idx * 100 };
+    });
+
+    const cal = calibrateIntrinsicsAndDistortionFromMultiTagFrames(calFrames, boardTags, W, H, {
+      initialFovDeg: 58,
+      optimizeK2: true,
+    });
+    expect(cal).not.toBeNull();
+    expect(Math.abs(cal!.fovDeg - trueFov)).toBeLessThan(1.2);
+    expect(Math.abs(cal!.k1 - trueK.k1!)).toBeLessThan(0.025);
+    expect(Math.abs(cal!.k2 - trueK.k2!)).toBeLessThan(0.025);
+    expect(cal!.reprojErrorPx).toBeLessThan(0.25);
+
+    const testPose = makeLookAtPose([0.1, -0.45, 0.35], [0, 0, 0]);
+    const pt: [number, number, number] = [0.09, -0.06, 0.0];
+    const proj = projectBoardPoint(testPose, cal!.intrinsics, pt);
+    const unproj = unprojectPixelToPlaneZ(testPose, cal!.intrinsics, proj.u, proj.v, 0);
+    expect(unproj).not.toBeNull();
+    expect(Math.hypot(unproj![0] - pt[0], unproj![1] - pt[1])).toBeLessThan(0.002);
+  });
+
+  it('extracts rotation-invariant rBRIEF descriptors and runs continuous gyro + WebXR + sliding-window BA SLAM', () => {
+    // 1. rBRIEF rotation invariance check
+    const W = 96;
+    const H = 96;
+    const img0 = new Uint8Array(W * H);
+    const imgRot = new Uint8Array(W * H);
+    const theta = Math.PI / 3; // 60 deg
+    const cosT = Math.cos(theta);
+    const sinT = Math.sin(theta);
+    const cx = 48;
+    const cy = 48;
+
+    const pattern = (x: number, y: number) => {
+      const dx = x - cx;
+      const dy = y - cy;
+      if (dx * dx + dy * dy > 32 * 32) return 30;
+      return dx > 0 ? (dy > 0 ? 220 : 140) : 60;
+    };
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        img0[y * W + x] = pattern(x, y);
+        const rx = cx + (x - cx) * cosT + (y - cy) * sinT;
+        const ry = cy - (x - cx) * sinT + (y - cy) * cosT;
+        imgRot[y * W + x] = pattern(rx, ry);
+      }
+    }
+    const d0 = extractRbriefDescriptor(img0, W, H, cx, cy);
+    const d1 = extractRbriefDescriptor(imgRot, W, H, cx, cy);
+    expect(d0).not.toBeNull();
+    expect(d1).not.toBeNull();
+    expect(rbriefSimilarity(d0!.words, d1!.words)).toBeGreaterThan(0.75);
+
+    // 2. Continuous gyro attitude prediction (16ms step without waiting for 50ms dropout) + WebXR anchor round-trip
+    const filter = new PoseTrackerFilter();
+    const initPose = makeLookAtPose([0, -0.5, 0.4], [0, 0, 0]);
+    filter.update(initPose, 1000);
+    filter.applyGyroRateDegPerSec({ alpha: 0, beta: 30, gamma: 0 }, 0.016, 1016);
+    const prior = filter.getAttitudePrior();
+    expect(prior).not.toBeNull();
+    expect(Math.hypot(prior![0] - initPose.R[0], prior![4] - initPose.R[4], prior![8] - initPose.R[8])).toBeGreaterThan(1e-4);
+
+    filter.anchorBoardFromXr(initPose, {
+      position: [0.2, 1.1, -0.3],
+      orientation: [0, 0, 0, 1],
+      timestampMs: 1020,
+    });
+    expect(filter.isWebXrAnchored()).toBe(true);
+    const xrRec = filter.updateFromWebXr({
+      position: [0.2, 1.1, -0.3],
+      orientation: [0, 0, 0, 1],
+      timestampMs: 1040,
+    });
+    expect(xrRec).not.toBeNull();
+    expect(Math.hypot(xrRec!.t[0] - initPose.t[0], xrRec!.t[1] - initPose.t[1], xrRec!.t[2] - initPose.t[2])).toBeLessThan(1e-6);
+
+    // 3. VisualFeatureSlam sliding-window Bundle Adjustment off-tag
+    const preset = getBoardPreset('letter-8.5x11');
+    const tags = getBoardTrackingTags(preset);
+    const slam = new VisualFeatureSlam();
+    slam.setBoardPreset(preset);
+
+    const sw = 320;
+    const sh = 240;
+    const K: DistortedCameraIntrinsics = { ...estimateCameraIntrinsics(sw, sh, 62), k1: -0.08, k2: 0.02 };
+
+    // Rich textured board landmarks in Z=0 and Z=0.04
+    const pts3d: [number, number, number][] = [];
+    for (let i = 0; i < 45; i++) {
+      const a = i * 2.39996;
+      const r = 0.04 + (i % 9) * 0.018;
+      pts3d.push([Math.cos(a) * r, Math.sin(a) * r, (i % 3) * 0.02]);
+    }
+    const renderSyntheticScene = (pose: BoardCameraPose): Uint8ClampedArray => {
+      const buf = new Uint8ClampedArray(sw * sh * 4);
+      for (let i = 0; i < buf.length; i += 4) {
+        buf[i] = 28;
+        buf[i + 1] = 32;
+        buf[i + 2] = 38;
+        buf[i + 3] = 255;
+      }
+      for (let k = 0; k < pts3d.length; k++) {
+        const p = projectBoardPoint(pose, K, pts3d[k]);
+        const cxP = Math.round(p.u);
+        const cyP = Math.round(p.v);
+        if (cxP < 4 || cxP >= sw - 4 || cyP < 4 || cyP >= sh - 4) continue;
+        for (let dy = -3; dy <= 3; dy++) {
+          for (let dx = -3; dx <= 3; dx++) {
+            const val = dx * dx + dy * dy <= 4 ? 235 : 55;
+            const o = ((cyP + dy) * sw + (cxP + dx)) * 4;
+            buf[o] = val;
+            buf[o + 1] = (val + k * 7) & 255;
+            buf[o + 2] = 200;
+          }
+        }
+      }
+      return buf;
+    };
+
+    let sawBa = false;
+    let maxErrM = 0;
+    for (let step = 0; step < 8; step++) {
+      const eye: [number, number, number] = [-0.12 + step * 0.035, -0.32, 0.28];
+      const truePose = makeLookAtPose(eye, [0, 0, 0.01]);
+      const rgba = renderSyntheticScene(truePose);
+      const tagCorrs: Correspondence2D3D[] = [];
+      if (step < 2) {
+        for (const tag of tags) {
+          const corners = getTagBoardCorners(tag);
+          for (const c of corners) {
+            const pr = projectBoardPoint(truePose, K, c);
+            tagCorrs.push({ X: c[0], Y: c[1], Z: c[2], u: pr.u, v: pr.v });
+          }
+        }
+      }
+      const res = slam.processFrame(rgba, sw, sh, K, step < 2 ? truePose : null, tagCorrs, step * 50);
+      if (res.bundleAdjusted) sawBa = true;
+      if (res.pose) {
+        const estCam = getCameraCenterInBoard(res.pose);
+        const err = Math.hypot(estCam[0] - eye[0], estCam[1] - eye[1], estCam[2] - eye[2]);
+        if (err > maxErrM) maxErrM = err;
+      }
+    }
+    expect(slam.getKeyframeCount()).toBeGreaterThanOrEqual(2);
+    expect(sawBa).toBe(true);
+    expect(maxErrM).toBeLessThan(0.035);
+  });
+});
+
+describe('Upgrade B: Alpha matting, metric depth alignment, TSDF + photometric carving, UV-textured GLB', () => {
+  it('computes deterministic alpha mattes, aligns relative depth to metric board plane, and reconstructs TSDF UV-textured GLB', async () => {
+    const coasterTags = getScanCoasterTags('mini');
+    const volume: ScanVolume = { centerXM: 0, centerYM: 0, baseZM: 0, radiusM: 0.035, heightM: 0.06 };
+    const W = 128;
+    const H = 128;
+    const K = estimateCameraIntrinsics(W, H, 56);
+
+    // L-shaped concave pillar inside volume so TSDF carves the concavity!
+    const inLShape = (x: number, y: number, z: number) => {
+      if (z < 0 || z > 0.044) return false;
+      const inMain = Math.abs(x) <= 0.014 && Math.abs(y) <= 0.014;
+      const inNotch = x > 0.002 && y > 0.002 && z > 0.005;
+      return inMain && !inNotch;
+    };
+
+    const views: OrbitScanView[] = [];
+    for (let i = 0; i < 14; i++) {
+      const az = (i * Math.PI * 2) / 14;
+      const elev = (i % 2 === 0 ? 30 : 46) * (Math.PI / 180);
+      const r = 0.16;
+      const eye: [number, number, number] = [Math.cos(az) * Math.cos(elev) * r, Math.sin(az) * Math.cos(elev) * r, 0.02 + Math.sin(elev) * r];
+      const pose = makeLookAtPose(eye, [0, 0, 0.02]);
+      const rgba = new Uint8ClampedArray(W * H * 4);
+      const depthMap = new Float32Array(W * H);
+
+      for (let py = 0; py < H; py++) {
+        for (let px = 0; px < W; px++) {
+          const idx = py * W + px;
+          // Default background (neutral desk mat)
+          rgba[idx * 4] = 175;
+          rgba[idx * 4 + 1] = 178;
+          rgba[idx * 4 + 2] = 182;
+          rgba[idx * 4 + 3] = 255;
+
+          const rayFloor = unprojectPixelToPlaneZ(pose, K, px + 0.5, py + 0.5, 0);
+          const camC = getCameraCenterInBoard(pose);
+          let bestZ = Infinity;
+          let hitObj = false;
+
+          if (rayFloor) {
+            const dx = rayFloor[0] - camC[0];
+            const dy = rayFloor[1] - camC[1];
+            const dz = rayFloor[2] - camC[2];
+            for (let s = 1; s <= 40; s++) {
+              const tRay = 0.35 + (s / 40) * 0.72;
+              const wx = camC[0] + dx * tRay;
+              const wy = camC[1] + dy * tRay;
+              const wz = camC[2] + dz * tRay;
+              if (inLShape(wx, wy, wz)) {
+                const zCam = pose.R[6] * wx + pose.R[7] * wy + pose.R[8] * wz + pose.t[2];
+                if (zCam < bestZ) {
+                  bestZ = zCam;
+                  hitObj = true;
+                }
+                break;
+              }
+            }
+          }
+
+          if (hitObj && Number.isFinite(bestZ)) {
+            depthMap[idx] = bestZ;
+            rgba[idx * 4] = 35;
+            rgba[idx * 4 + 1] = 105;
+            rgba[idx * 4 + 2] = 225; // Ultramarine blue
+          } else if (rayFloor) {
+            const zCamFloor = pose.R[6] * rayFloor[0] + pose.R[7] * rayFloor[1] + pose.R[8] * rayFloor[2] + pose.t[2];
+            depthMap[idx] = zCamFloor > 0.05 && zCamFloor < 2.0 ? zCamFloor : 0;
+          }
+        }
+      }
+
+      views.push({
+        azimuthDeg: (az * 180) / Math.PI,
+        elevationDeg: (elev * 180) / Math.PI,
+        width: W,
+        height: H,
+        rgba,
+        intrinsics: K,
+        pose,
+        depthMap,
+      });
+    }
+
+    // 1. Check deterministic alpha matte on view 0
+    const matte = computeDeterministicAlphaMatte(views[0], volume, coasterTags);
+    expect(matte.length).toBe(W * H);
+    let fgSum = 0;
+    for (let i = 0; i < matte.length; i++) if (matte[i] > 0.5) fgSum++;
+    expect(fgSum).toBeGreaterThan(20);
+
+    // 2. Check inverse-disparity depth alignment against plane z=0
+    const rawInvDisp = new Float32Array(W * H);
+    for (let i = 0; i < W * H; i++) {
+      rawInvDisp[i] = views[0].depthMap![i] > 0.05 ? 1.0 / views[0].depthMap![i] : 0;
+    }
+    const aligned = alignRelativeDepthToMetricPlane(rawInvDisp, W, H, views[0], volume, coasterTags);
+    expect(aligned.mode).toBe('inverse');
+    expect(aligned.medianErrorM).toBeLessThan(0.002);
+
+    // 3. Reconstruct TSDF + UV-textured PNG GLB and parse in headless Node
+    const res = await runOrbitScanReconstruction(views, volume, 'mini', 'tsdf-l-pillar', {
+      tagSpecs: coasterTags,
+      adaptiveResolution: false,
+      gridXY: 44,
+      gridZ: 52,
+      bakeUvTexture: true,
+      textureSize: 128,
+    });
+    expect(res.reconstructionMode).toBe('tsdf');
+    expect(res.meshData.uvs).toBeDefined();
+    expect(res.meshData.texturePng).toBeDefined();
+    expect(res.meshData.vertexCount).toBeGreaterThan(30);
+
+    const parsed = await parseGlbToBoardObject(res.glbBuffer);
+    expect(parsed.sizeM[2]).toBeGreaterThan(0.03);
+
+    // Verify vertexColors=false when map is attached (prevents double multiplication)
+    let sawMappedMaterial = false;
+    parsed.object.traverse((obj) => {
+      const m = obj as THREE.Mesh;
+      if (m.isMesh) {
+        const mat = Array.isArray(m.material) ? m.material[0] : m.material;
+        if (mat && 'map' in mat && mat.map) {
+          sawMappedMaterial = true;
+          expect(mat.vertexColors).toBe(false);
+        }
+      }
+    });
+    expect(sawMappedMaterial).toBe(true);
+
+    const sig = extractObjectColorSignature(parsed.object);
+    expect(sig).toBeDefined();
+    expect(sig!.meanRgb[2]).toBeGreaterThan(sig!.meanRgb[0] * 1.8);
+  });
+});
+
+describe('Upgrade C: 3D terrain occlusion, FoundPose 2D-3D patch PnP, Render-and-Compare & Hungarian assignment', () => {
+  it('excludes terrain-occluded views in localizeMinisFromMasks and avoids z=0 terrain parallax false positives', () => {
+    const W = 160;
+    const H = 120;
+    const K = estimateCameraIntrinsics(W, H, 60);
+    const ruin: TerrainPiece = {
+      id: 'ruin-wall-1',
+      siteId: 'site-a',
+      name: 'Ruin Wall',
+      xM: 0,
+      yM: -0.05,
+      zM: 0,
+      yawRad: 0,
+      widthM: 0.22,
+      depthM: 0.04,
+      heightM: 0.14,
+      kind: 'ruin-2story',
+      supportPlanes: [],
+    };
+    const miniGt = { xM: 0, yM: 0.04, zM: 0, r: 0.016, h: 0.045 };
+
+    // 4 cameras: 2 in front of wall (-Y, occluded by ruin wall!), 2 from the sides/rear (+Y, clear line of sight!)
+    const eyes: [number, number, number][] = [
+      [0.0, -0.36, 0.11], // occluded by ruin wall at y=-0.05, height=0.14
+      [0.04, -0.35, 0.11], // occluded by ruin wall
+      [0.24, 0.22, 0.24], // clear
+      [-0.24, 0.22, 0.24], // clear
+    ];
+
+    const frames: BinaryMaskFrame[] = eyes.map((eye, idx) => {
+      const pose = makeLookAtPose(eye, [0, 0.02, 0.02]);
+      const mask = new Uint8Array(W * H);
+      const terrainDepthM = new Float32Array(W * H).fill(Infinity);
+      const isOccludedView = idx < 2;
+
+      for (let py = 0; py < H; py++) {
+        for (let px = 0; px < W; px++) {
+          const i = py * W + px;
+          // Project approximate wall depth for front views
+          const wallRay = unprojectPixelToPlaneZ(pose, K, px + 0.5, py + 0.5, 0.04);
+          if (isOccludedView && wallRay && Math.abs(wallRay[0]) < 0.12 && wallRay[1] >= -0.09 && wallRay[1] <= 0.0) {
+            const zW = pose.R[6] * wallRay[0] + pose.R[7] * wallRay[1] + pose.R[8] * 0.07 + pose.t[2];
+            terrainDepthM[i] = zW;
+          }
+          if (!isOccludedView) {
+            // Project miniature column
+            for (const zOff of [0.005, 0.015, 0.025, 0.038]) {
+              const p = projectBoardPoint(pose, K, [miniGt.xM, miniGt.yM, zOff]);
+              if (Math.hypot(px + 0.5 - p.u, py + 0.5 - p.v) <= 7) {
+                mask[i] = 1;
+              }
+            }
+          }
+        }
+      }
+      return { width: W, height: H, mask, intrinsics: K, pose, terrainDepthM };
+    });
+
+    const detected = localizeMinisFromMasks(frames, [], {
+      boundsM: [-0.2, 0.2, -0.2, 0.2],
+      terrainPieces: [ruin],
+      minViews: 2,
+      minOccupancy: 0.6,
+    });
+    expect(detected.length).toBeGreaterThanOrEqual(1);
+    const best = detected[0];
+    expect(Math.hypot(best.xM - miniGt.xM, best.yM - miniGt.yM)).toBeLessThan(0.02);
+
+    // Also verify computeTerrainAwareForegroundMask suppresses terrain pixels when terrainRgb matches currRgba
+    const currRgba = new Uint8ClampedArray(W * H * 4);
+    const terrainRgb = new Uint8ClampedArray(W * H * 4);
+    const tDepth = new Float32Array(W * H).fill(Infinity);
+    for (let i = 0; i < W * H; i++) {
+      currRgba[i * 4] = 120;
+      currRgba[i * 4 + 1] = 122;
+      currRgba[i * 4 + 2] = 125;
+      currRgba[i * 4 + 3] = 255;
+      // Terrain region on left half matches static rendered terrainRgb (so no false foreground)
+      if (i % W < W / 2) {
+        terrainRgb[i * 4] = 120;
+        terrainRgb[i * 4 + 1] = 122;
+        terrainRgb[i * 4 + 2] = 125;
+        terrainRgb[i * 4 + 3] = 255;
+        tDepth[i] = 0.4;
+      }
+    }
+    const fgMask = computeTerrainAwareForegroundMask({
+      currRgba,
+      currPose: frames[2].pose,
+      currK: K,
+      width: W,
+      height: H,
+      terrainDepthM: tDepth,
+      terrainRgb,
+      baselineRgba: new Uint8ClampedArray(W * H * 4).fill(30), // mismatched z=0 baseline that would falsely trigger without terrainRgb
+      baselinePose: frames[3].pose,
+      baselineK: K,
+    });
+    let leftTerrainFg = 0;
+    for (let y = 10; y < H - 10; y++) {
+      for (let x = 10; x < W / 2 - 10; x++) {
+        leftTerrainFg += fgMask[y * W + x];
+      }
+    }
+    expect(leftTerrainFg).toBe(0);
+  });
+
+  it('estimates continuous (x, y, yaw) via FoundPose 2D-3D patch PnP, Render-and-Compare, and Hungarian optimal assignment', async () => {
+    // 1. FoundPose 2D-3D patch PnP
+    const gridSize = 6;
+    const patchDim = 384;
+    const makeUnitToken = (p: number) => {
+      const v = new Array<number>(patchDim).fill(0);
+      v[p % patchDim] = 0.9;
+      v[(p * 7 + 13) % patchDim] += 0.35;
+      const n = Math.hypot(...v);
+      return v.map((x) => x / n);
+    };
+
+    const trueYaw = 1.1;
+    const trueX = 0.08;
+    const trueY = -0.05;
+    const templateCamYaw = 0.4;
+    // Camera right vector in model-local frame for templateCamYaw: (-sin, cos) -> width across screen
+    const locRightX = -Math.sin(templateCamYaw);
+    const locRightY = Math.cos(templateCamYaw);
+    const locFwdX = Math.cos(templateCamYaw);
+    const locFwdY = Math.sin(templateCamYaw);
+
+    const patchPoints: number[] = [];
+    const patchTokens: number[] = [];
+    const patchMask: number[] = [];
+    for (let gy = 0; gy < gridSize; gy++) {
+      for (let gx = 0; gx < gridSize; gx++) {
+        const idx = gy * gridSize + gx;
+        const horiz = (gx - 2.5) * 0.008;
+        const depthOff = ((gx + gy) % 3 - 1) * 0.004;
+        const mx = horiz * locRightX + depthOff * locFwdX;
+        const my = horiz * locRightY + depthOff * locFwdY;
+        const mz = 0.012 + (gridSize - 1 - gy) * 0.007;
+        patchPoints.push(mx, my, mz);
+        patchTokens.push(...makeUnitToken(idx));
+        patchMask.push(1);
+      }
+    }
+
+    const asset: FoundPoseAssetMeta = {
+      id: 'foundpose-unit',
+      name: 'Captain',
+      faction: 'Astartes',
+      baseId: 'round-32',
+      heightM: 0.045,
+      colorHex: '#3b82f6',
+      silhouette: 'marine',
+      templates: [
+        {
+          elevationDeg: 35,
+          yawRad: templateCamYaw,
+          embedding: new Array<number>(patchDim).fill(1 / Math.sqrt(patchDim)),
+          patchGridSize: gridSize,
+          patchTokens,
+          patchPoints,
+          patchMask,
+        },
+      ],
+    };
+
+    const W = 320;
+    const H = 240;
+    const K = estimateCameraIntrinsics(W, H, 58);
+    // Camera at azimuth = trueYaw + templateCamYaw looking at (trueX, trueY, 0.02)
+    const camAz = trueYaw + templateCamYaw;
+    const eye: [number, number, number] = [
+      trueX + Math.cos(camAz) * 0.11,
+      trueY + Math.sin(camAz) * 0.11,
+      0.085,
+    ];
+    const pose = makeLookAtPose(eye, [trueX, trueY, 0.025]);
+
+    // Compute tight bounding crop around projected model-local patch points
+    const cosY = Math.cos(trueYaw);
+    const sinY = Math.sin(trueYaw);
+    const projectedPts: Array<{ q: number; u: number; v: number }> = [];
+    let minU = Infinity;
+    let maxU = -Infinity;
+    let minV = Infinity;
+    let maxV = -Infinity;
+    for (let q = 0; q < gridSize * gridSize; q++) {
+      const mx = patchPoints[q * 3];
+      const my = patchPoints[q * 3 + 1];
+      const mz = patchPoints[q * 3 + 2];
+      const wx = trueX + cosY * mx - sinY * my;
+      const wy = trueY + sinY * mx + cosY * my;
+      const pr = projectBoardPoint(pose, K, [wx, wy, mz]);
+      projectedPts.push({ q, u: pr.u, v: pr.v });
+      if (pr.u < minU) minU = pr.u;
+      if (pr.u > maxU) maxU = pr.u;
+      if (pr.v < minV) minV = pr.v;
+      if (pr.v > maxV) maxV = pr.v;
+    }
+    const pad = 6;
+    const cropRect = {
+      x0: Math.floor(minU - pad),
+      y0: Math.floor(minV - pad),
+      width: Math.ceil(maxU - minU + pad * 2),
+      height: Math.ceil(maxV - minV + pad * 2),
+    };
+    const qTokens = new Float32Array(gridSize * gridSize * patchDim);
+    const qFgMask = new Uint8Array(gridSize * gridSize);
+    for (const { q, u, v } of projectedPts) {
+      const qx = Math.min(gridSize - 1, Math.max(0, Math.floor(((u - cropRect.x0) / cropRect.width) * gridSize)));
+      const qy = Math.min(gridSize - 1, Math.max(0, Math.floor(((v - cropRect.y0) / cropRect.height) * gridSize)));
+      const qp = qy * gridSize + qx;
+      qFgMask[qp] = 1;
+      const tok = makeUnitToken(q);
+      for (let d = 0; d < patchDim; d++) {
+        qTokens[qp * patchDim + d] = tok[d];
+      }
+    }
+
+    const obs: FoundPoseCropObservation[] = [
+      {
+        cameraAzimuthRad: camAz,
+        cameraElevationDeg: 35,
+        embedding: asset.templates![0].embedding,
+        cropRect,
+        pose,
+        intrinsics: K,
+        patchGridSize: gridSize,
+        patchTokens: qTokens,
+        patchFgMask: qFgMask,
+      },
+    ];
+
+    const fp = estimateFoundPose(obs, [asset], 0.032, 0.045, {
+      supportZM: 0,
+      initialCenterM: { xM: trueX + 0.01, yM: trueY - 0.01 },
+      patchDim,
+    });
+    expect(fp).not.toBeNull();
+    expect(fp!.usedPatchPnp).toBe(true);
+    expect(Math.hypot((fp!.xM ?? 0) - trueX, (fp!.yM ?? 0) - trueY)).toBeLessThan(0.015);
+    const dYaw = Math.abs(Math.atan2(Math.sin(fp!.yawRad - trueYaw), Math.cos(fp!.yawRad - trueYaw)));
+    expect(dYaw).toBeLessThan(0.25);
+
+    // 2. Hungarian optimal assignment (classic counterexample where greedy fails)
+    const pairs = solveLinearSumAssignment([
+      [1, 100],
+      [2, 105],
+    ]);
+    // Greedy picks (0,0)=1 then (1,1)=105 -> total 106. Optimal picks (0,1)=100 + (1,0)=2 -> total 102!
+    const totalCost = pairs.reduce((s, p) => s + p.cost, 0);
+    expect(totalCost).toBe(102);
+
+    // 3. Render-and-Compare silhouette optimization
+    const rcFrames = [0, 1, 2].map((k) => {
+      const a = k * 0.9 - 0.5;
+      const p = makeLookAtPose([Math.cos(a) * 0.3, Math.sin(a) * 0.3, 0.24], [0.05, 0.04, 0.02]);
+      const mask = new Uint8Array(W * H);
+      for (let py = 0; py < H; py++) {
+        for (let px = 0; px < W; px++) {
+          for (const z of [0.005, 0.02, 0.035]) {
+            const pr = projectBoardPoint(p, K, [0.05, 0.04, z]);
+            if (Math.hypot(px + 0.5 - pr.u, py + 0.5 - pr.v) <= 8) {
+              mask[py * W + px] = 1;
+            }
+          }
+        }
+      }
+      return { width: W, height: H, mask, intrinsics: K, pose: p };
+    });
+    const rc = refinePoseRenderAndCompare(rcFrames, {
+      initialX: 0.062,
+      initialY: 0.029,
+      zM: 0,
+      initialYawRad: 0.2,
+      widthM: 0.032,
+      depthM: 0.032,
+      heightM: 0.042,
+      silhouetteKind: 'marine',
+      maxShiftM: 0.02,
+      maxYawDeltaRad: 0.5,
+    });
+    expect(Math.hypot(rc.xM - 0.05, rc.yM - 0.04)).toBeLessThan(Math.hypot(0.062 - 0.05, 0.029 - 0.04));
+
+    // 4. executeLocalizationJob preserves unselected anchors and relocates selected unit cleanly
+    const uSel: PlacedUnit = {
+      id: 'u-sel',
+      siteId: 's1',
+      assetId: asset.id,
+      label: 'Captain',
+      xM: 0.0,
+      yM: 0.0,
+      zM: 0,
+      yawRad: 0,
+      baseId: 'round-32',
+      heightM: 0.045,
+      colorHex: '#3b82f6',
+      silhouette: 'marine',
+      confidence: 1,
+    };
+    const uAnchor: PlacedUnit = {
+      ...uSel,
+      id: 'u-anchor',
+      label: 'Anchor',
+      xM: -0.25,
+      yM: 0.2,
+    };
+    const emptyRes = await executeLocalizationJob(
+      {
+        jobId: 'test-loc',
+        siteId: 's1',
+        boardPresetId: 'letter-8.5x11',
+        supportPlanes: [] as SupportPlane[],
+        baselineFrames: [],
+        sweepFrames: [],
+        candidateAssets: [asset],
+        existingUnits: [uSel, uAnchor],
+        selectedUnitIds: ['u-sel'],
+        useDinov2: false,
+      },
+      new DinoV2Matcher(),
+      'local-cpu',
+    );
+    const outAnchor = emptyRes.units.find((u) => u.id === 'u-anchor')!;
+    expect(outAnchor.xM).toBe(-0.25);
+    expect(outAnchor.yM).toBe(0.2);
+  });
+});
+

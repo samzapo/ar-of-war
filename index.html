@@ -79,16 +79,16 @@
         <!-- Measurement / Toast banner -->
         <div id="status-banner" class="hidden"></div>
 
-        <!-- Interactive 360-degree Fiducial Orbit Scanner HUD (zero tuning knobs, auto-builds at 12/12) -->
+        <!-- Interactive 360-degree Fiducial Orbit Scanner HUD (captures 12–24 sharpness-scored views across 1–2 rings) -->
         <div id="scan-hud" class="hidden">
           <div class="scan-hud-top">
             <div class="scan-ring-wrap">
               <svg id="scan-ring-svg" viewBox="0 0 100 100" width="64" height="64"></svg>
-              <span id="scan-ring-count">0/12</span>
+              <span id="scan-ring-count">0/24</span>
             </div>
             <div class="scan-info">
               <div class="scan-title" id="scan-hud-title">Scanning 360° Around Fiducial</div>
-              <div class="scan-sub" id="scan-hud-sub">Hold or prop phone still and slowly spin the printed Coaster 360° (or walk slowly around it). Auto-builds when 12/12 complete.</div>
+              <div class="scan-sub" id="scan-hud-sub">Slowly spin the printed Coaster (or orbit around it). Tap Finish &amp; Queue after 12+ views, or tilt slightly higher for a 2nd ring (auto-builds at 24/24).</div>
             </div>
           </div>
           <div class="scan-controls">
@@ -357,11 +357,12 @@
                 <button id="btn-reset-slam" class="btn btn-secondary">Reset SLAM Map</button>
               </div>
               <details>
-                <summary>Advanced Lens Override (Auto-detected during scan)</summary>
+                <summary>Advanced Lens Override (Auto-calibrated during scan)</summary>
                 <label class="field" style="margin-top:6px;">
                   <span>Camera Vertical FOV: <strong id="fov-value">60</strong>&deg;</span>
                   <input id="input-fov" type="range" min="35" max="95" step="1" value="60" />
                 </label>
+                <p id="lens-distortion-status" class="hint">Radial distortion: k1=0.000, k2=0.000 · Gyro: Off</p>
               </details>
             </div>
 
@@ -486,7 +487,11 @@
               <p id="dinov2-status" class="hint">Status: Lazy-loaded on demand (~22 MB INT8/FP16).</p>
               <label class="checkbox-row">
                 <input id="chk-use-dinov2" type="checkbox" checked />
-                <span>Use DINOv2-ViT-S visual asset &amp; yaw matching</span>
+                <span>Use DINOv2-ViT-S visual asset &amp; FoundPose yaw matching</span>
+              </label>
+              <label class="checkbox-row">
+                <input id="chk-use-neural-scan" type="checkbox" checked />
+                <span>Use WebGPU neural matting &amp; depth for 3D scans (auto-fallback offline)</span>
               </label>
               <button id="btn-preload-dinov2" class="btn btn-primary">Preload DINOv2-ViT-S</button>
             </div>

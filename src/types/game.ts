@@ -291,6 +291,14 @@ export interface TemplateViewEmbedding {
   yawRad: number;
   /** L2-normalized embedding vector (e.g., 384-d DINOv2-ViT-S). */
   embedding: number[];
+  /** FoundPose spatial patch grid dimension (e.g., 16 for 16x16 patches). */
+  patchGridSize?: number;
+  /** Flattened L2-normalized spatial patch embeddings, length = patchGridSize^2 * 384. */
+  patchTokens?: number[] | Float32Array;
+  /** Model-local 3D surface coordinates [mx, my, mz, ...] per patch in meters (Z-up). */
+  patchPoints?: number[] | Float32Array;
+  /** Per-patch foreground coverage / binary mask, length = patchGridSize^2. */
+  patchMask?: number[] | Uint8Array;
 }
 
 export interface ColorSignature {
@@ -398,6 +406,10 @@ export interface CameraIntrinsics {
   cy: number;
   width: number;
   height: number;
+  /** Optional Brown-Conrady first radial distortion coefficient. */
+  k1?: number;
+  /** Optional Brown-Conrady second radial distortion coefficient. */
+  k2?: number;
 }
 
 /**
@@ -424,6 +436,14 @@ export interface SweepKeyframe {
   pose: BoardCameraPose;
   /** JPEG data URL or compressed base64 image for P2P compute peer transport. */
   jpegDataUrl: string;
+  /** Optional metric Z-buffer depth map of static terrain (meters, Infinity on open mat). */
+  terrainDepthM?: Float32Array | number[];
+  /** Optional 3D-rendered static terrain RGBA buffer for terrain-aware baseline diffing. */
+  terrainRgb?: Uint8ClampedArray | Uint8Array | number[];
+  /** Optional monocular depth map (meters) aligned to board floor. */
+  depthMap?: Float32Array | number[];
+  /** Optional soft neural foreground alpha matte in [0, 1]. */
+  alphaMask?: Float32Array | number[];
 }
 
 export interface LocalizedFrameSnapshot {
@@ -448,6 +468,8 @@ export interface LocalizationRequest {
   siteId: string;
   boardPresetId: BoardPresetId;
   supportPlanes: SupportPlane[];
+  /** Optional static terrain pieces on the local board (used for 3D occlusion fallback & remote compute). */
+  terrainPieces?: TerrainPiece[];
   /** Optional empty-terrain baseline keyframes for change detection. */
   baselineFrames: SweepKeyframe[];
   /** Sweep keyframes containing current miniatures. */
@@ -460,6 +482,74 @@ export interface LocalizationRequest {
   selectedUnitIds?: string[];
   /** Whether to run DINOv2-ViT-S WebGPU feature matching on detected crops. */
   useDinov2: boolean;
+}
+
+export interface RemoteScanViewPayload {
+  azimuthDeg: number;
+  elevationDeg: number;
+  width: number;
+  height: number;
+  jpegDataUrl: string;
+  intrinsics: CameraIntrinsics;
+  pose: BoardCameraPose;
+  detectedTags?: Array<{
+    id: number;
+    hamming: number;
+    decisionMargin: number;
+    corners: [
+      { x: number; y: number },
+      { x: number; y: number },
+      { x: number; y: number },
+      { x: number; y: number },
+    ];
+    center: { x: number; y: number };
+  }>;
+}
+
+export interface RemoteScanRequest {
+  jobId: string;
+  kind: 'mini' | 'terrain';
+  name: string;
+  baseId: string;
+  baseRotationDeg: number;
+  usingCoaster: boolean;
+  volume: {
+    centerXM: number;
+    centerYM: number;
+    baseZM: number;
+    radiusM: number;
+    heightM: number;
+  };
+  tagSpecs: BoardTagSpec[];
+  views: RemoteScanViewPayload[];
+  options?: {
+    adaptiveResolution?: boolean;
+    useNeuralMatting?: boolean;
+    useDepthEstimation?: boolean;
+    usePhotometricCarving?: boolean;
+    bakeUvTexture?: boolean;
+    textureSize?: number;
+  };
+}
+
+export interface RemoteScanResult {
+  jobId: string;
+  kind: 'mini' | 'terrain';
+  name: string;
+  baseId: string;
+  baseRotationDeg: number;
+  usingCoaster: boolean;
+  volume: RemoteScanRequest['volume'];
+  /** Base64-encoded binary .glb buffer for WebRTC RPC transport. */
+  glbBase64: string;
+  supportPlanes: SupportPlane[];
+  sizeM: [number, number, number];
+  vertexCount: number;
+  triangleCount: number;
+  occupiedVoxels: number;
+  calibratedFovDeg: number;
+  elapsedMs: number;
+  reconstructionMode?: 'tsdf' | 'photometric-vh' | 'visual-hull';
 }
 
 export interface LocalizationResult {

@@ -49,8 +49,11 @@ for (let id = 0; id < TAG36H11_CODES.length; id++) {
 
 /**
  * Pure-TypeScript sub-pixel AprilTag (tag36h11) detector.
- * Uses integral-image adaptive thresholding, connected-component convex-hull quad extraction,
- * gradient edge-line fitting for sub-pixel corners, and homography-warped 6x6 decoding.
+ * Combines:
+ *   1. Integral-image adaptive thresholding + connected-component convex-hull quad extraction.
+ *   2. AprilTag 2/3-inspired (Wang & Olson 2016) Sobel edge-gradient clustering, line fitting, and
+ *      clockwise 4-edge cycle quad assembly for tags touching dark mats, shadows, or model bases.
+ *   3. Gradient edge-line fitting for sub-pixel corners and shadow-resilient homography 6x6 decoding.
  */
 export function detectAprilTags36h11(
   rgba: Uint8ClampedArray,
@@ -116,6 +119,43 @@ export function detectAprilTags36h11(
   const queue = new Int32Array(n);
   const maxArea = Math.floor(n * 0.65);
   const detections: DetectedAprilTag[] = [];
+
+  const tryDecodeCandidateQuad = (quad: [Point2D, Point2D, Point2D, Point2D]): void => {
+    const ordered = ensureClockwise(quad);
+    if (!isValidQuad(ordered, minEdgePx)) return;
+    if (polygonArea(ordered) < minQuadAreaPx) return;
+
+    const corners = subpixelRefine
+      ? refineQuadCornersSubpixel(gray, width, height, ordered)
+      : ordered;
+
+    const decoded = decodeQuadTag36h11(gray, width, height, corners, maxHamming);
+    if (!decoded) return;
+
+    // Canonicalize corners so index 0 is top-left of upright tag.
+    // Because ALL_ROTATED_CODES stores canonical codewords rotated `rotationsCW` * 90 deg clockwise,
+    // a tag rotated 90 deg CW (rotationsCW = 1) has its canonical top-left at observed corners[1].
+    const shift = decoded.rotationsCW % 4;
+    const canonicalCorners: [Point2D, Point2D, Point2D, Point2D] = [
+      corners[(0 + shift) % 4],
+      corners[(1 + shift) % 4],
+      corners[(2 + shift) % 4],
+      corners[(3 + shift) % 4],
+    ];
+
+    const center: Point2D = {
+      x: 0.25 * (canonicalCorners[0].x + canonicalCorners[1].x + canonicalCorners[2].x + canonicalCorners[3].x),
+      y: 0.25 * (canonicalCorners[0].y + canonicalCorners[1].y + canonicalCorners[2].y + canonicalCorners[3].y),
+    };
+
+    detections.push({
+      id: decoded.id,
+      corners: canonicalCorners,
+      center,
+      hamming: decoded.hamming,
+      decisionMargin: decoded.margin,
+    });
+  };
 
   for (let start = 0; start < n; start++) {
     if (darkMask[start] === 0 || visited[start] === 1) continue;
@@ -212,42 +252,14 @@ export function detectAprilTags36h11(
     const quadArea = polygonArea(quad);
     if (quadArea < minQuadAreaPx || quadArea / hullArea < 0.85) continue;
 
-    // Ensure clockwise order in image coordinates (+X right, +Y down).
-    const ordered = ensureClockwise(quad);
-    if (!isValidQuad(ordered, minEdgePx)) continue;
+    tryDecodeCandidateQuad(quad);
+  }
 
-    // 5. Optional sub-pixel gradient edge-line corner refinement.
-    const corners = subpixelRefine
-      ? refineQuadCornersSubpixel(gray, width, height, ordered)
-      : ordered;
-
-    // 6. Decode tag36h11 payload via unit-square homography.
-    const decoded = decodeQuadTag36h11(gray, width, height, corners, maxHamming);
-    if (!decoded) continue;
-
-    // Canonicalize corners so index 0 is top-left of upright tag.
-    // Because ALL_ROTATED_CODES stores canonical codewords rotated `rotationsCW` * 90 deg clockwise,
-    // a tag rotated 90 deg CW (rotationsCW = 1) has its canonical top-left at observed corners[1].
-    const shift = decoded.rotationsCW % 4;
-    const canonicalCorners: [Point2D, Point2D, Point2D, Point2D] = [
-      corners[(0 + shift) % 4],
-      corners[(1 + shift) % 4],
-      corners[(2 + shift) % 4],
-      corners[(3 + shift) % 4],
-    ];
-
-    const center: Point2D = {
-      x: 0.25 * (canonicalCorners[0].x + canonicalCorners[1].x + canonicalCorners[2].x + canonicalCorners[3].x),
-      y: 0.25 * (canonicalCorners[0].y + canonicalCorners[1].y + canonicalCorners[2].y + canonicalCorners[3].y),
-    };
-
-    detections.push({
-      id: decoded.id,
-      corners: canonicalCorners,
-      center,
-      hamming: decoded.hamming,
-      decisionMargin: decoded.margin,
-    });
+  // 5. AprilTag 2/3-inspired edge-gradient boundary quad extraction (Wang & Olson 2016):
+  //    recovers tags whose black border is merged into dark cutting mats, shadows, or model bases.
+  const gradQuads = extractEdgeGradientQuads(gray, width, height, minEdgePx, minQuadAreaPx);
+  for (let i = 0; i < gradQuads.length; i++) {
+    tryDecodeCandidateQuad(gradQuads[i]);
   }
 
   return deduplicateDetections(detections);
@@ -413,7 +425,7 @@ function refineQuadCornersSubpixel(
         }
       }
 
-      if (bestGrad > 18) {
+      if (bestGrad > 11) {
         // Parabolic sub-step around bestOffset.
         const stepSize = (2 * searchHalf) / (steps - 1);
         const gMinus =
@@ -432,7 +444,7 @@ function refineQuadCornersSubpixel(
         }
         ptsX.push(bx + nx * refinedOff);
         ptsY.push(by + ny * refinedOff);
-        weights.push(bestGrad);
+        weights.push(bestGrad * bestGrad);
       }
     }
 
@@ -512,49 +524,55 @@ function decodeQuadTag36h11(
     return sampleBilinear(gray, width, height, x, y);
   };
 
-  // Sample outer white quiet zone (just outside [0, 8]) vs inner black border ring ([0..1] and [7..8]).
+  // Sample outer quiet zone (just outside [0, 8]) vs inner black border ring ([0..1] and [7..8]).
+  const borderSamples: number[] = [];
+  const quietSamples: number[] = [];
+  // Also track per-side border/quiet medians for spatially adaptive shadow recovery.
+  const sideBlack: [number[], number[], number[], number[]] = [[], [], [], []]; // top, right, bottom, left
+  const sideWhite: [number[], number[], number[], number[]] = [[], [], [], []];
+
+  for (let i = 0; i < 8; i++) {
+    const c = i + 0.5;
+    const bTop = sampleTag(c, 0.5);
+    const bBot = sampleTag(c, 7.5);
+    borderSamples.push(bTop, bBot);
+    sideBlack[0].push(bTop);
+    sideBlack[2].push(bBot);
+
+    if (i > 0 && i < 7) {
+      const bLeft = sampleTag(0.5, c);
+      const bRight = sampleTag(7.5, c);
+      borderSamples.push(bLeft, bRight);
+      sideBlack[3].push(bLeft);
+      sideBlack[1].push(bRight);
+    }
+
+    const qTop = sampleTag(c, -0.5);
+    const qBot = sampleTag(c, 8.5);
+    const qLeft = sampleTag(-0.5, c);
+    const qRight = sampleTag(8.5, c);
+    quietSamples.push(qTop, qBot, qLeft, qRight);
+    sideWhite[0].push(qTop);
+    sideWhite[2].push(qBot);
+    sideWhite[3].push(qLeft);
+    sideWhite[1].push(qRight);
+  }
+
+  // Trimmed lower 75% black border mean resists specular glare or partial model-base overlap.
+  const blackSorted = borderSamples.slice().sort((a, b) => a - b);
+  const blackKeep = Math.max(8, Math.floor(blackSorted.length * 0.75));
   let blackSum = 0;
-  let blackCount = 0;
-  let whiteSum = 0;
-  let whiteCount = 0;
+  for (let i = 0; i < blackKeep; i++) blackSum += blackSorted[i];
+  const blackMean = blackSum / blackKeep;
 
-  for (let i = 0; i < 8; i++) {
-    const c = i + 0.5;
-    // Black border cells: top, bottom, left, right.
-    blackSum += sampleTag(c, 0.5) + sampleTag(c, 7.5);
-    blackCount += 2;
-    if (i > 0 && i < 7) {
-      blackSum += sampleTag(0.5, c) + sampleTag(7.5, c);
-      blackCount += 2;
-    }
-    // White quiet-zone samples just outside black square.
-    whiteSum += sampleTag(c, -0.5) + sampleTag(c, 8.5) + sampleTag(-0.5, c) + sampleTag(8.5, c);
-    whiteCount += 4;
-  }
-
-  const blackMean = blackSum / blackCount;
-  const whiteMean = whiteSum / whiteCount;
-  const contrast = whiteMean - blackMean;
-  if (contrast < 22) return null;
-
-  const threshold = 0.5 * (blackMean + whiteMean);
-
-  // Quick verification that at least 85% of the black border cells are actually dark.
-  let darkBorderOk = 0;
-  for (let i = 0; i < 8; i++) {
-    const c = i + 0.5;
-    if (sampleTag(c, 0.5) < threshold) darkBorderOk++;
-    if (sampleTag(c, 7.5) < threshold) darkBorderOk++;
-    if (i > 0 && i < 7) {
-      if (sampleTag(0.5, c) < threshold) darkBorderOk++;
-      if (sampleTag(7.5, c) < threshold) darkBorderOk++;
-    }
-  }
-  if (darkBorderOk < 24) return null; // out of 28 border cells
+  // Top 50% quiet-zone mean ignores up to two sides touching a dark cutting mat or shadow.
+  const quietSorted = quietSamples.slice().sort((a, b) => b - a);
+  const quietKeep = Math.max(8, Math.floor(quietSorted.length * 0.5));
+  let quietSum = 0;
+  for (let i = 0; i < quietKeep; i++) quietSum += quietSorted[i];
+  let whiteMean = quietSum / quietKeep;
 
   // Sample 6x6 inner payload bits (average of 5 points per cell for noise robustness).
-  let observed = 0n;
-  let marginSum = 0;
   const offsets: [number, number][] = [
     [0.5, 0.5],
     [0.35, 0.35],
@@ -562,43 +580,124 @@ function decodeQuadTag36h11(
     [0.35, 0.65],
     [0.65, 0.65],
   ];
-
+  const cellVals = new Float32Array(36);
   for (let r = 0; r < 6; r++) {
     for (let c = 0; c < 6; c++) {
       let val = 0;
       for (const [du, dv] of offsets) {
         val += sampleTag(1 + c + du, 1 + r + dv);
       }
-      val /= offsets.length;
+      cellVals[r * 6 + c] = val / offsets.length;
+    }
+  }
+
+  // If quiet zone is completely dark (e.g. printed tag cropped tight onto a dark mat),
+  // estimate white level from the brightest quartile of inner payload cells.
+  if (whiteMean - blackMean < 24) {
+    const innerSorted = Array.from(cellVals).sort((a, b) => b - a);
+    let topInnerSum = 0;
+    const innerKeep = 9;
+    for (let i = 0; i < innerKeep; i++) topInnerSum += innerSorted[i];
+    const innerWhite = topInnerSum / innerKeep;
+    if (innerWhite > whiteMean) whiteMean = innerWhite;
+  }
+
+  const contrast = whiteMean - blackMean;
+  if (contrast < 20) return null;
+
+  const lookupCode = (
+    observed: bigint,
+    margin: number,
+  ): { id: number; rotationsCW: number; hamming: number; margin: number } | null => {
+    const exact = EXACT_LOOKUP.get(observed);
+    if (exact) {
+      return { id: exact.id, rotationsCW: exact.rotationsCW, hamming: 0, margin };
+    }
+    if (maxHamming <= 0) return null;
+
+    let best: { id: number; rotationsCW: number; hamming: number } | null = null;
+    for (let i = 0; i < ALL_ROTATED_CODES.length; i++) {
+      const entry = ALL_ROTATED_CODES[i];
+      const d = hammingDistance36(observed, entry.code);
+      if (d <= maxHamming && (best === null || d < best.hamming)) {
+        best = { id: entry.id, rotationsCW: entry.rotationsCW, hamming: d };
+        if (d === 1) break;
+      }
+    }
+    return best ? { ...best, margin } : null;
+  };
+
+  // Pass 1: Global threshold.
+  const threshold = 0.5 * (blackMean + whiteMean);
+  let darkBorderOk = 0;
+  for (let i = 0; i < borderSamples.length; i++) {
+    if (borderSamples[i] < threshold) darkBorderOk++;
+  }
+
+  let pass1: { id: number; rotationsCW: number; hamming: number; margin: number } | null = null;
+  if (darkBorderOk >= 22) {
+    let observed = 0n;
+    let marginSum = 0;
+    for (let i = 0; i < 36; i++) {
+      const val = cellVals[i];
       const bit = val >= threshold ? 1n : 0n;
       observed = (observed << 1n) | bit;
       marginSum += Math.abs(val - threshold);
     }
-  }
-
-  const margin = marginSum / 36;
-
-  // O(1) exact lookup first.
-  const exact = EXACT_LOOKUP.get(observed);
-  if (exact) {
-    return { id: exact.id, rotationsCW: exact.rotationsCW, hamming: 0, margin };
-  }
-
-  if (maxHamming <= 0) return null;
-
-  // Bounded Hamming search across precomputed rotated codes.
-  let best: { id: number; rotationsCW: number; hamming: number } | null = null;
-  for (let i = 0; i < ALL_ROTATED_CODES.length; i++) {
-    const entry = ALL_ROTATED_CODES[i];
-    const d = hammingDistance36(observed, entry.code);
-    if (d <= maxHamming && (best === null || d < best.hamming)) {
-      best = { id: entry.id, rotationsCW: entry.rotationsCW, hamming: d };
-      if (d === 1) break;
+    pass1 = lookupCode(observed, marginSum / 36);
+    if (pass1 && pass1.hamming === 0) {
+      return pass1;
     }
   }
 
-  if (!best) return null;
-  return { ...best, margin };
+  // Pass 2: Spatially adaptive per-side threshold for uneven shadows across the tag.
+  const medianOf = (arr: number[]) => {
+    const s = arr.slice().sort((a, b) => a - b);
+    return s[s.length >> 1];
+  };
+  const topHigh = quietSorted[0];
+  const sideThresh = [0, 1, 2, 3].map((sIdx) => {
+    const sb = medianOf(sideBlack[sIdx]);
+    const swSorted = sideWhite[sIdx].slice().sort((a, b) => b - a);
+    const sw = swSorted[Math.min(2, swSorted.length - 1)];
+    if (sw - sb >= 18) return 0.5 * (sb + sw);
+    // Fallback if this side's quiet zone is on a dark mat: scale global contrast around local black.
+    return sb + 0.5 * Math.max(20, Math.min(contrast, topHigh - sb));
+  });
+
+  let darkBorderAdaptiveOk = 0;
+  for (let i = 0; i < 8; i++) {
+    if (sideBlack[0][i] < sideThresh[0]) darkBorderAdaptiveOk++;
+    if (sideBlack[2][i] < sideThresh[2]) darkBorderAdaptiveOk++;
+    if (i > 0 && i < 7) {
+      if (sideBlack[1][i - 1] < sideThresh[1]) darkBorderAdaptiveOk++;
+      if (sideBlack[3][i - 1] < sideThresh[3]) darkBorderAdaptiveOk++;
+    }
+  }
+  if (darkBorderAdaptiveOk < 21) return pass1;
+
+  let observed2 = 0n;
+  let marginSum2 = 0;
+  for (let r = 0; r < 6; r++) {
+    const vNorm = (r + 0.5) / 6;
+    const tVert = (1 - vNorm) * sideThresh[0] + vNorm * sideThresh[2];
+    for (let c = 0; c < 6; c++) {
+      const uNorm = (c + 0.5) / 6;
+      const tHoriz = (1 - uNorm) * sideThresh[3] + uNorm * sideThresh[1];
+      const localT = 0.5 * (tVert + tHoriz);
+      const val = cellVals[r * 6 + c];
+      const bit = val >= localT ? 1n : 0n;
+      observed2 = (observed2 << 1n) | bit;
+      marginSum2 += Math.abs(val - localT);
+    }
+  }
+
+  const pass2 = lookupCode(observed2, marginSum2 / 36);
+  if (!pass1) return pass2;
+  if (!pass2) return pass1;
+  if (pass2.hamming < pass1.hamming) return pass2;
+  if (pass2.hamming === pass1.hamming && pass2.margin > pass1.margin) return pass2;
+  return pass1;
 }
 
 /**
@@ -656,6 +755,391 @@ function sampleBilinear(gray: Uint8Array, width: number, height: number, x: numb
   const v01 = gray[row1 + x0];
   const v11 = gray[row1 + x0 + 1];
   return (1 - fy) * ((1 - fx) * v00 + fx * v10) + fy * ((1 - fx) * v01 + fx * v11);
+}
+
+interface EdgeSegment {
+  /** Outward unit normal (pointing dark -> bright). */
+  nx: number;
+  ny: number;
+  /** Line equation nx*x + ny*y + c = 0. */
+  c: number;
+  /** Clockwise perimeter tangent (-ny, nx) keeping dark interior on the right. */
+  dx: number;
+  dy: number;
+  p0: Point2D;
+  p1: Point2D;
+  len: number;
+}
+
+/**
+ * AprilTag 2/3-inspired edge-gradient boundary quad extractor (Wang & Olson 2016):
+ *  1. Computes 3x3 Sobel gradients (gx, gy) and applies directional non-maximum suppression.
+ *  2. Clusters 8-connected NMS edge pixels with consistent gradient orientation (breaking at corners).
+ *  3. Fits weighted lines (splitting curved chains if needed) and merges collinear edge fragments
+ *     caused by partial occlusion / shadows / model bases.
+ *  4. Searches clockwise 4-edge cycles whose outward normals enclose a dark interior.
+ */
+function extractEdgeGradientQuads(
+  gray: Uint8Array,
+  width: number,
+  height: number,
+  minEdgePx: number,
+  minQuadAreaPx: number,
+): [Point2D, Point2D, Point2D, Point2D][] {
+  if (width < 16 || height < 16) return [];
+  const n = width * height;
+  const gxArr = new Int16Array(n);
+  const gyArr = new Int16Array(n);
+  const magSqArr = new Int32Array(n);
+  const minGradSq = 24 * 24; // corresponds to >= ~6 luma step across 3x3 Sobel (catches dark mats & shadows)
+
+  for (let y = 1; y < height - 1; y++) {
+    const r0 = (y - 1) * width;
+    const r1 = y * width;
+    const r2 = (y + 1) * width;
+    for (let x = 1; x < width - 1; x++) {
+      const gx =
+        gray[r0 + x + 1] + 2 * gray[r1 + x + 1] + gray[r2 + x + 1] -
+        (gray[r0 + x - 1] + 2 * gray[r1 + x - 1] + gray[r2 + x - 1]);
+      const gy =
+        gray[r2 + x - 1] + 2 * gray[r2 + x] + gray[r2 + x + 1] -
+        (gray[r0 + x - 1] + 2 * gray[r0 + x] + gray[r0 + x + 1]);
+      const m2 = gx * gx + gy * gy;
+      if (m2 >= minGradSq) {
+        const idx = r1 + x;
+        gxArr[idx] = gx;
+        gyArr[idx] = gy;
+        magSqArr[idx] = m2;
+      }
+    }
+  }
+
+  // Directional non-maximum suppression along dominant gradient axis.
+  const isEdge = new Uint8Array(n);
+  for (let y = 1; y < height - 1; y++) {
+    const r1 = y * width;
+    for (let x = 1; x < width - 1; x++) {
+      const idx = r1 + x;
+      const m2 = magSqArr[idx];
+      if (m2 === 0) continue;
+
+      const gx = gxArr[idx];
+      const gy = gyArr[idx];
+      const ax = gx < 0 ? -gx : gx;
+      const ay = gy < 0 ? -gy : gy;
+
+      let n1 = 0;
+      let n2 = 0;
+      if (ax * 1000 >= ay * 2414) {
+        n1 = magSqArr[idx - 1];
+        n2 = magSqArr[idx + 1];
+      } else if (ay * 1000 >= ax * 2414) {
+        n1 = magSqArr[idx - width];
+        n2 = magSqArr[idx + width];
+      } else if ((gx >= 0 && gy >= 0) || (gx < 0 && gy < 0)) {
+        n1 = magSqArr[idx - width - 1];
+        n2 = magSqArr[idx + width + 1];
+      } else {
+        n1 = magSqArr[idx - width + 1];
+        n2 = magSqArr[idx + width - 1];
+      }
+
+      if (m2 >= n1 && m2 > n2) {
+        isEdge[idx] = 1;
+      }
+    }
+  }
+
+  // Orientation-consistent 8-connected edge clustering.
+  const visited = new Uint8Array(n);
+  const queue = new Int32Array(n);
+  const minClusterPts = Math.max(5, Math.floor(minEdgePx * 0.45));
+  const minSegLen = Math.max(6, minEdgePx * 0.5);
+  const cosNbSq = 0.8; // ~26.5 deg neighbor tolerance
+  const cosMeanSq = 0.77; // ~28.6 deg cluster mean tolerance
+  const rawSegments: EdgeSegment[] = [];
+
+  const dxOffsets = [-1, 0, 1, -1, 1, -1, 0, 1];
+  const dyOffsets = [-1, -1, -1, 0, 0, 1, 1, 1];
+
+  const emitLineSegments = (
+    xs: number[],
+    ys: number[],
+    ws: number[],
+    meanGx: number,
+    meanGy: number,
+    depth: number,
+  ): void => {
+    if (xs.length < minClusterPts) return;
+    const line = fitWeightedLine(xs, ys, ws);
+    if (!line) return;
+    let [nx, ny, c] = line;
+    if (nx * meanGx + ny * meanGy < 0) {
+      nx = -nx;
+      ny = -ny;
+      c = -c;
+    }
+    const dx = -ny;
+    const dy = nx;
+
+    let tMin = Infinity;
+    let tMax = -Infinity;
+    let sumErrSq = 0;
+    let maxErr = 0;
+    let splitIdx = 0;
+
+    for (let i = 0; i < xs.length; i++) {
+      const t = xs[i] * dx + ys[i] * dy;
+      if (t < tMin) tMin = t;
+      if (t > tMax) tMax = t;
+      const d = Math.abs(nx * xs[i] + ny * ys[i] + c);
+      sumErrSq += d * d;
+      if (d > maxErr) {
+        maxErr = d;
+        splitIdx = i;
+      }
+    }
+
+    const len = tMax - tMin;
+    if (maxErr > 2.2 && depth < 2 && xs.length >= minClusterPts * 2) {
+      const splitT = xs[splitIdx] * dx + ys[splitIdx] * dy;
+      const lxs: number[] = [];
+      const lys: number[] = [];
+      const lws: number[] = [];
+      const rxs: number[] = [];
+      const rys: number[] = [];
+      const rws: number[] = [];
+      for (let i = 0; i < xs.length; i++) {
+        const t = xs[i] * dx + ys[i] * dy;
+        if (t <= splitT) {
+          lxs.push(xs[i]);
+          lys.push(ys[i]);
+          lws.push(ws[i]);
+        } else {
+          rxs.push(xs[i]);
+          rys.push(ys[i]);
+          rws.push(ws[i]);
+        }
+      }
+      emitLineSegments(lxs, lys, lws, meanGx, meanGy, depth + 1);
+      emitLineSegments(rxs, rys, rws, meanGx, meanGy, depth + 1);
+      return;
+    }
+
+    const rms = Math.sqrt(sumErrSq / xs.length);
+    if (rms > 1.65 || len < minSegLen) return;
+
+    // Point on line closest to origin: (-nx*c, -ny*c). Plus t * (dx, dy).
+    const ox = -nx * c;
+    const oy = -ny * c;
+    rawSegments.push({
+      nx,
+      ny,
+      c,
+      dx,
+      dy,
+      p0: { x: ox + dx * tMin, y: oy + dy * tMin },
+      p1: { x: ox + dx * tMax, y: oy + dy * tMax },
+      len,
+    });
+  };
+
+  for (let start = 0; start < n; start++) {
+    if (isEdge[start] === 0 || visited[start] === 1) continue;
+
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = start;
+    visited[start] = 1;
+
+    let sumGx = gxArr[start];
+    let sumGy = gyArr[start];
+    const xs: number[] = [];
+    const ys: number[] = [];
+    const ws: number[] = [];
+
+    while (head < tail) {
+      const idx = queue[head++];
+      const cy = (idx / width) | 0;
+      const cx = idx - cy * width;
+      xs.push(cx);
+      ys.push(cy);
+      ws.push(Math.sqrt(magSqArr[idx]));
+
+      const cgx = gxArr[idx];
+      const cgy = gyArr[idx];
+      const cm2 = magSqArr[idx];
+      const meanM2 = sumGx * sumGx + sumGy * sumGy;
+
+      for (let k = 0; k < 8; k++) {
+        const nx = cx + dxOffsets[k];
+        const ny = cy + dyOffsets[k];
+        if (nx <= 0 || nx >= width - 1 || ny <= 0 || ny >= height - 1) continue;
+        const nb = ny * width + nx;
+        if (isEdge[nb] === 0 || visited[nb] === 1) continue;
+
+        const ngx = gxArr[nb];
+        const ngy = gyArr[nb];
+        const nm2 = magSqArr[nb];
+
+        const dotNb = cgx * ngx + cgy * ngy;
+        if (dotNb <= 0 || dotNb * dotNb < cosNbSq * cm2 * nm2) continue;
+
+        const dotMean = sumGx * ngx + sumGy * ngy;
+        if (dotMean <= 0 || dotMean * dotMean < cosMeanSq * meanM2 * nm2) continue;
+
+        visited[nb] = 1;
+        queue[tail++] = nb;
+        sumGx += ngx;
+        sumGy += ngy;
+      }
+    }
+
+    if (xs.length >= minClusterPts) {
+      emitLineSegments(xs, ys, ws, sumGx, sumGy, 0);
+    }
+  }
+
+  if (rawSegments.length < 4) return [];
+
+  // Keep strongest/longest segments if image is very noisy.
+  rawSegments.sort((a, b) => b.len - a.len);
+  const segs = rawSegments.slice(0, 180);
+
+  // Merge collinear nearby fragments (e.g. an edge split in two by a model base or shadow bar).
+  const merged: EdgeSegment[] = [];
+  const usedSeg = new Uint8Array(segs.length);
+  for (let i = 0; i < segs.length; i++) {
+    if (usedSeg[i]) continue;
+    let cur = segs[i];
+    usedSeg[i] = 1;
+
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (let j = i + 1; j < segs.length; j++) {
+        if (usedSeg[j]) continue;
+        const oth = segs[j];
+        if (cur.nx * oth.nx + cur.ny * oth.ny < 0.97) continue;
+
+        const mx = 0.5 * (oth.p0.x + oth.p1.x);
+        const my = 0.5 * (oth.p0.y + oth.p1.y);
+        if (Math.abs(cur.nx * mx + cur.ny * my + cur.c) > 2.0) continue;
+
+        const t0A = cur.p0.x * cur.dx + cur.p0.y * cur.dy;
+        const t1A = cur.p1.x * cur.dx + cur.p1.y * cur.dy;
+        const t0B = oth.p0.x * cur.dx + oth.p0.y * cur.dy;
+        const t1B = oth.p1.x * cur.dx + oth.p1.y * cur.dy;
+        const minA = Math.min(t0A, t1A);
+        const maxA = Math.max(t0A, t1A);
+        const minB = Math.min(t0B, t1B);
+        const maxB = Math.max(t0B, t1B);
+        const gap = Math.max(minB - maxA, minA - maxB);
+        if (gap > Math.max(20, 0.8 * Math.max(cur.len, oth.len))) continue;
+
+        // Weighted merge of normal & offset.
+        const wA = cur.len;
+        const wB = oth.len;
+        let nx = wA * cur.nx + wB * oth.nx;
+        let ny = wA * cur.ny + wB * oth.ny;
+        const nLen = Math.hypot(nx, ny);
+        if (nLen < 1e-6) continue;
+        nx /= nLen;
+        ny /= nLen;
+        const dx = -ny;
+        const dy = nx;
+        const c = (wA * cur.c + wB * oth.c) / (wA + wB);
+
+        const ts = [
+          cur.p0.x * dx + cur.p0.y * dy,
+          cur.p1.x * dx + cur.p1.y * dy,
+          oth.p0.x * dx + oth.p0.y * dy,
+          oth.p1.x * dx + oth.p1.y * dy,
+        ];
+        const tMin = Math.min(...ts);
+        const tMax = Math.max(...ts);
+        const ox = -nx * c;
+        const oy = -ny * c;
+        cur = {
+          nx,
+          ny,
+          c,
+          dx,
+          dy,
+          p0: { x: ox + dx * tMin, y: oy + dy * tMin },
+          p1: { x: ox + dx * tMax, y: oy + dy * tMax },
+          len: tMax - tMin,
+        };
+        usedSeg[j] = 1;
+        changed = true;
+      }
+    }
+    merged.push(cur);
+  }
+
+  if (merged.length < 4) return [];
+
+  // Build directed clockwise corner adjacency between segments.
+  const maxSpan = Math.max(width, height);
+  const adj: { next: number; corner: Point2D }[][] = Array.from({ length: merged.length }, () => []);
+  const adjMap: Map<number, Point2D>[] = Array.from({ length: merged.length }, () => new Map());
+
+  for (let i = 0; i < merged.length; i++) {
+    const A = merged[i];
+    for (let j = 0; j < merged.length; j++) {
+      if (i === j) continue;
+      const B = merged[j];
+      // Clockwise corner turn in Y-down image coordinates.
+      const cross = A.nx * B.ny - A.ny * B.nx;
+      if (cross < 0.2) continue;
+      const dot = A.nx * B.nx + A.ny * B.ny;
+      if (Math.abs(dot) > 0.94) continue;
+
+      const cx = (A.ny * B.c - B.ny * A.c) / cross;
+      const cy = (B.nx * A.c - A.nx * B.c) / cross;
+      if (!Number.isFinite(cx) || !Number.isFinite(cy)) continue;
+      if (cx < -16 || cx > width + 16 || cy < -16 || cy > height + 16) continue;
+
+      const maxGap = Math.max(14, 0.9 * Math.max(A.len, B.len));
+      const projA = (cx - A.p1.x) * A.dx + (cy - A.p1.y) * A.dy;
+      if (projA < -0.4 * A.len - 4 || projA > maxGap) continue;
+
+      const projB = (cx - B.p0.x) * B.dx + (cy - B.p0.y) * B.dy;
+      if (projB < -maxGap || projB > 0.4 * B.len + 4) continue;
+
+      const lenA = Math.hypot(cx - A.p0.x, cy - A.p0.y);
+      const lenB = Math.hypot(B.p1.x - cx, B.p1.y - cy);
+      if (lenA > maxSpan || lenB > maxSpan) continue;
+
+      adj[i].push({ next: j, corner: { x: cx, y: cy } });
+      adjMap[i].set(j, { x: cx, y: cy });
+    }
+  }
+
+  // Search canonical 4-edge cycles i0 -> i1 -> i2 -> i3 -> i0 (with i0 smallest).
+  const quads: [Point2D, Point2D, Point2D, Point2D][] = [];
+  for (let i0 = 0; i0 < merged.length; i0++) {
+    for (const e0 of adj[i0]) {
+      const i1 = e0.next;
+      if (i1 <= i0) continue;
+      for (const e1 of adj[i1]) {
+        const i2 = e1.next;
+        if (i2 <= i0 || i2 === i1) continue;
+        for (const e2 of adj[i2]) {
+          const i3 = e2.next;
+          if (i3 <= i0 || i3 === i1 || i3 === i2) continue;
+          const c30 = adjMap[i3].get(i0);
+          if (!c30) continue;
+          const quad: [Point2D, Point2D, Point2D, Point2D] = [c30, e0.corner, e1.corner, e2.corner];
+          if (polygonArea(quad) >= minQuadAreaPx && isValidQuad(quad, minEdgePx)) {
+            quads.push(quad);
+          }
+        }
+      }
+    }
+  }
+
+  return quads;
 }
 
 function deduplicateDetections(list: DetectedAprilTag[]): DetectedAprilTag[] {

@@ -15,10 +15,24 @@ import {
   LocalizationResult,
   PlacedUnit,
   SupportPlane,
+  SweepKeyframe,
+  TerrainPiece,
   UnitAssetMeta,
 } from '../types/game';
 import { getCameraCenterInBoard, projectBoardPoint, unprojectPixelToPlaneZ } from '../vision/pnpSolver';
 import { DinoV2Matcher } from './dinov2Matcher';
+import { estimateFoundPose, FoundPoseAssetMeta, FoundPoseCropObservation } from './foundPose';
+import { solveMaxWeightBipartiteAssignment } from './hungarian';
+import { refineInstanceMatteFallback } from './instanceMatting';
+import { refinePoseRenderAndCompare, RenderSilhouetteCallback } from './renderCompare';
+import {
+  computeAdaptiveOrBaselineMask,
+  computeGroundHomography3x3,
+  computeTerrainAwareForegroundMask,
+  extractTerrainBoxesFromPieces,
+  isPixelOccludedByTerrain,
+  rasterizePureTsTerrainDepthMap,
+} from './terrainBaseline';
 
 export interface BinaryMaskFrame {
   width: number;
@@ -29,6 +43,14 @@ export interface BinaryMaskFrame {
   pose: BoardCameraPose;
   /** Optional RGB pixels for dominant color / DINOv2 crop extraction. */
   rgba?: Uint8ClampedArray;
+  /** Optional metric camera-space Z depth map of static terrain (meters; Infinity = open mat). */
+  terrainDepthM?: Float32Array;
+  /** Optional 3D-rendered static terrain baseline RGB/RGBA in this camera view. */
+  terrainRgb?: Uint8ClampedArray;
+  /** Optional scale-aligned per-pixel metric depth map (meters, Z_cam) for low-parallax 3D lifting. */
+  depthMap?: Float32Array;
+  /** Optional soft foreground alpha matte in [0, 1] from RMBG / GrabCut matting. */
+  alphaMask?: Float32Array;
 }
 
 export interface DetectedMiniCandidate {
@@ -51,6 +73,34 @@ export interface MultiViewCarvingOptions {
   minViews?: number;
   /** Region bounds to search [minX, maxX, minY, maxY] in meters. */
   boundsM?: [number, number, number, number];
+  /** Optional static terrain pieces used for pure-TS 3D occlusion depth fallback when `terrainDepthM` isn't passed. */
+  terrainPieces?: TerrainPiece[];
+  /** Occlusion depth margin in meters (default 0.012 m). */
+  terrainOcclusionEpsM?: number;
+}
+
+export interface TerrainAwareSweepKeyframe extends SweepKeyframe {
+  terrainDepthM?: Float32Array | number[];
+  terrainRgb?: Uint8ClampedArray | Uint8Array | number[];
+  depthMap?: Float32Array | number[];
+  alphaMask?: Float32Array | number[];
+}
+
+export interface TerrainAwareLocalizationRequest extends LocalizationRequest {
+  terrainPieces?: TerrainPiece[];
+  sweepFrames: TerrainAwareSweepKeyframe[];
+  candidateAssets: FoundPoseAssetMeta[];
+}
+
+export interface ExecuteLocalizationOptions {
+  terrainPieces?: TerrainPiece[];
+  terrainDepthByFrame?: Array<Float32Array | undefined>;
+  terrainRgbByFrame?: Array<Uint8ClampedArray | undefined>;
+  depthMapByFrame?: Array<Float32Array | undefined>;
+  alphaMaskByFrame?: Array<Float32Array | undefined>;
+  renderSilhouette?: RenderSilhouetteCallback;
+  useRenderCompare?: boolean;
+  refineMasksWithMatting?: boolean;
 }
 
 /**
@@ -94,15 +144,39 @@ export function localizeMinisFromMasks(
   // Sort highest support planes first so minis on 2nd-story ruins claim their foreground pixels before floor.
   planes.sort((a, b) => b.zM - a.zM);
 
+  const occlusionEpsM = options.terrainOcclusionEpsM ?? 0.012;
+  const fallbackBoxes =
+    options.terrainPieces && options.terrainPieces.length > 0
+      ? extractTerrainBoxesFromPieces(options.terrainPieces, planes)
+      : options.terrainPieces === undefined && planes.some((p) => p.zM > 0.01)
+        ? extractTerrainBoxesFromPieces([], planes)
+        : [];
+  const frameTerrainDepths: Array<Float32Array | undefined> = frames.map((f) => {
+    if (f.terrainDepthM && f.terrainDepthM.length >= f.width * f.height) {
+      return f.terrainDepthM;
+    }
+    if (fallbackBoxes.length > 0) {
+      return rasterizePureTsTerrainDepthMap(f.width, f.height, f.pose, f.intrinsics, fallbackBoxes);
+    }
+    return undefined;
+  });
+
   // Clone masks so higher-plane confirmed detections can mask out their silhouettes before checking floor.
   const workingMasks = frames.map((f) => new Uint8Array(f.mask));
   const camSpreadM = computeCameraSpreadM(frames);
 
   // Low-parallax sweeps (e.g., stationary TV webcam or steady handheld pose) lack baseline parallax to carve
-  // vertical rays; unprojecting 2D foreground connected components to their ground-contact pixel avoids
+  // vertical rays; unprojecting 2D foreground connected components (or monocular depthMap) avoids
   // slicing one tall mini into dozens of oblique trailing streak clusters.
   if (camSpreadM < 0.09) {
-    const lowParallax = localizeLowParallaxComponents(frames, workingMasks, planes, options.boundsM);
+    const lowParallax = localizeLowParallaxComponents(
+      frames,
+      workingMasks,
+      planes,
+      options.boundsM,
+      frameTerrainDepths,
+      occlusionEpsM,
+    );
     if (lowParallax.length > 0) {
       return resolveBaseOverlaps(lowParallax);
     }
@@ -130,12 +204,15 @@ export function localizeMinisFromMasks(
       for (let c = 0; c < cols; c++) {
         const xM = minX + (c + 0.5) * cellSizeM;
         let seenViews = 0;
+        let occludedViews = 0;
         let hitScoreSum = 0;
 
         for (let fIdx = 0; fIdx < frames.length; fIdx++) {
           const f = frames[fIdx];
           const mask = workingMasks[fIdx];
+          const tDepth = frameTerrainDepths[fIdx];
           let visibleSamples = 0;
+          let occludedSamples = 0;
           let hitSamples = 0;
 
           for (let s = 0; s < columnOffsetsM.length; s++) {
@@ -144,19 +221,45 @@ export function localizeMinisFromMasks(
             const px = Math.round(proj.u);
             const py = Math.round(proj.v);
             if (px < 0 || px >= f.width || py < 0 || py >= f.height) continue;
+
+            // Check terrain occlusion depth BEFORE counting this camera view so cover walls don't erase hidden minis.
+            if (isPixelOccludedByTerrain(tDepth, f.width, f.height, px, py, proj.zCam, occlusionEpsM)) {
+              occludedSamples++;
+              continue;
+            }
+
             visibleSamples++;
             if (mask[py * f.width + px] > 0) {
-              hitSamples++;
+              // Soft depth-consistency bonus/guard when aligned per-frame depthMap is provided
+              if (f.depthMap && f.depthMap.length >= f.width * f.height) {
+                const dm = f.depthMap[py * f.width + px];
+                if (Number.isFinite(dm) && dm > 0.04 && Math.abs(dm - proj.zCam) > 0.14) {
+                  hitSamples += 0.35;
+                } else {
+                  hitSamples += 1;
+                }
+              } else {
+                hitSamples++;
+              }
             }
           }
 
-          if (visibleSamples >= 2) {
+          if (visibleSamples === 0 && occludedSamples > 0) {
+            occludedViews++;
+            continue;
+          }
+          if (visibleSamples >= 2 || (occludedSamples > 0 && visibleSamples >= 1)) {
             seenViews++;
             hitScoreSum += hitSamples / visibleSamples;
           }
         }
 
-        if (seenViews >= minViews) {
+        const effectiveMinViews =
+          occludedViews > 0 && frames.length - occludedViews >= 1
+            ? Math.min(minViews, Math.max(1, frames.length - occludedViews))
+            : minViews;
+        // Require >= 2 unoccluded views unless depthMap confirms the single unoccluded view.
+        if (seenViews >= effectiveMinViews && (seenViews >= minViews || frames.some((fr) => Boolean(fr.depthMap)))) {
           scoreGrid[r * cols + c] = hitScoreSum / seenViews;
         }
       }
@@ -167,7 +270,16 @@ export function localizeMinisFromMasks(
 
     for (const blob of blobs) {
       // Estimate physical height H by probing upward along the vertical axis from plane.zM.
-      const estHeightM = estimateColumnHeight(frames, workingMasks, blob.xM, blob.yM, plane.zM, minViews);
+      const estHeightM = estimateColumnHeight(
+        frames,
+        workingMasks,
+        blob.xM,
+        blob.yM,
+        plane.zM,
+        minViews,
+        frameTerrainDepths,
+        occlusionEpsM,
+      );
       if (estHeightM < 0.016) continue; // reject flat < 16 mm noise
 
       const colorSignature = extractCandidateColorFromFrames(
@@ -224,12 +336,16 @@ function localizeLowParallaxComponents(
   workingMasks: Uint8Array[],
   planes: SupportPlane[],
   boundsM?: [number, number, number, number],
+  frameTerrainDepths?: Array<Float32Array | undefined>,
+  occlusionEpsM = 0.012,
 ): DetectedMiniCandidate[] {
   const refIdx = frames.length >> 1;
   const ref = frames[refIdx];
   const W = ref.width;
   const H = ref.height;
   const n = W * H;
+  const refTerrainDepth = frameTerrainDepths?.[refIdx] ?? ref.terrainDepthM;
+  const hasRefDepth = Boolean(ref.depthMap && ref.depthMap.length >= n);
 
   // Build temporal consensus mask aligned to the reference view so single-frame flicker vanishes.
   const consensus = new Uint8Array(n);
@@ -281,6 +397,9 @@ function localizeLowParallaxComponents(
   const queue = new Int32Array(n);
   const camCenter = getCameraCenterInBoard(ref.pose);
   const candidates: DetectedMiniCandidate[] = [];
+  const invFx = 1 / Math.max(1e-6, ref.intrinsics.fx);
+  const invFy = 1 / Math.max(1e-6, ref.intrinsics.fy);
+  const rMat = ref.pose.R;
 
   const maxNoiseArea = Math.round(n * 0.16);
   for (let i = 0; i < n; i++) {
@@ -292,6 +411,7 @@ function localizeLowParallaxComponents(
 
     const ys: number[] = [];
     const xs: number[] = [];
+    const depthPts: [number, number, number][] = [];
     let minU = W;
     let maxU = 0;
     let minV = H;
@@ -314,6 +434,25 @@ function localizeLowParallaxComponents(
       if (px > maxU) maxU = px;
       if (py < minV) minV = py;
       if (py > maxV) maxV = py;
+
+      if (hasRefDepth) {
+        const zCam = ref.depthMap![idx];
+        if (
+          Number.isFinite(zCam) &&
+          zCam > 0.06 &&
+          zCam < 2.2 &&
+          !isPixelOccludedByTerrain(refTerrainDepth, W, H, px, py, zCam, occlusionEpsM)
+        ) {
+          const xCam = (px + 0.5 - ref.intrinsics.cx) * invFx * zCam;
+          const yCam = (py + 0.5 - ref.intrinsics.cy) * invFy * zCam;
+          const wx = camCenter[0] + rMat[0] * xCam + rMat[3] * yCam + rMat[6] * zCam;
+          const wy = camCenter[1] + rMat[1] * xCam + rMat[4] * yCam + rMat[7] * zCam;
+          const wz = camCenter[2] + rMat[2] * xCam + rMat[5] * yCam + rMat[8] * zCam;
+          if (wz >= -0.02 && wz <= 0.45) {
+            depthPts.push([wx, wy, wz]);
+          }
+        }
+      }
 
       if (ref.rgba) {
         const rp = idx * 4;
@@ -350,6 +489,58 @@ function localizeLowParallaxComponents(
 
     const area = xs.length;
     if (area < 45 || area > maxNoiseArea) continue;
+
+    // Depth-assisted 3D lifting when scale-aligned per-frame depthMap is available.
+    if (depthPts.length >= 12) {
+      const zs = depthPts.map((p) => p[2]).sort((a, b) => a - b);
+      const zLow = zs[Math.floor(zs.length * 0.1)];
+      const zHigh = zs[Math.min(zs.length - 1, Math.floor(zs.length * 0.96))];
+      const lowerPts = depthPts.filter((p) => p[2] <= zLow + (zHigh - zLow) * 0.55);
+      const dXs = lowerPts.map((p) => p[0]).sort((a, b) => a - b);
+      const dYs = lowerPts.map((p) => p[1]).sort((a, b) => a - b);
+      const medX = dXs[dXs.length >> 1];
+      const medY = dYs[dYs.length >> 1];
+
+      let bestPlane: SupportPlane | null = null;
+      let bestZDiff = Infinity;
+      for (const plane of planes) {
+        const minX = boundsM ? Math.max(plane.minXM, boundsM[0]) : plane.minXM;
+        const maxX = boundsM ? Math.min(plane.maxXM, boundsM[1]) : plane.maxXM;
+        const minY = boundsM ? Math.max(plane.minYM, boundsM[2]) : plane.minYM;
+        const maxY = boundsM ? Math.min(plane.maxYM, boundsM[3]) : plane.maxYM;
+        if (medX < minX || medX > maxX || medY < minY || medY > maxY) continue;
+        const dz = Math.abs(plane.zM - zLow);
+        if (dz < bestZDiff) {
+          bestZDiff = dz;
+          bestPlane = plane;
+        }
+      }
+
+      if (bestPlane && bestZDiff <= 0.05) {
+        const estHeightM = Math.max(0.016, Math.min(0.23, zHigh - bestPlane.zM));
+        const spanX = dXs[Math.floor(dXs.length * 0.9)] - dXs[Math.floor(dXs.length * 0.1)];
+        const spanY = dYs[Math.floor(dYs.length * 0.9)] - dYs[Math.floor(dYs.length * 0.1)];
+        const estDiamM = Math.max(0.024, Math.min(0.24, Math.max(spanX, spanY) * 1.05));
+        const colorSignature: ColorSignature | undefined = ref.rgba
+          ? {
+              meanRgb: [sumR / area, sumG / area, sumB / area],
+              accentRgb: satCnt > 0 ? [satR / satCnt, satG / satCnt, satB / satCnt] : undefined,
+              saturatedFrac: satCnt / area,
+            }
+          : undefined;
+        candidates.push({
+          xM: medX,
+          yM: medY,
+          zM: bestPlane.zM,
+          estimatedDiameterM: estDiamM,
+          estimatedHeightM: estHeightM,
+          occupancyScore: Math.min(1, 0.78 + Math.min(0.22, area / 1800)),
+          supportPlaneId: bestPlane.id,
+          colorSignature,
+        });
+        continue;
+      }
+    }
 
     // Locate the ground-contact pixel at bottom 94th percentile of the 2D silhouette.
     const sortedY = ys.slice().sort((a, b) => a - b);
@@ -690,6 +881,8 @@ function estimateColumnHeight(
   yM: number,
   zBaseM: number,
   minViews: number,
+  frameTerrainDepths?: Array<Float32Array | undefined>,
+  occlusionEpsM = 0.012,
 ): number {
   let maxZ = 0;
   for (let h = 0.008; h <= 0.16; h += 0.004) {
@@ -702,6 +895,10 @@ function estimateColumnHeight(
       const px = Math.round(proj.u);
       const py = Math.round(proj.v);
       if (px < 0 || px >= f.width || py < 0 || py >= f.height) continue;
+      const tDepth = frameTerrainDepths?.[i] ?? f.terrainDepthM;
+      if (isPixelOccludedByTerrain(tDepth, f.width, f.height, px, py, proj.zCam, occlusionEpsM)) {
+        continue;
+      }
       seen++;
       // Check 3x3 neighborhood to tolerate slender banners/helmets.
       let found = false;
@@ -716,7 +913,8 @@ function estimateColumnHeight(
       }
       if (found) hits++;
     }
-    if (seen >= minViews && hits / seen >= 0.5) {
+    const reqViews = Math.min(minViews, Math.max(1, seen));
+    if (seen > 0 && seen >= reqViews && hits / seen >= 0.5) {
       maxZ = h;
     } else if (h > 0.024 && maxZ > 0) {
       break;
@@ -725,7 +923,11 @@ function estimateColumnHeight(
   return maxZ;
 }
 
-function suppressCylinderInMasks(
+/**
+ * Projects an accurate 3D upright cylinder (or oriented elliptical cylinder) silhouette into each
+ * mask frame via ray-cylinder intersection, instead of zeroing a coarse 2D axis-aligned box.
+ */
+export function suppressCylinderInMasks(
   frames: BinaryMaskFrame[],
   masks: Uint8Array[],
   cx: number,
@@ -733,12 +935,25 @@ function suppressCylinderInMasks(
   cz: number,
   radiusM: number,
   heightM: number,
+  radiusYM = radiusM,
+  yawRad = 0,
 ): void {
+  const rx = Math.max(0.003, radiusM);
+  const ry = Math.max(0.003, radiusYM);
+  const cosY = Math.cos(yawRad);
+  const sinY = Math.sin(yawRad);
+
   const samplePts: [number, number, number][] = [];
   for (const dz of [0, heightM]) {
     for (let a = 0; a < 8; a++) {
       const ang = (Math.PI * 2 * a) / 8;
-      samplePts.push([cx + Math.cos(ang) * radiusM, cy + Math.sin(ang) * radiusM, cz + dz]);
+      const lx = Math.cos(ang) * rx;
+      const ly = Math.sin(ang) * ry;
+      samplePts.push([
+        cx + lx * cosY - ly * sinY,
+        cy + lx * sinY + ly * cosY,
+        cz + dz,
+      ]);
     }
   }
 
@@ -746,25 +961,105 @@ function suppressCylinderInMasks(
     const f = frames[i];
     const mask = masks[i];
     let minU = f.width;
-    let maxU = 0;
+    let maxU = -1;
     let minV = f.height;
-    let maxV = 0;
+    let maxV = -1;
+    let anyInFront = false;
     for (const pt of samplePts) {
       const p = projectBoardPoint(f.pose, f.intrinsics, pt);
       if (p.zCam <= 0.04) continue;
+      anyInFront = true;
       minU = Math.min(minU, Math.floor(p.u));
       maxU = Math.max(maxU, Math.ceil(p.u));
       minV = Math.min(minV, Math.floor(p.v));
       maxV = Math.max(maxV, Math.ceil(p.v));
     }
+    if (!anyInFront) continue;
     minU = Math.max(0, minU);
     maxU = Math.min(f.width - 1, maxU);
     minV = Math.max(0, minV);
     maxV = Math.min(f.height - 1, maxV);
+    if (maxU < minU || maxV < minV) continue;
+
+    const { R } = f.pose;
+    const cam = getCameraCenterInBoard(f.pose);
+    const invFx = 1 / Math.max(1e-6, f.intrinsics.fx);
+    const invFy = 1 / Math.max(1e-6, f.intrinsics.fy);
+
+    const relX = cam[0] - cx;
+    const relY = cam[1] - cy;
+    const ox = (relX * cosY + relY * sinY) / rx;
+    const oy = (-relX * sinY + relY * cosY) / ry;
+    const oz = cam[2];
+
+    const r0x = (R[0] * cosY + R[1] * sinY) / rx;
+    const r0y = (-R[0] * sinY + R[1] * cosY) / ry;
+    const r0z = R[2];
+    const r1x = (R[3] * cosY + R[4] * sinY) / rx;
+    const r1y = (-R[3] * sinY + R[4] * cosY) / ry;
+    const r1z = R[5];
+    const r2x = (R[6] * cosY + R[7] * sinY) / rx;
+    const r2y = (-R[6] * sinY + R[7] * cosY) / ry;
+    const r2z = R[8];
+
+    const stepDx = r0x * invFx;
+    const stepDy = r0y * invFx;
+    const stepDz = r0z * invFx;
+
     for (let y = minV; y <= maxV; y++) {
       const row = y * f.width;
+      const dCamY = (y + 0.5 - f.intrinsics.cy) * invFy;
+      const dCamX0 = (minU + 0.5 - f.intrinsics.cx) * invFx;
+      let dx = r0x * dCamX0 + r1x * dCamY + r2x;
+      let dy = r0y * dCamX0 + r1y * dCamY + r2y;
+      let dz = r0z * dCamX0 + r1z * dCamY + r2z;
+
       for (let x = minU; x <= maxU; x++) {
-        mask[row + x] = 0;
+        if (mask[row + x] > 0) {
+          const a = dx * dx + dy * dy;
+          let tXy0 = -Infinity;
+          let tXy1 = Infinity;
+          let xyHit = true;
+          if (a < 1e-10) {
+            if (ox * ox + oy * oy > 1) xyHit = false;
+          } else {
+            const b = 2 * (ox * dx + oy * dy);
+            const c = ox * ox + oy * oy - 1;
+            const disc = b * b - 4 * a * c;
+            if (disc < 0) {
+              xyHit = false;
+            } else {
+              const sq = Math.sqrt(disc);
+              tXy0 = (-b - sq) / (2 * a);
+              tXy1 = (-b + sq) / (2 * a);
+            }
+          }
+
+          if (xyHit) {
+            let tZ0 = -Infinity;
+            let tZ1 = Infinity;
+            let zHit = true;
+            if (Math.abs(dz) < 1e-8) {
+              if (oz < cz || oz > cz + heightM) zHit = false;
+            } else {
+              const t1 = (cz - oz) / dz;
+              const t2 = (cz + heightM - oz) / dz;
+              tZ0 = Math.min(t1, t2);
+              tZ1 = Math.max(t1, t2);
+            }
+
+            if (zHit) {
+              const tEnter = Math.max(0.04, tXy0, tZ0);
+              const tExit = Math.min(tXy1, tZ1);
+              if (tEnter <= tExit) {
+                mask[row + x] = 0;
+              }
+            }
+          }
+        }
+        dx += stepDx;
+        dy += stepDy;
+        dz += stepDz;
       }
     }
   }
@@ -928,311 +1223,17 @@ export function computeForegroundMaskFromRgba(
   height: number,
   baselineRgba?: Uint8ClampedArray | null,
 ): Uint8Array {
-  const n = width * height;
-  const mask = new Uint8Array(n);
-
-  if (baselineRgba && baselineRgba.length === rgba.length) {
-    // Illumination-compensated absolute RGB difference vs empty-terrain baseline.
-    let sumCurr = 0;
-    let sumBase = 0;
-    const step = Math.max(4, Math.floor(n / 900) * 4);
-    for (let p = 0; p < rgba.length; p += step) {
-      sumCurr += (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2]) >> 8;
-      sumBase += (77 * baselineRgba[p] + 150 * baselineRgba[p + 1] + 29 * baselineRgba[p + 2]) >> 8;
-    }
-    const gain = sumBase > 200 ? Math.max(0.65, Math.min(1.5, sumCurr / sumBase)) : 1.0;
-
-    for (let i = 0, p = 0; i < n; i++, p += 4) {
-      const cr = rgba[p];
-      const cg = rgba[p + 1];
-      const cb = rgba[p + 2];
-      const br = Math.min(255, baselineRgba[p] * gain);
-      const bg = Math.min(255, baselineRgba[p + 1] * gain);
-      const bb = Math.min(255, baselineRgba[p + 2] * gain);
-      const rgbDiff = Math.abs(cr - br) + Math.abs(cg - bg) + Math.abs(cb - bb);
-      if (rgbDiff <= 76) continue;
-      // Reject mild lighting/shadow shifts that preserve normalized pixel chromaticity.
-      const sumC = cr + cg + cb + 24;
-      const sumB = br + bg + bb + 24;
-      const chromaDiff =
-        Math.abs(cr / sumC - br / sumB) +
-        Math.abs(cg / sumC - bg / sumB) +
-        Math.abs(cb / sumC - bb / sumB);
-      if (chromaDiff >= 0.042 || rgbDiff > 130) {
-        mask[i] = 1;
-      }
-    }
-  } else {
-    // Estimate dominant planar table color from a coarse stratified sample across the frame.
-    const rs: number[] = [];
-    const gs: number[] = [];
-    const bs: number[] = [];
-    const cols = 28;
-    const rows = 28;
-    for (let ry = 0; ry < rows; ry++) {
-      const y = Math.floor(((ry + 0.5) / rows) * height);
-      for (let rx = 0; rx < cols; rx++) {
-        const x = Math.floor(((rx + 0.5) / cols) * width);
-        const p = (y * width + x) * 4;
-        const r = rgba[p];
-        const g = rgba[p + 1];
-        const b = rgba[p + 2];
-        const lum = (77 * r + 150 * g + 29 * b) >> 8;
-        if (lum >= 8 && lum <= 245) {
-          rs.push(r);
-          gs.push(g);
-          bs.push(b);
-        }
-      }
-    }
-
-    if (rs.length >= 24) {
-      rs.sort((a, b) => a - b);
-      gs.sort((a, b) => a - b);
-      bs.sort((a, b) => a - b);
-      const mid = rs.length >> 1;
-      const bgR = rs[mid];
-      const bgG = gs[mid];
-      const bgB = bs[mid];
-      const medLum = (77 * bgR + 150 * bgG + 29 * bgB) >> 8;
-      const bgSat = Math.max(bgR, bgG, bgB) - Math.min(bgR, bgG, bgB);
-
-      if (medLum < 58 && bgSat < 22) {
-        // Dark neutral cutting mat: preserve high sensitivity to painted and grey miniatures.
-        const lumLo = Math.max(66, medLum + 24);
-        for (let i = 0, p = 0; i < n; i++, p += 4) {
-          const r = rgba[p];
-          const g = rgba[p + 1];
-          const b = rgba[p + 2];
-          const sat = Math.max(r, g, b) - Math.min(r, g, b);
-          const lum = (77 * r + 150 * g + 29 * b) >> 8;
-          if (sat > 24 || (lum > lumLo && lum < 238)) {
-            mask[i] = 1;
-          }
-        }
-      } else {
-        // Light mat, wood desk, grey felt, or patterned rug: combine chromaticity + adaptive brightness deviation.
-        const diffs: number[] = [];
-        const chromaDevs: number[] = [];
-        const bgRg = bgR - bgG;
-        const bgGb = bgG - bgB;
-        const bgBr = bgB - bgR;
-        for (let k = 0; k < rs.length; k++) {
-          diffs.push(Math.abs(rs[k] - bgR) + Math.abs(gs[k] - bgG) + Math.abs(bs[k] - bgB));
-          chromaDevs.push(
-            Math.abs((rs[k] - gs[k]) - bgRg) +
-              Math.abs((gs[k] - bs[k]) - bgGb) +
-              Math.abs((bs[k] - rs[k]) - bgBr),
-          );
-        }
-        diffs.sort((a, b) => a - b);
-        chromaDevs.sort((a, b) => a - b);
-        const madRgb = diffs[diffs.length >> 1];
-        const madChroma = chromaDevs[chromaDevs.length >> 1];
-        // On high-texture neutral rugs (madRgb > 18), prevent grey/cream pattern swirls from flooding foreground
-        // while keeping painted miniatures (chroma contrast) and deep shadows clearly separated.
-        const lumThresh =
-          madRgb > 18
-            ? Math.max(122, Math.min(185, madRgb * 4.8))
-            : Math.max(58, Math.min(130, madRgb * 3.1));
-        const chromaThresh = Math.max(46, Math.min(105, madChroma * 3.2 + 24));
-        for (let i = 0, p = 0; i < n; i++, p += 4) {
-          const r = rgba[p];
-          const g = rgba[p + 1];
-          const b = rgba[p + 2];
-          const d = Math.abs(r - bgR) + Math.abs(g - bgG) + Math.abs(b - bgB);
-          const cDev =
-            Math.abs((r - g) - bgRg) + Math.abs((g - b) - bgGb) + Math.abs((b - r) - bgBr);
-          if (cDev > chromaThresh || d > lumThresh) {
-            mask[i] = 1;
-          }
-        }
-      }
-    } else {
-      for (let i = 0, p = 0; i < n; i++, p += 4) {
-        const r = rgba[p];
-        const g = rgba[p + 1];
-        const b = rgba[p + 2];
-        const sat = Math.max(r, g, b) - Math.min(r, g, b);
-        const lum = (77 * r + 150 * g + 29 * b) >> 8;
-        if (sat > 24 || (lum > 68 && lum < 205)) {
-          mask[i] = 1;
-        }
-      }
-    }
-  }
-
-  return morphOpenClose3x3(mask, width, height);
+  return computeAdaptiveOrBaselineMask(rgba, width, height, baselineRgba, null);
 }
 
-/**
- * Computes a foreground mask by reprojecting a nearby baseline view through the z = 0 tabletop
- * plane via exact 3x3 homography, tolerating +/- 1.5 px calibration jitter and lighting gain.
- */
-function computeForegroundMaskViaGroundHomography(
-  currRgba: Uint8ClampedArray,
-  currPose: BoardCameraPose,
-  currK: CameraIntrinsics,
-  width: number,
-  height: number,
-  baseRgba: Uint8ClampedArray,
-  basePose: BoardCameraPose,
-  baseK: CameraIntrinsics,
-  baseWidth: number,
-  baseHeight: number,
-): Uint8Array | null {
-  const H = computeGroundHomography3x3(currPose, currK, basePose, baseK);
-  if (!H) return null;
-
-  const mask = new Uint8Array(width * height);
-  // Sample brightness gain over in-bounds ground correspondences.
-  let sumCurr = 0;
-  let sumBase = 0;
-  let gainSamples = 0;
-  for (let y = 12; y < height; y += 24) {
-    for (let x = 12; x < width; x += 24) {
-      const w = H[6] * x + H[7] * y + H[8];
-      if (Math.abs(w) < 1e-6) continue;
-      const bu = Math.round((H[0] * x + H[1] * y + H[2]) / w);
-      const bv = Math.round((H[3] * x + H[4] * y + H[5]) / w);
-      if (bu < 1 || bu >= baseWidth - 1 || bv < 1 || bv >= baseHeight - 1) continue;
-      const cp = (y * width + x) * 4;
-      const bp = (bv * baseWidth + bu) * 4;
-      sumCurr += (77 * currRgba[cp] + 150 * currRgba[cp + 1] + 29 * currRgba[cp + 2]) >> 8;
-      sumBase += (77 * baseRgba[bp] + 150 * baseRgba[bp + 1] + 29 * baseRgba[bp + 2]) >> 8;
-      gainSamples++;
-    }
-  }
-  const gain = gainSamples >= 12 && sumBase > 200 ? Math.max(0.65, Math.min(1.5, sumCurr / sumBase)) : 1.0;
-
-  for (let y = 0; y < height; y++) {
-    const row = y * width;
-    for (let x = 0; x < width; x++) {
-      const w = H[6] * x + H[7] * y + H[8];
-      if (Math.abs(w) < 1e-6) continue;
-      const buCenter = Math.round((H[0] * x + H[1] * y + H[2]) / w);
-      const bvCenter = Math.round((H[3] * x + H[4] * y + H[5]) / w);
-      if (buCenter < 1 || buCenter >= baseWidth - 1 || bvCenter < 1 || bvCenter >= baseHeight - 1) continue;
-
-      const cp = (row + x) * 4;
-      const cr = currRgba[cp];
-      const cg = currRgba[cp + 1];
-      const cb = currRgba[cp + 2];
-
-      // Compare against 3x3 neighborhood in baseline to tolerate sub-pixel alignment jitter on grid lines.
-      let minDiff = Infinity;
-      let bestBr = cr;
-      let bestBg = cg;
-      let bestBb = cb;
-      for (let dy = -1; dy <= 1; dy++) {
-        const bRow = (bvCenter + dy) * baseWidth;
-        for (let dx = -1; dx <= 1; dx++) {
-          const bp = (bRow + buCenter + dx) * 4;
-          const br = Math.min(255, baseRgba[bp] * gain);
-          const bg = Math.min(255, baseRgba[bp + 1] * gain);
-          const bb = Math.min(255, baseRgba[bp + 2] * gain);
-          const d = Math.abs(cr - br) + Math.abs(cg - bg) + Math.abs(cb - bb);
-          if (d < minDiff) {
-            minDiff = d;
-            bestBr = br;
-            bestBg = bg;
-            bestBb = bb;
-          }
-        }
-      }
-      if (minDiff > 82) {
-        const sumC = cr + cg + cb + 24;
-        const sumB = bestBr + bestBg + bestBb + 24;
-        const chromaDiff =
-          Math.abs(cr / sumC - bestBr / sumB) +
-          Math.abs(cg / sumC - bestBg / sumB) +
-          Math.abs(cb / sumC - bestBb / sumB);
-        if (chromaDiff >= 0.042 || minDiff > 135) {
-          mask[row + x] = 1;
-        }
-      }
-    }
-  }
-
-  return morphOpenClose3x3(mask, width, height);
+function toFloat32ArrayOpt(v: Float32Array | number[] | undefined): Float32Array | undefined {
+  if (!v) return undefined;
+  return v instanceof Float32Array ? v : new Float32Array(v);
 }
 
-function buildGroundToCameraMatrix3x3(pose: BoardCameraPose, K: CameraIntrinsics): number[] {
-  const { R, t } = pose;
-  return [
-    K.fx * R[0] + K.cx * R[6],
-    K.fx * R[1] + K.cx * R[7],
-    K.fx * t[0] + K.cx * t[2],
-    K.fy * R[3] + K.cy * R[6],
-    K.fy * R[4] + K.cy * R[7],
-    K.fy * t[1] + K.cy * t[2],
-    R[6],
-    R[7],
-    t[2],
-  ];
-}
-
-function invertMatrix3x3(m: number[]): number[] | null {
-  const a = m[0], b = m[1], c = m[2];
-  const d = m[3], e = m[4], f = m[5];
-  const g = m[6], h = m[7], i = m[8];
-  const A = e * i - f * h;
-  const B = -(d * i - f * g);
-  const C = d * h - e * g;
-  const D = -(b * i - c * h);
-  const E = a * i - c * g;
-  const F = -(a * h - b * g);
-  const G = b * f - c * e;
-  const H = -(a * f - c * d);
-  const I = a * e - b * d;
-  const det = a * A + b * B + c * C;
-  if (Math.abs(det) < 1e-12) return null;
-  const invDet = 1 / det;
-  return [A * invDet, D * invDet, G * invDet, B * invDet, E * invDet, H * invDet, C * invDet, F * invDet, I * invDet];
-}
-
-function computeGroundHomography3x3(
-  srcPose: BoardCameraPose,
-  srcK: CameraIntrinsics,
-  dstPose: BoardCameraPose,
-  dstK: CameraIntrinsics,
-): number[] | null {
-  const mSrc = buildGroundToCameraMatrix3x3(srcPose, srcK);
-  const invSrc = invertMatrix3x3(mSrc);
-  if (!invSrc) return null;
-  const mDst = buildGroundToCameraMatrix3x3(dstPose, dstK);
-  const out = new Array<number>(9);
-  for (let r = 0; r < 3; r++) {
-    for (let c = 0; c < 3; c++) {
-      out[r * 3 + c] =
-        mDst[r * 3] * invSrc[c] +
-        mDst[r * 3 + 1] * invSrc[3 + c] +
-        mDst[r * 3 + 2] * invSrc[6 + c];
-    }
-  }
-  return out;
-}
-
-function morphOpenClose3x3(mask: Uint8Array, w: number, h: number): Uint8Array {
-  // Single 3x3 majority filter removes thin 1-px white cutting-mat grid lines while preserving mini silhouettes.
-  const out = new Uint8Array(w * h);
-  for (let y = 1; y < h - 1; y++) {
-    const row = y * w;
-    for (let x = 1; x < w - 1; x++) {
-      let sum =
-        mask[row - w + x - 1] +
-        mask[row - w + x] +
-        mask[row - w + x + 1] +
-        mask[row + x - 1] +
-        mask[row + x] +
-        mask[row + x + 1] +
-        mask[row + w + x - 1] +
-        mask[row + w + x] +
-        mask[row + w + x + 1];
-      if (sum >= 5) out[row + x] = 1;
-    }
-  }
-  return out;
+function toUint8ClampedOpt(v: Uint8ClampedArray | Uint8Array | number[] | undefined): Uint8ClampedArray | undefined {
+  if (!v) return undefined;
+  return v instanceof Uint8ClampedArray ? v : new Uint8ClampedArray(v);
 }
 
 /**
@@ -1241,10 +1242,11 @@ function morphOpenClose3x3(mask: Uint8Array, w: number, h: number): Uint8Array {
  *   - Remote Desktop Compute Peer (via P2P WebRTC RPC).
  */
 export async function executeLocalizationJob(
-  req: LocalizationRequest,
+  req: TerrainAwareLocalizationRequest,
   matcher: DinoV2Matcher,
   computeBackend: LocalizationResult['computeBackend'],
   onProgress?: (msg: string) => void,
+  options: ExecuteLocalizationOptions = {},
 ): Promise<LocalizationResult> {
   const t0 = performance.now();
   const preset = getBoardPreset(req.boardPresetId);
@@ -1252,6 +1254,14 @@ export async function executeLocalizationJob(
   onProgress?.(`Decoding ${req.sweepFrames.length} calibrated sweep frames...`);
   const decodedSweeps: BinaryMaskFrame[] = [];
   let fgSum = 0;
+
+  const terrainPieces = options.terrainPieces ?? req.terrainPieces;
+  const fallbackBoxes =
+    terrainPieces && terrainPieces.length > 0
+      ? extractTerrainBoxesFromPieces(terrainPieces, req.supportPlanes)
+      : req.supportPlanes.some((p) => p.zM > 0.01)
+        ? extractTerrainBoxesFromPieces([], req.supportPlanes)
+        : [];
 
   // Decode baseline frames if provided.
   const baselineImages = await Promise.all(
@@ -1266,9 +1276,20 @@ export async function executeLocalizationJob(
   );
 
   let baselineMatchedFrames = 0;
-  for (const sf of req.sweepFrames) {
+  for (let sIdx = 0; sIdx < req.sweepFrames.length; sIdx++) {
+    const sf = req.sweepFrames[sIdx];
     const rgba = await decodeDataUrlToRgba(sf.jpegDataUrl, sf.width, sf.height);
     const camC = getCameraCenterInBoard(sf.pose);
+
+    const terrainDepthM =
+      options.terrainDepthByFrame?.[sIdx] ??
+      toFloat32ArrayOpt(sf.terrainDepthM) ??
+      (fallbackBoxes.length > 0
+        ? rasterizePureTsTerrainDepthMap(sf.width, sf.height, sf.pose, sf.intrinsics, fallbackBoxes)
+        : undefined);
+    const terrainRgb = options.terrainRgbByFrame?.[sIdx] ?? toUint8ClampedOpt(sf.terrainRgb);
+    const depthMap = options.depthMapByFrame?.[sIdx] ?? toFloat32ArrayOpt(sf.depthMap);
+    let alphaMask = options.alphaMaskByFrame?.[sIdx] ?? toFloat32ArrayOpt(sf.alphaMask);
 
     // Pick closest calibrated baseline view within 0.45 m.
     let bestBase: (typeof baselineImages)[number] | null = null;
@@ -1285,31 +1306,28 @@ export async function executeLocalizationJob(
       }
     }
 
-    let mask: Uint8Array;
-    if (bestBase && bestDist < 0.035 && bestBase.img.length === rgba.length) {
-      mask = computeForegroundMaskFromRgba(rgba, sf.width, sf.height, bestBase.img);
+    let mask = computeTerrainAwareForegroundMask({
+      currRgba: rgba,
+      currPose: sf.pose,
+      currK: sf.intrinsics,
+      width: sf.width,
+      height: sf.height,
+      terrainDepthM,
+      terrainRgb,
+      baselineRgba: bestBase?.img ?? null,
+      baselinePose: bestBase?.pose ?? null,
+      baselineK: bestBase?.intrinsics ?? null,
+      baselineWidth: bestBase?.width,
+      baselineHeight: bestBase?.height,
+    });
+    if (bestBase) {
       baselineMatchedFrames++;
-    } else if (bestBase) {
-      const warpedMask = computeForegroundMaskViaGroundHomography(
-        rgba,
-        sf.pose,
-        sf.intrinsics,
-        sf.width,
-        sf.height,
-        bestBase.img,
-        bestBase.pose,
-        bestBase.intrinsics,
-        bestBase.width,
-        bestBase.height,
-      );
-      if (warpedMask) {
-        mask = warpedMask;
-        baselineMatchedFrames++;
-      } else {
-        mask = computeForegroundMaskFromRgba(rgba, sf.width, sf.height, null);
-      }
-    } else {
-      mask = computeForegroundMaskFromRgba(rgba, sf.width, sf.height, null);
+    }
+
+    if (options.refineMasksWithMatting && !alphaMask) {
+      const refined = refineInstanceMatteFallback(rgba, mask, sf.width, sf.height);
+      alphaMask = refined.alphaMask;
+      mask = refined.mask;
     }
 
     // Remove projected AprilTags + white border paper from foreground mask before 3D carving.
@@ -1326,6 +1344,10 @@ export async function executeLocalizationJob(
       intrinsics: sf.intrinsics,
       pose: sf.pose,
       rgba,
+      terrainDepthM,
+      terrainRgb,
+      depthMap,
+      alphaMask,
     });
   }
 
@@ -1338,6 +1360,7 @@ export async function executeLocalizationJob(
   const detected = localizeMinisFromMasks(decodedSweeps, req.supportPlanes, {
     cellSizeM: adaptiveCellSizeM,
     boundsM: searchBoundsM,
+    terrainPieces,
   });
   const clusterSummary = detected.slice(0, 8).map((d) => ({
     xM: Math.round(d.xM * 1000) / 1000,
@@ -1347,6 +1370,42 @@ export async function executeLocalizationJob(
     heightM: Math.round(d.estimatedHeightM * 1000) / 1000,
     occ: Math.round(d.occupancyScore * 100) / 100,
   }));
+
+  const wantsPatches = req.candidateAssets.some((a) =>
+    a.templates?.some((t) => Boolean(t.patchTokens && t.patchTokens.length > 0)),
+  );
+  const buildObservationsForDet = async (det: DetectedMiniCandidate): Promise<FoundPoseCropObservation[]> => {
+    const crops = extractBestMiniCrops(decodedSweeps, det, 4);
+    const obs: FoundPoseCropObservation[] = [];
+    for (const crop of crops) {
+      if (wantsPatches && typeof matcher.embedCanvasWithPatches === 'function') {
+        const res = await matcher.embedCanvasWithPatches(crop.canvas);
+        obs.push({
+          cameraAzimuthRad: crop.cameraAzimuthRad,
+          cameraElevationDeg: crop.cameraElevationDeg,
+          embedding: res.embedding,
+          cropRect: crop.cropRect,
+          pose: crop.pose,
+          intrinsics: crop.intrinsics,
+          patchGridSize: res.gridSize,
+          patchTokens: res.patchTokens,
+          patchFgMask: crop.patchFgMask,
+        });
+      } else {
+        const embedding = await matcher.embedCanvas(crop.canvas);
+        obs.push({
+          cameraAzimuthRad: crop.cameraAzimuthRad,
+          cameraElevationDeg: crop.cameraElevationDeg,
+          embedding,
+          cropRect: crop.cropRect,
+          pose: crop.pose,
+          intrinsics: crop.intrinsics,
+          patchFgMask: crop.patchFgMask,
+        });
+      }
+    }
+    return obs;
+  };
 
   if (req.existingUnits !== undefined) {
     if (req.existingUnits.length === 0 || detected.length === 0) {
@@ -1371,7 +1430,7 @@ export async function executeLocalizationJob(
     }
 
     let dinov2Used = false;
-    const assetById = new Map(req.candidateAssets.map((a) => [a.id, a]));
+    const assetById = new Map<string, FoundPoseAssetMeta>(req.candidateAssets.map((a) => [a.id, a]));
     const hasUnitTemplates = req.existingUnits.some((u) => (assetById.get(u.assetId)?.templates?.length ?? 0) > 0);
     if (req.useDinov2 && hasUnitTemplates) {
       try {
@@ -1382,24 +1441,14 @@ export async function executeLocalizationJob(
       }
     }
 
-    const detObs: Array<{ cameraAzimuthRad: number; cameraElevationDeg: number; embedding: number[] }[] | null> = [];
+    const detObs: Array<FoundPoseCropObservation[] | null> = [];
     if (dinov2Used) {
       for (let j = 0; j < detected.length; j++) {
-        const crops = extractBestMiniCrops(decodedSweeps, detected[j], 2);
-        const obs: { cameraAzimuthRad: number; cameraElevationDeg: number; embedding: number[] }[] = [];
-        for (const crop of crops) {
-          const embedding = await matcher.embedCanvas(crop.canvas);
-          obs.push({
-            cameraAzimuthRad: crop.cameraAzimuthRad,
-            cameraElevationDeg: crop.cameraElevationDeg,
-            embedding,
-          });
-        }
-        detObs.push(obs);
+        detObs.push(await buildObservationsForDet(detected[j]));
       }
     }
 
-    const { units, matchedCount } = relocatePlacedUnits(
+    const { units, matchedCount, matchedIndices } = relocatePlacedUnitsCore(
       req.existingUnits,
       detected,
       assetById,
@@ -1407,6 +1456,31 @@ export async function executeLocalizationJob(
       getBattlefieldBoundsM(preset),
       req.selectedUnitIds,
     );
+
+    if (options.useRenderCompare !== false && decodedSweeps.length > 0 && matchedIndices.length > 0) {
+      for (const ui of matchedIndices) {
+        const u = units[ui];
+        const fp = getEffectiveFootprintM(u);
+        const rc = refinePoseRenderAndCompare(decodedSweeps, {
+          initialX: u.xM,
+          initialY: u.yM,
+          zM: u.zM,
+          initialYawRad: u.yawRad,
+          widthM: fp.widthM,
+          depthM: fp.depthM,
+          heightM: u.heightM,
+          silhouetteKind: u.silhouette,
+          renderSilhouette: options.renderSilhouette,
+          maxShiftM: 0.018,
+          maxYawDeltaRad: dinov2Used ? 0.35 : Math.PI,
+        });
+        if (rc.combinedScore > 0.05) {
+          u.xM = rc.xM;
+          u.yM = rc.yM;
+          u.yawRad = rc.yawRad;
+        }
+      }
+    }
 
     return {
       jobId: req.jobId,
@@ -1443,24 +1517,33 @@ export async function executeLocalizationJob(
     const det = detected[i];
     let matchedAsset: UnitAssetMeta | undefined;
     let yawRad = 0;
+    let xM = det.xM;
+    let yM = det.yM;
     let confidence = det.occupancyScore;
 
     if (dinov2Used && req.candidateAssets.length > 0) {
-      const crops = extractBestMiniCrops(decodedSweeps, det, 2);
-      const obs: { cameraAzimuthRad: number; cameraElevationDeg: number; embedding: number[] }[] = [];
-      for (const crop of crops) {
-        const embedding = await matcher.embedCanvas(crop.canvas);
-        obs.push({
-          cameraAzimuthRad: crop.cameraAzimuthRad,
-          cameraElevationDeg: crop.cameraElevationDeg,
-          embedding,
-        });
-      }
-      const match = matcher.matchMultiViewCrops(obs, req.candidateAssets, det.estimatedDiameterM, det.estimatedHeightM);
-      if (match) {
-        matchedAsset = match.asset;
-        yawRad = match.yawRad;
-        confidence = Math.min(0.99, 0.5 * det.occupancyScore + 0.5 * match.confidence);
+      const obs = await buildObservationsForDet(det);
+      const fpMatch = wantsPatches
+        ? estimateFoundPose(obs, req.candidateAssets, det.estimatedDiameterM, det.estimatedHeightM, {
+            supportZM: det.zM,
+            initialCenterM: { xM: det.xM, yM: det.yM },
+          })
+        : null;
+      if (fpMatch) {
+        matchedAsset = fpMatch.asset;
+        yawRad = fpMatch.yawRad;
+        if (fpMatch.usedPatchPnp && fpMatch.xM !== undefined && fpMatch.yM !== undefined) {
+          xM = fpMatch.xM;
+          yM = fpMatch.yM;
+        }
+        confidence = Math.min(0.99, 0.5 * det.occupancyScore + 0.5 * fpMatch.confidence);
+      } else {
+        const match = matcher.matchMultiViewCrops(obs, req.candidateAssets, det.estimatedDiameterM, det.estimatedHeightM);
+        if (match) {
+          matchedAsset = match.asset;
+          yawRad = match.yawRad;
+          confidence = Math.min(0.99, 0.5 * det.occupancyScore + 0.5 * match.confidence);
+        }
       }
     }
 
@@ -1469,13 +1552,13 @@ export async function executeLocalizationJob(
     }
 
     const baseId = matchedAsset?.baseId ?? `circle-r${Math.max(5, Math.round(det.estimatedDiameterM * 500))}`;
-    units.push({
+    const candidateUnit: PlacedUnit = {
       id: `${req.siteId}-scan-${Date.now()}-${i}`,
       siteId: req.siteId,
       assetId: matchedAsset?.id ?? 'generic-mini',
       label: matchedAsset?.name ?? `Detected Unit ${i + 1}`,
-      xM: det.xM,
-      yM: det.yM,
+      xM,
+      yM,
       zM: det.zM,
       yawRad,
       baseId,
@@ -1487,7 +1570,31 @@ export async function executeLocalizationJob(
       silhouette: matchedAsset?.silhouette ?? 'marine',
       glbHash: matchedAsset?.glbHash,
       confidence,
-    });
+    };
+
+    if (options.useRenderCompare !== false && decodedSweeps.length > 0) {
+      const fp = getEffectiveFootprintM(candidateUnit);
+      const rc = refinePoseRenderAndCompare(decodedSweeps, {
+        initialX: candidateUnit.xM,
+        initialY: candidateUnit.yM,
+        zM: candidateUnit.zM,
+        initialYawRad: candidateUnit.yawRad,
+        widthM: fp.widthM,
+        depthM: fp.depthM,
+        heightM: candidateUnit.heightM,
+        silhouetteKind: candidateUnit.silhouette,
+        renderSilhouette: options.renderSilhouette,
+        maxShiftM: 0.018,
+        maxYawDeltaRad: dinov2Used ? 0.35 : Math.PI,
+      });
+      if (rc.combinedScore > 0.05) {
+        candidateUnit.xM = rc.xM;
+        candidateUnit.yM = rc.yM;
+        candidateUnit.yawRad = rc.yawRad;
+      }
+    }
+
+    units.push(candidateUnit);
   }
 
   return {
@@ -1504,6 +1611,7 @@ export async function executeLocalizationJob(
       dinov2Used,
       searchBoundsM,
       baselineMatchedFrames,
+      camSpreadM: Math.round(camSpreadM * 1000) / 1000,
     },
   };
 }
@@ -1519,17 +1627,39 @@ export async function executeLocalizationJob(
 export function relocatePlacedUnits(
   existingUnits: PlacedUnit[],
   detections: DetectedMiniCandidate[],
-  assetById: ReadonlyMap<string, UnitAssetMeta>,
+  assetById: ReadonlyMap<string, FoundPoseAssetMeta>,
   visual?: {
     matcher: DinoV2Matcher;
-    detObs: ({ cameraAzimuthRad: number; cameraElevationDeg: number; embedding: number[] }[] | null)[];
+    detObs: (FoundPoseCropObservation[] | null)[];
   },
   boardBoundsM?: [number, number, number, number],
   selectedUnitIds?: string[],
 ): { units: PlacedUnit[]; matchedCount: number } {
+  const { units, matchedCount } = relocatePlacedUnitsCore(
+    existingUnits,
+    detections,
+    assetById,
+    visual,
+    boardBoundsM,
+    selectedUnitIds,
+  );
+  return { units, matchedCount };
+}
+
+function relocatePlacedUnitsCore(
+  existingUnits: PlacedUnit[],
+  detections: DetectedMiniCandidate[],
+  assetById: ReadonlyMap<string, FoundPoseAssetMeta>,
+  visual?: {
+    matcher: DinoV2Matcher;
+    detObs: (FoundPoseCropObservation[] | null)[];
+  },
+  boardBoundsM?: [number, number, number, number],
+  selectedUnitIds?: string[],
+): { units: PlacedUnit[]; matchedCount: number; matchedIndices: number[] } {
   const out = existingUnits.map((u) => ({ ...u }));
   if (out.length === 0 || detections.length === 0) {
-    return { units: out, matchedCount: 0 };
+    return { units: out, matchedCount: 0, matchedIndices: [] };
   }
 
   const targetFilter = selectedUnitIds && selectedUnitIds.length > 0 ? new Set(selectedUnitIds) : null;
@@ -1562,23 +1692,43 @@ export function relocatePlacedUnits(
     }
   }
 
-  const pairs: Array<{
-    unitIdx: number;
-    detIdx: number;
-    score: number;
-    colorScore: number;
-    yawRad?: number;
-    confidence: number;
-  }> = [];
+  const movableUnitIndices: number[] = [];
   for (let ui = 0; ui < out.length; ui++) {
-    if (usedUnits.has(ui)) continue;
+    if (!usedUnits.has(ui)) movableUnitIndices.push(ui);
+  }
+  const availableDetIndices: number[] = [];
+  for (let di = 0; di < detections.length; di++) {
+    if (!usedDets.has(di)) availableDetIndices.push(di);
+  }
+
+  if (movableUnitIndices.length === 0 || availableDetIndices.length === 0) {
+    return { units: out, matchedCount: 0, matchedIndices: [] };
+  }
+
+  interface PairMeta {
+    yawRad?: number;
+    foundX?: number;
+    foundY?: number;
+    confidence: number;
+  }
+
+  const scoreMatrix: number[][] = [];
+  const forbidden: boolean[][] = [];
+  const pairMeta: PairMeta[][] = [];
+
+  for (let r = 0; r < movableUnitIndices.length; r++) {
+    const ui = movableUnitIndices[r];
     const unit = out[ui];
     const footprint = getEffectiveFootprintM(unit);
     const asset = assetById.get(unit.assetId);
     const modelColorSig = asset?.colorSignature ?? unit.colorSignature;
 
-    for (let di = 0; di < detections.length; di++) {
-      if (usedDets.has(di)) continue;
+    const scoreRow: number[] = [];
+    const forbRow: boolean[] = [];
+    const metaRow: PairMeta[] = [];
+
+    for (let c = 0; c < availableDetIndices.length; c++) {
+      const di = availableDetIndices[c];
       const det = detections[di];
       const sizeErr =
         Math.abs(footprint.nominalDiamM - det.estimatedDiameterM) * 1.8 +
@@ -1611,44 +1761,70 @@ export function relocatePlacedUnits(
       }
 
       let yawRad: number | undefined;
+      let foundX: number | undefined;
+      let foundY: number | undefined;
       let confidence = det.occupancyScore;
       const obs = visual?.detObs[di];
       if (visual && obs && asset?.templates?.length) {
-        const match = visual.matcher.matchMultiViewCrops(obs, [asset], det.estimatedDiameterM, det.estimatedHeightM);
-        if (match) {
-          yawRad = match.yawRad;
-          score += (match.confidence - 0.5) * 1.2;
-          confidence = Math.min(0.99, 0.5 * det.occupancyScore + 0.5 * match.confidence);
+        const hasPatches = asset.templates.some((t) => Boolean(t.patchTokens && t.patchTokens.length > 0));
+        const fpMatch = hasPatches
+          ? estimateFoundPose(obs, [asset], det.estimatedDiameterM, det.estimatedHeightM, {
+              supportZM: det.zM,
+              initialCenterM: { xM: det.xM, yM: det.yM },
+            })
+          : null;
+        if (fpMatch) {
+          yawRad = fpMatch.yawRad;
+          if (fpMatch.usedPatchPnp && fpMatch.xM !== undefined && fpMatch.yM !== undefined) {
+            foundX = fpMatch.xM;
+            foundY = fpMatch.yM;
+          }
+          score += (fpMatch.confidence - 0.5) * 1.2;
+          confidence = Math.min(0.99, 0.5 * det.occupancyScore + 0.5 * fpMatch.confidence);
+        } else {
+          const match = visual.matcher.matchMultiViewCrops(obs, [asset], det.estimatedDiameterM, det.estimatedHeightM);
+          if (match) {
+            yawRad = match.yawRad;
+            score += (match.confidence - 0.5) * 1.2;
+            confidence = Math.min(0.99, 0.5 * det.occupancyScore + 0.5 * match.confidence);
+          }
         }
       }
 
-      pairs.push({ unitIdx: ui, detIdx: di, score, colorScore, yawRad, confidence });
+      scoreRow.push(score);
+      // Refuse severely mismatched achromatic noise (e.g., flat paper/furniture shadows) when genuine color fails.
+      forbRow.push(score < 0.1 && colorScore < -0.25);
+      metaRow.push({ yawRad, foundX, foundY, confidence });
     }
+
+    scoreMatrix.push(scoreRow);
+    forbidden.push(forbRow);
+    pairMeta.push(metaRow);
   }
 
-  pairs.sort((a, b) => b.score - a.score);
+  const assignment = solveMaxWeightBipartiteAssignment(scoreMatrix, { forbidden });
   let matchedCount = 0;
+  const matchedIndices: number[] = [];
 
-  for (const pair of pairs) {
-    if (usedUnits.has(pair.unitIdx) || usedDets.has(pair.detIdx)) continue;
-    // Refuse severely mismatched achromatic noise (e.g., flat paper/furniture shadows) when genuine color fails.
-    if (pair.score < 0.1 && pair.colorScore < -0.25) continue;
-    usedUnits.add(pair.unitIdx);
-    usedDets.add(pair.detIdx);
+  for (const a of assignment) {
+    const ui = movableUnitIndices[a.row];
+    const di = availableDetIndices[a.col];
+    const meta = pairMeta[a.row][a.col];
+    const det = detections[di];
+    const target = out[ui];
 
-    const det = detections[pair.detIdx];
-    const target = out[pair.unitIdx];
-    target.xM = det.xM;
-    target.yM = det.yM;
+    target.xM = meta.foundX ?? det.xM;
+    target.yM = meta.foundY ?? det.yM;
     target.zM = det.zM;
-    if (pair.yawRad !== undefined) {
-      target.yawRad = pair.yawRad;
+    if (meta.yawRad !== undefined) {
+      target.yawRad = meta.yawRad;
     }
-    target.confidence = pair.confidence;
+    target.confidence = meta.confidence;
     matchedCount++;
+    matchedIndices.push(ui);
   }
 
-  return { units: out, matchedCount };
+  return { units: out, matchedCount, matchedIndices };
 }
 
 function compareColorSignatures(a: ColorSignature, b: ColorSignature): number {
@@ -1706,15 +1882,56 @@ function matchAssetByGeometry(
   return best;
 }
 
-function extractBestMiniCrops(
+export interface MaskedCropBuffer {
+  rgba: Uint8ClampedArray;
+  width: number;
+  height: number;
+  cameraAzimuthRad: number;
+  cameraElevationDeg: number;
+  cropRect: { x0: number; y0: number; width: number; height: number };
+  pose: BoardCameraPose;
+  intrinsics: CameraIntrinsics;
+  patchFgMask: Float32Array;
+}
+
+/**
+ * Pure-TS foreground-masked 160x160 crop extractor filling background pixels (`mask === 0`)
+ * with `#111418` (`rgb(17, 20, 24)`) to match canonical DINOv2 template backgrounds, and selecting
+ * up to `maxCrops = 4` crops across diverse camera azimuths.
+ */
+export function extractMaskedMiniCropBuffers(
   frames: BinaryMaskFrame[],
   det: DetectedMiniCandidate,
-  maxCrops: number,
-): { canvas: HTMLCanvasElement; cameraAzimuthRad: number; cameraElevationDeg: number }[] {
-  const results: { canvas: HTMLCanvasElement; cameraAzimuthRad: number; cameraElevationDeg: number; area: number }[] = [];
+  maxCrops = 4,
+): MaskedCropBuffer[] {
+  const candidates: (MaskedCropBuffer & { area: number; fgRatio: number })[] = [];
+  const CROP_SZ = 160;
+  const PATCH_GRID = 16;
+  const BG_R = 17;
+  const BG_G = 20;
+  const BG_B = 24;
 
   for (const f of frames) {
     if (!f.rgba) continue;
+    const centerProj = projectBoardPoint(f.pose, f.intrinsics, [
+      det.xM,
+      det.yM,
+      det.zM + det.estimatedHeightM * 0.5,
+    ]);
+    if (
+      centerProj.zCam > 0.05 &&
+      isPixelOccludedByTerrain(
+        f.terrainDepthM,
+        f.width,
+        f.height,
+        centerProj.u,
+        centerProj.v,
+        centerProj.zCam,
+        0.012,
+      )
+    ) {
+      continue;
+    }
     const r = det.estimatedDiameterM * 0.65;
     const corners: [number, number, number][] = [
       [det.xM - r, det.yM - r, det.zM],
@@ -1743,41 +1960,155 @@ function extractBestMiniCrops(
     const ch = y1 - y0;
     if (cw < 16 || ch < 16) continue;
 
-    const src = document.createElement('canvas');
-    src.width = f.width;
-    src.height = f.height;
-    const sctx = src.getContext('2d');
-    if (!sctx) continue;
-    sctx.putImageData(new ImageData(new Uint8ClampedArray(f.rgba), f.width, f.height), 0, 0);
+    const outRgba = new Uint8ClampedArray(CROP_SZ * CROP_SZ * 4);
+    const patchFgSum = new Float32Array(PATCH_GRID * PATCH_GRID);
+    const patchFgCnt = new Uint16Array(PATCH_GRID * PATCH_GRID);
+    const hasAlpha = Boolean(f.alphaMask && f.alphaMask.length >= f.width * f.height);
+    let fgPixels = 0;
 
-    const crop = document.createElement('canvas');
-    crop.width = 160;
-    crop.height = 160;
-    const cctx = crop.getContext('2d');
-    if (!cctx) continue;
-    cctx.drawImage(src, x0, y0, cw, ch, 0, 0, 160, 160);
+    for (let dy = 0; dy < CROP_SZ; dy++) {
+      const sy = Math.min(f.height - 1, y0 + Math.floor(((dy + 0.5) / CROP_SZ) * ch));
+      const pyGrid = Math.min(PATCH_GRID - 1, Math.floor((dy * PATCH_GRID) / CROP_SZ));
+      const sRow = sy * f.width;
+      const dRow = dy * CROP_SZ;
+
+      for (let dx = 0; dx < CROP_SZ; dx++) {
+        const sx = Math.min(f.width - 1, x0 + Math.floor(((dx + 0.5) / CROP_SZ) * cw));
+        const pxGrid = Math.min(PATCH_GRID - 1, Math.floor((dx * PATCH_GRID) / CROP_SZ));
+        const sIdx = sRow + sx;
+        const dp = (dRow + dx) * 4;
+        const pIdx = pyGrid * PATCH_GRID + pxGrid;
+        patchFgCnt[pIdx]++;
+
+        if (f.mask[sIdx] > 0) {
+          fgPixels++;
+          const sp = sIdx * 4;
+          const alpha = hasAlpha ? Math.max(0, Math.min(1, f.alphaMask![sIdx])) : 1;
+          outRgba[dp] = Math.round(f.rgba[sp] * alpha + BG_R * (1 - alpha));
+          outRgba[dp + 1] = Math.round(f.rgba[sp + 1] * alpha + BG_G * (1 - alpha));
+          outRgba[dp + 2] = Math.round(f.rgba[sp + 2] * alpha + BG_B * (1 - alpha));
+          outRgba[dp + 3] = 255;
+          patchFgSum[pIdx] += alpha;
+        } else {
+          // Neutral #111418 fill matching canonical template background
+          outRgba[dp] = BG_R;
+          outRgba[dp + 1] = BG_G;
+          outRgba[dp + 2] = BG_B;
+          outRgba[dp + 3] = 255;
+        }
+      }
+    }
+
+    if (fgPixels < 16) continue;
+
+    const patchFgMask = new Float32Array(PATCH_GRID * PATCH_GRID);
+    for (let k = 0; k < patchFgMask.length; k++) {
+      patchFgMask[k] = patchFgCnt[k] > 0 ? patchFgSum[k] / patchFgCnt[k] : 0;
+    }
 
     const cam = getCameraCenterInBoard(f.pose);
     const dx = cam[0] - det.xM;
     const dy = cam[1] - det.yM;
     const dz = cam[2] - det.zM;
     const horiz = Math.hypot(dx, dy);
-    results.push({
-      canvas: crop,
+
+    candidates.push({
+      rgba: outRgba,
+      width: CROP_SZ,
+      height: CROP_SZ,
       cameraAzimuthRad: Math.atan2(dy, dx),
       cameraElevationDeg: (Math.atan2(dz, horiz) * 180) / Math.PI,
+      cropRect: { x0, y0, width: cw, height: ch },
+      pose: f.pose,
+      intrinsics: f.intrinsics,
+      patchFgMask,
       area: cw * ch,
+      fgRatio: fgPixels / (CROP_SZ * CROP_SZ),
     });
   }
 
-  return results
-    .sort((a, b) => b.area - a.area)
-    .slice(0, maxCrops)
-    .map(({ canvas, cameraAzimuthRad, cameraElevationDeg }) => ({
-      canvas,
-      cameraAzimuthRad,
-      cameraElevationDeg,
-    }));
+  if (candidates.length <= maxCrops) {
+    return candidates.sort((a, b) => b.area - a.area);
+  }
+
+  // Greedy diverse-azimuth selection weighted by crop pixel area and angular separation.
+  candidates.sort((a, b) => b.area * (0.5 + b.fgRatio) - a.area * (0.5 + a.fgRatio));
+  const maxArea = Math.max(1, candidates[0].area);
+  const chosen: typeof candidates = [candidates[0]];
+  const used = new Set<number>([0]);
+
+  while (chosen.length < maxCrops) {
+    let bestIdx = -1;
+    let bestScore = -Infinity;
+    for (let i = 0; i < candidates.length; i++) {
+      if (used.has(i)) continue;
+      let minAng = Math.PI;
+      for (const ch of chosen) {
+        const d = Math.abs(
+          Math.atan2(
+            Math.sin(candidates[i].cameraAzimuthRad - ch.cameraAzimuthRad),
+            Math.cos(candidates[i].cameraAzimuthRad - ch.cameraAzimuthRad),
+          ),
+        );
+        if (d < minAng) minAng = d;
+      }
+      const score = 0.42 * (candidates[i].area / maxArea) + 0.58 * (minAng / Math.PI);
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx < 0) break;
+    used.add(bestIdx);
+    chosen.push(candidates[bestIdx]);
+  }
+
+  return chosen;
+}
+
+export function extractBestMiniCrops(
+  frames: BinaryMaskFrame[],
+  det: DetectedMiniCandidate,
+  maxCrops = 4,
+): {
+  canvas: HTMLCanvasElement;
+  cameraAzimuthRad: number;
+  cameraElevationDeg: number;
+  cropRect: { x0: number; y0: number; width: number; height: number };
+  pose: BoardCameraPose;
+  intrinsics: CameraIntrinsics;
+  patchFgMask: Float32Array;
+}[] {
+  if (typeof document === 'undefined') return [];
+  const buffers = extractMaskedMiniCropBuffers(frames, det, maxCrops);
+  const out: {
+    canvas: HTMLCanvasElement;
+    cameraAzimuthRad: number;
+    cameraElevationDeg: number;
+    cropRect: { x0: number; y0: number; width: number; height: number };
+    pose: BoardCameraPose;
+    intrinsics: CameraIntrinsics;
+    patchFgMask: Float32Array;
+  }[] = [];
+
+  for (const buf of buffers) {
+    const crop = document.createElement('canvas');
+    crop.width = buf.width;
+    crop.height = buf.height;
+    const cctx = crop.getContext('2d');
+    if (!cctx) continue;
+    cctx.putImageData(new ImageData(new Uint8ClampedArray(buf.rgba), buf.width, buf.height), 0, 0);
+    out.push({
+      canvas: crop,
+      cameraAzimuthRad: buf.cameraAzimuthRad,
+      cameraElevationDeg: buf.cameraElevationDeg,
+      cropRect: buf.cropRect,
+      pose: buf.pose,
+      intrinsics: buf.intrinsics,
+      patchFgMask: buf.patchFgMask,
+    });
+  }
+  return out;
 }
 
 async function decodeDataUrlToRgba(

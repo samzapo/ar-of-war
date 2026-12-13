@@ -67,15 +67,29 @@ import {
 import { BackgroundScanQueue, ScanQueueJobSummary } from './scan/scanQueue';
 import type { ScanWorkerSuccess } from './scan/scanWorker';
 import {
+  clearAllScanArchives,
   deleteGlbBlob,
+  deleteKvEntry,
+  deleteLocalPrefKey,
+  deleteScanArchive,
+  estimateJsonBytes,
+  formatStorageBytes,
+  inspectGlbKind,
+  listGlbBlobSummaries,
   listGlbHashes,
+  listLocalPrefEntries,
+  listScanArchiveSummaries,
+  listSiteStateEntries,
   loadGlbBlob,
   loadLocalSiteState,
   loadSavedTurnJson,
+  loadScanArchive,
   saveGlbBlob,
   saveLocalSiteState,
+  saveScanArchive,
   saveTurnJson,
   sha256Hex,
+  StoredGlbKind,
 } from './storage/localStore';
 import {
   BoardCameraPose,
@@ -95,6 +109,8 @@ import {
   RemoteScanRequest,
   RemoteScanResult,
   RemoteScanViewPayload,
+  RetainedScanArchive,
+  RetainedScanViewRecord,
   SiteState,
   SupportPlane,
   SweepKeyframe,
@@ -378,6 +394,10 @@ class ArOfWarApp {
   private readonly failedScanNotices: Array<{ jobId: string; name: string; kind: ScanTargetKind; message: string; timestampMs: number }> = [];
   private readonly scanJobKindById = new Map<string, ScanTargetKind>();
   private readonly preparingScanJobs = new Map<string, ScanQueueJobSummary & { stage?: string }>();
+  private readonly knownGlbKinds = new Map<string, StoredGlbKind>();
+  private readonly knownScanArchiveIds = new Set<string>();
+  private readonly scanJobArchiveIdById = new Map<string, string>();
+  private readonly scanJobUpgradeTargetById = new Map<string, { kind: 'unit' | 'terrain'; id: string }>();
   private newBaseShape: CustomBaseConfig['shape'] = 'none';
   private viewerBaseShape: CustomBaseConfig['shape'] = 'none';
   private indexingAsset = false;
@@ -492,6 +512,8 @@ class ArOfWarApp {
         this.syncDebugUi();
         const queuedKind = this.scanJobKindById.get(jobId) ?? this.preparingScanJobs.get(jobId)?.kind ?? 'mini';
         this.scanJobKindById.delete(jobId);
+        this.scanJobArchiveIdById.delete(jobId);
+        this.scanJobUpgradeTargetById.delete(jobId);
         this.preparingScanJobs.delete(jobId);
         this.failedScanNotices.unshift({
           jobId,
@@ -553,12 +575,19 @@ class ArOfWarApp {
       const buf = await loadGlbBlob(h);
       if (buf) {
         try {
+          this.knownGlbKinds.set(h, inspectGlbKind(buf));
           await this.renderer.registerGlbBlob(h, buf);
           this.knownGlbHashes.add(h);
         } catch (err) {
           this.log(`Ignoring unreadable local GLB ${h}: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
+    }
+
+    const archiveSummaries = await listScanArchiveSummaries();
+    this.knownScanArchiveIds.clear();
+    for (const summary of archiveSummaries) {
+      this.knownScanArchiveIds.add(summary.archiveId);
     }
 
     const saved = await loadLocalSiteState(roomCode);
@@ -602,6 +631,7 @@ class ArOfWarApp {
 
     // Automatically index any unindexed custom or placed units for DINOv2 orientation matching.
     this.scheduleAutoIndexMissingUnits();
+    void this.renderStorageBrowser();
   }
 
   private populateControls(): void {
@@ -1089,6 +1119,12 @@ class ArOfWarApp {
 
     // Interactive 3D Model Viewer / Editor modal controls.
     el<HTMLButtonElement>('btn-viewer-close').addEventListener('click', () => this.closeModelViewer());
+    el<HTMLButtonElement>('btn-viewer-upgrade-scan').addEventListener('click', () => {
+      const target = this.viewerTarget;
+      if (!target) return;
+      this.closeModelViewer();
+      void this.upgradeModelFromRetainedScan(target.kind, target.id);
+    });
     el<HTMLDivElement>('model-viewer-modal').addEventListener('click', (ev) => {
       if (ev.target === el<HTMLDivElement>('model-viewer-modal')) this.closeModelViewer();
     });
@@ -1181,6 +1217,22 @@ class ArOfWarApp {
       this.toast('Cleared empty-terrain baseline frames.');
     });
     el<HTMLButtonElement>('btn-preload-dinov2').addEventListener('click', () => void this.preloadDinov2());
+    el<HTMLButtonElement>('btn-open-storage-browser').addEventListener('click', () => {
+      document.querySelectorAll<HTMLButtonElement>('.tab').forEach((t) => {
+        t.classList.toggle('tab-active', t.dataset.tab === 'compute');
+      });
+      document.querySelectorAll<HTMLElement>('.tab-panel').forEach((p) => {
+        p.classList.toggle('tab-panel-active', p.id === 'tab-compute');
+      });
+      void this.renderStorageBrowser();
+      el<HTMLElement>('storage-browser-card').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+    el<HTMLSelectElement>('select-storage-filter').addEventListener('change', () => void this.renderStorageBrowser());
+    el<HTMLButtonElement>('btn-storage-refresh').addEventListener('click', () => void this.renderStorageBrowser());
+    el<HTMLButtonElement>('btn-storage-upgrade-all').addEventListener('click', () => void this.upgradeAllRetainedScans());
+    el<HTMLButtonElement>('btn-storage-prune-blobs').addEventListener('click', () => void this.pruneOrphanedStoredBlobs());
+    el<HTMLButtonElement>('btn-storage-clear-templates').addEventListener('click', () => void this.clearAllDinov2Caches());
+    el<HTMLButtonElement>('btn-storage-clear-archives').addEventListener('click', () => void this.deleteAllRetainedScanArchives());
     el<HTMLInputElement>('chk-use-dinov2').addEventListener('change', (ev) => {
       if ((ev.target as HTMLInputElement).checked) {
         this.scheduleAutoIndexMissingUnits();
@@ -3164,6 +3216,7 @@ class ArOfWarApp {
     const nameInput = el<HTMLInputElement>('input-viewer-name');
     const baseEditor = el<HTMLDivElement>('viewer-base-editor');
     const dlBtn = el<HTMLButtonElement>('btn-viewer-download');
+    const upgBtn = el<HTMLButtonElement>('btn-viewer-upgrade-scan');
     const progEl = el<HTMLDivElement>('viewer-progress');
     progEl.classList.add('hidden');
 
@@ -3184,12 +3237,16 @@ class ArOfWarApp {
 
       const glb = asset.glbHash ? this.renderer.getRegisteredGlb(asset.glbHash) : null;
       const dims = this.modelViewer.showUnitAsset(asset, glb, false);
+      const modelFmt = this.getModelFormatLabel(asset.glbHash, asset.reconstructionMode);
       titleEl.textContent = `Edit Unit · ${asset.name}`;
       nameInput.value = asset.name;
       metaEl.textContent =
-        `${formatBaseSummary(asset.baseId, asset.baseRotationDeg)} · ${(dims[0] * 1000).toFixed(0)}×${(dims[1] * 1000).toFixed(0)}×${(dims[2] * 1000).toFixed(0)} mm · ` +
+        `${modelFmt} · ${formatBaseSummary(asset.baseId, asset.baseRotationDeg)} · ${(dims[0] * 1000).toFixed(0)}×${(dims[1] * 1000).toFixed(0)}×${(dims[2] * 1000).toFixed(0)} mm · ` +
         (asset.templates?.length ? `${asset.templates.length} DINOv2 views` : 'Auto-indexing...');
       dlBtn.classList.toggle('hidden', !asset.glbHash);
+      const hasArchive = Boolean(asset.scanArchiveId && this.knownScanArchiveIds.has(asset.scanArchiveId));
+      upgBtn.classList.toggle('hidden', !hasArchive);
+      upgBtn.textContent = modelFmt === '2DGS Splat' ? 'Rebuild from Raw Scan' : 'Upgrade -> 2DGS Splat';
     } else {
       const piece = this.localState.terrain.find((t) => t.id === target.id);
       if (!piece) return;
@@ -3198,12 +3255,16 @@ class ArOfWarApp {
       baseEditor.classList.add('hidden');
       const glb = piece.glbHash ? this.renderer.getRegisteredGlb(piece.glbHash) : null;
       const dims = this.modelViewer.showTerrainPiece(piece, this.localState.colorHex, glb);
+      const modelFmt = this.getModelFormatLabel(piece.glbHash, piece.reconstructionMode, piece.kind);
       titleEl.textContent = `Edit Terrain · ${piece.name}`;
       nameInput.value = piece.name;
       metaEl.textContent =
-        `${(dims[0] * 1000).toFixed(0)}×${(dims[1] * 1000).toFixed(0)}×${(dims[2] * 1000).toFixed(0)} mm · ` +
+        `${modelFmt} · ${(dims[0] * 1000).toFixed(0)}×${(dims[1] * 1000).toFixed(0)}×${(dims[2] * 1000).toFixed(0)} mm · ` +
         `${piece.supportPlanes.length} elevated support floor${piece.supportPlanes.length === 1 ? '' : 's'}`;
       dlBtn.classList.toggle('hidden', !piece.glbHash);
+      const hasArchive = Boolean(piece.scanArchiveId && this.knownScanArchiveIds.has(piece.scanArchiveId));
+      upgBtn.classList.toggle('hidden', !hasArchive);
+      upgBtn.textContent = modelFmt === '2DGS Splat' ? 'Rebuild from Raw Scan' : 'Upgrade -> 2DGS Splat';
     }
   }
 
@@ -3272,6 +3333,21 @@ class ArOfWarApp {
     }
   }
 
+  private async downloadGlbByHash(hash: string, name?: string): Promise<void> {
+    const buf = await loadGlbBlob(hash);
+    if (!buf) {
+      this.toast('3D .GLB data not found in local storage.');
+      return;
+    }
+    const blob = new Blob([buf], { type: 'model/gltf-binary' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${(name ?? hash).toLowerCase().replace(/[^a-z0-9-_]+/g, '-')}.glb`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
+
   private async handleViewerDownload(): Promise<void> {
     if (!this.viewerTarget) return;
     const hash =
@@ -3283,18 +3359,7 @@ class ArOfWarApp {
         ? this.localState.assets.find((a) => a.id === this.viewerTarget!.id)?.name
         : this.localState.terrain.find((t) => t.id === this.viewerTarget!.id)?.name;
     if (!hash) return;
-    const buf = await loadGlbBlob(hash);
-    if (!buf) {
-      this.toast('3D .GLB data not found in local storage.');
-      return;
-    }
-    const blob = new Blob([buf], { type: 'model/gltf-binary' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${(name ?? 'model').toLowerCase().replace(/[^a-z0-9-_]+/g, '-')}.glb`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    await this.downloadGlbByHash(hash, name);
   }
 
   private async handleViewerDelete(): Promise<void> {
@@ -3321,10 +3386,12 @@ class ArOfWarApp {
     if (orphanedGlbHash) {
       await deleteGlbBlob(orphanedGlbHash);
       this.knownGlbHashes.delete(orphanedGlbHash);
+      this.knownGlbKinds.delete(orphanedGlbHash);
       this.renderer.unregisterGlbBlob(orphanedGlbHash);
     }
     await this.commitLocalState();
     this.syncUiFromState();
+    void this.renderStorageBrowser();
     this.toast(`Deleted unit model "${target?.name ?? assetId}".`);
   }
 
@@ -3337,10 +3404,12 @@ class ArOfWarApp {
     if (orphanedGlbHash) {
       await deleteGlbBlob(orphanedGlbHash);
       this.knownGlbHashes.delete(orphanedGlbHash);
+      this.knownGlbKinds.delete(orphanedGlbHash);
       this.renderer.unregisterGlbBlob(orphanedGlbHash);
     }
     await this.commitLocalState();
     this.syncUiFromState();
+    void this.renderStorageBrowser();
     this.toast(`Deleted terrain "${target?.name ?? terrainId}".`);
   }
 
@@ -3354,6 +3423,8 @@ class ArOfWarApp {
 
     await saveGlbBlob(hash, buffer);
     this.knownGlbHashes.add(hash);
+    const glbKind = inspectGlbKind(buffer);
+    this.knownGlbKinds.set(hash, glbKind);
     await this.renderer.registerGlbBlob(hash, buffer, heightM);
 
     const cleanName = file.name.replace(/\.(glb|gltf)$/i, '');
@@ -3369,6 +3440,7 @@ class ArOfWarApp {
       colorHex: this.localState.colorHex,
       silhouette: 'custom-glb',
       glbHash: hash,
+      reconstructionMode: glbKind === 'gaussian-splat' ? 'gaussian-splat' : 'tsdf',
       colorSignature: this.renderer.getGlbColorSignature(hash),
       updatedAt: Date.now(),
     };
@@ -3390,6 +3462,8 @@ class ArOfWarApp {
 
     await saveGlbBlob(hash, buffer);
     this.knownGlbHashes.add(hash);
+    const glbKind = inspectGlbKind(buffer);
+    this.knownGlbKinds.set(hash, glbKind);
     await this.renderer.registerGlbBlob(hash, buffer);
 
     const cx = 0;
@@ -3882,22 +3956,63 @@ class ArOfWarApp {
       void this.p2p.broadcastLocalState(this.buildNetworkState());
     }
 
-    if (peer) {
-      void this.offloadOrbitScanToPeer({
-        jobId,
-        kind: sess.kind,
-        name: rawName,
-        baseId,
-        baseRotationDeg,
-        usingCoaster: sess.usingCoaster,
-        volume: volumeCopy,
-        tagSpecs,
-        views: allViews,
-        peer,
-      });
-      this.toast(`Offloaded "${rawName}" (${allViews.length} views) to ${peer.siteName} GPU!`);
-      return;
-    }
+      const payloadViews: RemoteScanViewPayload[] = allViews.map((v) => ({
+        azimuthDeg: v.azimuthDeg,
+        elevationDeg: v.elevationDeg,
+        width: v.width,
+        height: v.height,
+        jpegDataUrl: encodeRgbaToJpegDataUrl(v.rgba, v.width, v.height),
+        intrinsics: v.intrinsics,
+        pose: v.pose,
+        detectedTags: v.detectedTags,
+      }));
+
+      if (el<HTMLInputElement>('chk-retain-scan-data').checked) {
+        const archiveId = `rawscan-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const retainedViews: RetainedScanViewRecord[] = payloadViews;
+        const archive: RetainedScanArchive = {
+          archiveId,
+          kind: sess.kind,
+          name: rawName,
+          baseId,
+          baseRotationDeg,
+          usingCoaster: sess.usingCoaster,
+          volume: volumeCopy,
+          tagSpecs,
+          views: retainedViews,
+          capturedAtMs: Date.now(),
+          byteSize: estimateJsonBytes(retainedViews),
+          reconstructionMode: 'gaussian-splat',
+        };
+        this.scanJobArchiveIdById.set(jobId, archiveId);
+        void saveScanArchive(archive)
+          .then(() => {
+            this.knownScanArchiveIds.add(archiveId);
+            this.renderModelLibrary();
+            void this.renderStorageBrowser();
+          })
+          .catch((err) => {
+            this.log(`[Retain Scan Warning] Could not archive raw frames: ${err instanceof Error ? err.message : String(err)}`);
+          });
+      }
+
+      if (peer) {
+        void this.offloadOrbitScanToPeer({
+          jobId,
+          kind: sess.kind,
+          name: rawName,
+          baseId,
+          baseRotationDeg,
+          usingCoaster: sess.usingCoaster,
+          volume: volumeCopy,
+          tagSpecs,
+          views: allViews,
+          payloadViews,
+          peer,
+        });
+        this.toast(`Offloaded "${rawName}" (${allViews.length} views) to ${peer.siteName} GPU!`);
+        return;
+      }
 
     void this.enqueueLocalOrbitScanWithOptionalNeural({
       jobId,
@@ -3923,6 +4038,7 @@ class ArOfWarApp {
     volume: ScanVolume;
     tagSpecs: ReturnType<typeof getBoardTrackingTags>;
     views: OrbitScanView[];
+    payloadViews?: RemoteScanViewPayload[];
     peer: PeerPresence;
   }): Promise<void> {
     const { jobId, kind, name, baseId, baseRotationDeg, usingCoaster, volume, tagSpecs, views, peer } = params;
@@ -3933,16 +4049,18 @@ class ArOfWarApp {
       this.renderModelLibrary();
     }
     try {
-      const payloadViews: RemoteScanViewPayload[] = views.map((v) => ({
-        azimuthDeg: v.azimuthDeg,
-        elevationDeg: v.elevationDeg,
-        width: v.width,
-        height: v.height,
-        jpegDataUrl: encodeRgbaToJpegDataUrl(v.rgba, v.width, v.height),
-        intrinsics: v.intrinsics,
-        pose: v.pose,
-        detectedTags: v.detectedTags,
-      }));
+      const payloadViews: RemoteScanViewPayload[] =
+        params.payloadViews ??
+        views.map((v) => ({
+          azimuthDeg: v.azimuthDeg,
+          elevationDeg: v.elevationDeg,
+          width: v.width,
+          height: v.height,
+          jpegDataUrl: encodeRgbaToJpegDataUrl(v.rgba, v.width, v.height),
+          intrinsics: v.intrinsics,
+          pose: v.pose,
+          detectedTags: v.detectedTags,
+        }));
       const req: RemoteScanRequest = {
         jobId,
         kind,
@@ -4050,9 +4168,12 @@ class ArOfWarApp {
             precomputeNeuralMattesForViews(preparedViews, params.volume, {
               tagSpecs: params.tagSpecs,
               useNeural: true,
-              onProgress: (m) => this.log(`[Scan Matte] ${m}`),
+              onProgress: (m) => {
+                this.log(`[Scan Matte] ${m}`);
+                this.setPreparingJobStage(params.jobId, m);
+              },
             }),
-            9000,
+            28000,
           );
           if (matted) {
             preparedViews = matted.views;
@@ -4061,9 +4182,12 @@ class ArOfWarApp {
           const depthed = await withTimeout(
             precomputeDepthMapsForViews(preparedViews, params.volume, {
               tagSpecs: params.tagSpecs,
-              onProgress: (m) => this.log(`[Scan Depth] ${m}`),
+              onProgress: (m) => {
+                this.log(`[Scan Depth] ${m}`);
+                this.setPreparingJobStage(params.jobId, m);
+              },
             }),
-            9000,
+            28000,
           );
           if (depthed) {
             preparedViews = depthed.views;
@@ -4095,6 +4219,8 @@ class ArOfWarApp {
       this.log(`Queued "${params.name}" (${preparedViews.length} views) to background 3D build worker.`);
     } catch (err) {
       this.scanJobKindById.delete(params.jobId);
+      this.scanJobArchiveIdById.delete(params.jobId);
+      this.scanJobUpgradeTargetById.delete(params.jobId);
       this.preparingScanJobs.delete(params.jobId);
       this.updateBuildQueueBadge();
       this.renderModelLibrary();
@@ -4125,8 +4251,34 @@ class ArOfWarApp {
     badge.textContent = pending > 1 ? `Building (${pending})` : `Building ${activeJob?.name ? activeJob.name.slice(0, 12) : '...'}`;
   }
 
+  private isGlbHashReferenced(hash: string): boolean {
+    return (
+      this.localState.assets.some((a) => a.glbHash === hash) ||
+      this.localState.terrain.some((t) => t.glbHash === hash) ||
+      this.localState.units.some((u) => u.glbHash === hash)
+    );
+  }
+
+  private getModelFormatLabel(
+    glbHash?: string,
+    reconstructionMode?: UnitAssetMeta['reconstructionMode'],
+    terrainKind?: TerrainPiece['kind'],
+  ): string {
+    if (!glbHash) return terrainKind ?? 'Built-in';
+    const glbKind = this.knownGlbKinds.get(glbHash);
+    if (glbKind === 'gaussian-splat' || reconstructionMode === 'gaussian-splat') {
+      return '2DGS Splat';
+    }
+    if (glbKind === 'mesh') {
+      return 'Triangle Mesh';
+    }
+    return '3D Scan';
+  }
+
   private async handleBackgroundScanDone(result: ScanWorkerSuccess): Promise<void> {
-    this.setPreparingJobStage(result.jobId, 'Saving & registering 3D mesh...');
+    this.setPreparingJobStage(result.jobId, 'Saving & registering 3D model...');
+    const archiveId = this.scanJobArchiveIdById.get(result.jobId);
+    const upgradeTarget = this.scanJobUpgradeTargetById.get(result.jobId);
     try {
       this.scanJobKindById.delete(result.jobId);
       const failIdx = this.failedScanNotices.findIndex((f) => f.jobId === result.jobId);
@@ -4139,77 +4291,143 @@ class ArOfWarApp {
       }
 
       // Apply and persist auto-calibrated phone camera FOV across the app.
-      this.applyCalibratedFov(result.calibratedFovDeg, this.videoEl.videoWidth, this.videoEl.videoHeight);
+      if (this.videoEl.videoWidth > 0 && this.videoEl.videoHeight > 0) {
+        this.applyCalibratedFov(result.calibratedFovDeg, this.videoEl.videoWidth, this.videoEl.videoHeight);
+      }
 
       const hash = await sha256Hex(result.glbBuffer);
+      const glbKind = inspectGlbKind(result.glbBuffer);
+      this.knownGlbKinds.set(hash, glbKind);
       await saveGlbBlob(hash, result.glbBuffer);
       this.knownGlbHashes.add(hash);
       await this.renderer.registerGlbBlob(hash, result.glbBuffer);
 
+      const reconMode = result.reconstructionMode ?? (glbKind === 'gaussian-splat' ? 'gaussian-splat' : 'tsdf');
       const boardCenterX = 0;
       const boardCenterY = 0;
+      const nowMs = Date.now();
+      const geomSummary =
+        reconMode === 'gaussian-splat'
+          ? `${result.occupiedVoxels} splats`
+          : `${result.triangleCount} tris`;
 
       if (result.kind === 'mini') {
         const heightM = Math.max(0.02, result.sizeM[2]);
-        const newAsset: UnitAssetMeta = {
-          id: `scan-${hash}`,
-          name: result.name,
-          faction: 'Camera Scan',
-          baseId: result.baseId,
-          baseRotationDeg: result.baseRotationDeg,
-          heightM,
-          footprintWidthM: result.sizeM[0],
-          footprintDepthM: result.sizeM[1],
-          colorHex: this.localState.colorHex,
-          silhouette: 'custom-glb',
-          glbHash: hash,
-          colorSignature: this.renderer.getGlbColorSignature(hash),
-          updatedAt: Date.now(),
-        };
-        this.hasLocalBoardEdits = true;
-        this.localState.assets.push(newAsset);
-        this.localState.units.push({
-          id: `${this.siteId}-scanned-${Date.now()}`,
-          siteId: this.siteId,
-          assetId: newAsset.id,
-          label: result.name,
-          xM: boardCenterX + ((this.localState.units.length % 5) - 2) * 0.036,
-          yM: boardCenterY,
-          zM: 0,
-          yawRad: 0,
-          baseId: result.baseId,
-          baseRotationDeg: result.baseRotationDeg,
-          heightM,
-          footprintWidthM: result.sizeM[0],
-          footprintDepthM: result.sizeM[1],
-          colorHex: this.localState.colorHex,
-          silhouette: 'custom-glb',
-          glbHash: hash,
-          confidence: 1,
-          updatedAt: Date.now(),
-        });
-        this.preparingScanJobs.delete(result.jobId);
-        await this.commitLocalState();
-        this.syncUiFromState();
-        this.activePlaceAssetId = newAsset.id;
-        this.scheduleAutoIndex([newAsset.id]);
+        const newColorSig = this.renderer.getGlbColorSignature(hash);
+        const existingAsset =
+          upgradeTarget?.kind === 'unit'
+            ? this.localState.assets.find((a) => a.id === upgradeTarget.id)
+            : undefined;
 
-        const geomSummary =
-          result.reconstructionMode === 'gaussian-splat'
-            ? `${result.occupiedVoxels} splats`
-            : `${result.triangleCount} tris`;
-        this.log(
-          `Built mini "${result.name}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, ${geomSummary}, ${(result.sizeM[0] * 1000).toFixed(0)}x${(result.sizeM[1] * 1000).toFixed(0)}x${(heightM * 1000).toFixed(0)} mm).`,
-        );
-        this.toast(`✓ Built "${result.name}" (${(heightM * 1000).toFixed(0)} mm, ${result.elapsedMs} ms) — saved in Models!`);
+        if (existingAsset) {
+          const oldHash = existingAsset.glbHash;
+          existingAsset.heightM = heightM;
+          existingAsset.footprintWidthM = result.sizeM[0];
+          existingAsset.footprintDepthM = result.sizeM[1];
+          existingAsset.silhouette = 'custom-glb';
+          existingAsset.glbHash = hash;
+          existingAsset.reconstructionMode = reconMode;
+          if (archiveId) existingAsset.scanArchiveId = archiveId;
+          existingAsset.colorSignature = newColorSig;
+          existingAsset.templates = undefined;
+          existingAsset.updatedAt = nowMs;
 
-        // If user already closed the scanner and is in Table view, frame the finished model cleanly.
-        if (!this.scanSession && this.viewMode === 'orbit') {
-          this.renderer.focusOnPoint(boardCenterX, boardCenterY, heightM * 0.45, Math.max(0.14, heightM * 3.4));
+          for (const u of this.localState.units) {
+            if (u.assetId === existingAsset.id) {
+              u.glbHash = hash;
+              u.heightM = heightM;
+              u.footprintWidthM = result.sizeM[0];
+              u.footprintDepthM = result.sizeM[1];
+              u.colorSignature = newColorSig;
+              u.silhouette = 'custom-glb';
+              u.updatedAt = nowMs;
+            }
+          }
+          this.hasLocalBoardEdits = true;
+          this.preparingScanJobs.delete(result.jobId);
+          if (oldHash && oldHash !== hash && !this.isGlbHashReferenced(oldHash)) {
+            await deleteGlbBlob(oldHash);
+            this.knownGlbHashes.delete(oldHash);
+            this.knownGlbKinds.delete(oldHash);
+            this.renderer.unregisterGlbBlob(oldHash);
+          }
+          await this.commitLocalState();
+          this.syncUiFromState();
+          this.scheduleAutoIndex([existingAsset.id]);
+          this.log(
+            `Upgraded mini "${existingAsset.name}" -> ${reconMode} in ${result.elapsedMs}ms (${geomSummary}).`,
+          );
+          this.toast(`✓ Upgraded "${existingAsset.name}" (${geomSummary})!`);
+        } else {
+          const newAsset: UnitAssetMeta = {
+            id: `scan-${hash}`,
+            name: result.name,
+            faction: 'Camera Scan',
+            baseId: result.baseId,
+            baseRotationDeg: result.baseRotationDeg,
+            heightM,
+            footprintWidthM: result.sizeM[0],
+            footprintDepthM: result.sizeM[1],
+            colorHex: this.localState.colorHex,
+            silhouette: 'custom-glb',
+            glbHash: hash,
+            scanArchiveId: archiveId,
+            reconstructionMode: reconMode,
+            colorSignature: newColorSig,
+            updatedAt: nowMs,
+          };
+          this.hasLocalBoardEdits = true;
+          this.localState.assets.push(newAsset);
+          this.localState.units.push({
+            id: `${this.siteId}-scanned-${nowMs}`,
+            siteId: this.siteId,
+            assetId: newAsset.id,
+            label: result.name,
+            xM: boardCenterX + ((this.localState.units.length % 5) - 2) * 0.036,
+            yM: boardCenterY,
+            zM: 0,
+            yawRad: 0,
+            baseId: result.baseId,
+            baseRotationDeg: result.baseRotationDeg,
+            heightM,
+            footprintWidthM: result.sizeM[0],
+            footprintDepthM: result.sizeM[1],
+            colorHex: this.localState.colorHex,
+            silhouette: 'custom-glb',
+            glbHash: hash,
+            confidence: 1,
+            updatedAt: nowMs,
+          });
+          this.preparingScanJobs.delete(result.jobId);
+          await this.commitLocalState();
+          this.syncUiFromState();
+          this.activePlaceAssetId = newAsset.id;
+          this.scheduleAutoIndex([newAsset.id]);
+
+          this.log(
+            `Built mini "${result.name}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, ${geomSummary}, ${(result.sizeM[0] * 1000).toFixed(0)}x${(result.sizeM[1] * 1000).toFixed(0)}x${(heightM * 1000).toFixed(0)} mm).`,
+          );
+          this.toast(`✓ Built "${result.name}" (${(heightM * 1000).toFixed(0)} mm, ${result.elapsedMs} ms) — saved in Models!`);
+
+          if (!this.scanSession && this.viewMode === 'orbit') {
+            this.renderer.focusOnPoint(boardCenterX, boardCenterY, heightM * 0.45, Math.max(0.14, heightM * 3.4));
+          }
         }
       } else {
-        const placeX = result.usingCoaster ? boardCenterX : result.volume.centerXM;
-        const placeY = result.usingCoaster ? boardCenterY : result.volume.centerYM;
+        const existingTerrain =
+          upgradeTarget?.kind === 'terrain'
+            ? this.localState.terrain.find((t) => t.id === upgradeTarget.id)
+            : undefined;
+        const placeX = existingTerrain
+          ? existingTerrain.xM
+          : result.usingCoaster
+            ? boardCenterX
+            : result.volume.centerXM;
+        const placeY = existingTerrain
+          ? existingTerrain.yM
+          : result.usingCoaster
+            ? boardCenterY
+            : result.volume.centerYM;
         const shiftedPlanes: SupportPlane[] = result.supportPlanes.map((p) => ({
           ...p,
           minXM: p.minXM + placeX,
@@ -4217,43 +4435,71 @@ class ArOfWarApp {
           minYM: p.minYM + placeY,
           maxYM: p.maxYM + placeY,
         }));
-        const piece: TerrainPiece = {
-          id: `${this.siteId}-scan-terrain-${Date.now()}`,
-          siteId: this.siteId,
-          name: result.name,
-          xM: placeX,
-          yM: placeY,
-          zM: 0,
-          yawRad: 0,
-          widthM: result.sizeM[0],
-          depthM: result.sizeM[1],
-          heightM: result.sizeM[2],
-          glbHash: hash,
-          kind: 'custom-glb',
-          supportPlanes: shiftedPlanes,
-          updatedAt: Date.now(),
-        };
-        this.hasLocalBoardEdits = true;
-        this.localState.terrain.push(piece);
-        this.preparingScanJobs.delete(result.jobId);
-        await this.commitLocalState();
-        this.syncUiFromState();
-        const geomSummary =
-          result.reconstructionMode === 'gaussian-splat'
-            ? `${result.occupiedVoxels} splats`
-            : `${result.triangleCount} tris`;
-        this.log(
-          `Built terrain "${result.name}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, ${geomSummary}, ${shiftedPlanes.length} elevated floors).`,
-        );
-        this.toast(`✓ Built terrain "${result.name}" (${result.elapsedMs} ms, ${shiftedPlanes.length} elevated floors)!`);
 
-        if (!this.scanSession && this.viewMode === 'orbit') {
-          this.renderer.focusOnPoint(placeX, placeY, result.sizeM[2] * 0.45, Math.max(0.26, result.sizeM[2] * 3.2));
+        if (existingTerrain) {
+          const oldHash = existingTerrain.glbHash;
+          existingTerrain.widthM = result.sizeM[0];
+          existingTerrain.depthM = result.sizeM[1];
+          existingTerrain.heightM = result.sizeM[2];
+          existingTerrain.glbHash = hash;
+          existingTerrain.kind = 'custom-glb';
+          existingTerrain.supportPlanes = shiftedPlanes;
+          existingTerrain.reconstructionMode = reconMode;
+          if (archiveId) existingTerrain.scanArchiveId = archiveId;
+          existingTerrain.updatedAt = nowMs;
+
+          this.hasLocalBoardEdits = true;
+          this.preparingScanJobs.delete(result.jobId);
+          if (oldHash && oldHash !== hash && !this.isGlbHashReferenced(oldHash)) {
+            await deleteGlbBlob(oldHash);
+            this.knownGlbHashes.delete(oldHash);
+            this.knownGlbKinds.delete(oldHash);
+            this.renderer.unregisterGlbBlob(oldHash);
+          }
+          await this.commitLocalState();
+          this.syncUiFromState();
+          this.log(`Upgraded terrain "${existingTerrain.name}" -> ${reconMode} (${geomSummary}).`);
+          this.toast(`✓ Upgraded terrain "${existingTerrain.name}" (${geomSummary})!`);
+        } else {
+          const piece: TerrainPiece = {
+            id: `${this.siteId}-scan-terrain-${nowMs}`,
+            siteId: this.siteId,
+            name: result.name,
+            xM: placeX,
+            yM: placeY,
+            zM: 0,
+            yawRad: 0,
+            widthM: result.sizeM[0],
+            depthM: result.sizeM[1],
+            heightM: result.sizeM[2],
+            glbHash: hash,
+            scanArchiveId: archiveId,
+            reconstructionMode: reconMode,
+            kind: 'custom-glb',
+            supportPlanes: shiftedPlanes,
+            updatedAt: nowMs,
+          };
+          this.hasLocalBoardEdits = true;
+          this.localState.terrain.push(piece);
+          this.preparingScanJobs.delete(result.jobId);
+          await this.commitLocalState();
+          this.syncUiFromState();
+          this.log(
+            `Built terrain "${result.name}" in ${result.elapsedMs}ms (FOV=${result.calibratedFovDeg.toFixed(1)}°, ${geomSummary}, ${shiftedPlanes.length} elevated floors).`,
+          );
+          this.toast(`✓ Built terrain "${result.name}" (${result.elapsedMs} ms, ${shiftedPlanes.length} elevated floors)!`);
+
+          if (!this.scanSession && this.viewMode === 'orbit') {
+            this.renderer.focusOnPoint(placeX, placeY, result.sizeM[2] * 0.45, Math.max(0.26, result.sizeM[2] * 3.2));
+          }
         }
       }
     } finally {
+      this.scanJobArchiveIdById.delete(result.jobId);
+      this.scanJobUpgradeTargetById.delete(result.jobId);
       this.preparingScanJobs.delete(result.jobId);
       this.updateBuildQueueBadge();
+      void this.renderStorageBrowser();
     }
   }
 
@@ -5058,11 +5304,12 @@ class ArOfWarApp {
         const li = document.createElement('li');
         li.className = 'model-item';
         const idxBadge = a.templates?.length ? `${a.templates.length} DINOv2 views` : 'Not indexed';
-        const tagText = a.glbHash ? '3D Scan' : 'Built-in';
+        const tagText = this.getModelFormatLabel(a.glbHash, a.reconstructionMode);
+        const hasRawArchive = Boolean(a.scanArchiveId && this.knownScanArchiveIds.has(a.scanArchiveId));
 
         const head = document.createElement('div');
         head.className = 'model-item-head';
-        head.innerHTML = `<span><span class="swatch" style="background:${a.colorHex}"></span><strong>${escapeHtml(a.name)}</strong></span><span class="model-item-meta">${tagText}</span>`;
+        head.innerHTML = `<span><span class="swatch" style="background:${a.colorHex}"></span><strong>${escapeHtml(a.name)}</strong></span><span class="model-item-meta">${tagText}${hasRawArchive ? ' · Raw Saved' : ''}</span>`;
 
         const meta = document.createElement('div');
         meta.className = 'model-item-meta';
@@ -5081,12 +5328,22 @@ class ArOfWarApp {
         editBtn.textContent = 'Edit';
         editBtn.addEventListener('click', () => this.openModelViewer({ kind: 'unit', id: a.id }));
 
+        actions.append(placeBtn, editBtn);
+
+        if (hasRawArchive) {
+          const upgBtn = document.createElement('button');
+          upgBtn.className = tagText === '2DGS Splat' ? 'btn btn-secondary' : 'btn btn-ok';
+          upgBtn.textContent = tagText === '2DGS Splat' ? 'Rebuild' : 'Upgrade';
+          upgBtn.addEventListener('click', () => void this.upgradeModelFromRetainedScan('unit', a.id));
+          actions.appendChild(upgBtn);
+        }
+
         const delBtn = document.createElement('button');
         delBtn.className = 'btn btn-danger';
         delBtn.textContent = 'Delete';
         delBtn.addEventListener('click', () => void this.deleteUnitModel(a.id));
 
-        actions.append(placeBtn, editBtn, delBtn);
+        actions.appendChild(delBtn);
         li.append(head, meta, actions);
         assetList.appendChild(li);
       }
@@ -5143,10 +5400,12 @@ class ArOfWarApp {
       for (const t of this.localState.terrain) {
         const li = document.createElement('li');
         li.className = 'model-item';
+        const fmtLabel = this.getModelFormatLabel(t.glbHash, t.reconstructionMode, t.kind);
+        const hasRawArchive = Boolean(t.scanArchiveId && this.knownScanArchiveIds.has(t.scanArchiveId));
 
         const head = document.createElement('div');
         head.className = 'model-item-head';
-        head.innerHTML = `<strong>${escapeHtml(t.name)}</strong><span class="model-item-meta">${t.glbHash ? '3D Scan' : t.kind}</span>`;
+        head.innerHTML = `<strong>${escapeHtml(t.name)}</strong><span class="model-item-meta">${fmtLabel}${hasRawArchive ? ' · Raw Saved' : ''}</span>`;
 
         const meta = document.createElement('div');
         meta.className = 'model-item-meta';
@@ -5159,13 +5418,22 @@ class ArOfWarApp {
         editBtn.className = 'btn btn-secondary';
         editBtn.textContent = 'Edit';
         editBtn.addEventListener('click', () => this.openModelViewer({ kind: 'terrain', id: t.id }));
+        actions.appendChild(editBtn);
+
+        if (hasRawArchive) {
+          const upgBtn = document.createElement('button');
+          upgBtn.className = fmtLabel === '2DGS Splat' ? 'btn btn-secondary' : 'btn btn-ok';
+          upgBtn.textContent = fmtLabel === '2DGS Splat' ? 'Rebuild' : 'Upgrade';
+          upgBtn.addEventListener('click', () => void this.upgradeModelFromRetainedScan('terrain', t.id));
+          actions.appendChild(upgBtn);
+        }
 
         const delBtn = document.createElement('button');
         delBtn.className = 'btn btn-danger';
         delBtn.textContent = 'Remove';
         delBtn.addEventListener('click', () => void this.deleteTerrainModel(t.id));
 
-        actions.append(editBtn, delBtn);
+        actions.appendChild(delBtn);
         li.append(head, meta, actions);
         terrainList.appendChild(li);
       }
@@ -5328,6 +5596,443 @@ class ArOfWarApp {
     const b = el<HTMLSpanElement>('badge-tags');
     b.textContent = text;
     b.className = `pill ${cls}`;
+  }
+
+  private async upgradeModelFromRetainedScan(kind: 'unit' | 'terrain', targetId: string): Promise<void> {
+    const archiveId =
+      kind === 'unit'
+        ? this.localState.assets.find((a) => a.id === targetId)?.scanArchiveId
+        : this.localState.terrain.find((t) => t.id === targetId)?.scanArchiveId;
+    if (!archiveId) {
+      this.toast('No retained raw scan archive is linked to this model.');
+      return;
+    }
+    await this.upgradeScanArchiveById(archiveId, { kind, id: targetId });
+  }
+
+  private async upgradeScanArchiveById(
+    archiveId: string,
+    explicitTarget?: { kind: 'unit' | 'terrain'; id: string },
+  ): Promise<void> {
+    const archive = await loadScanArchive(archiveId);
+    if (!archive || archive.views.length < 3) {
+      this.toast('Retained raw scan archive not found or has fewer than 3 views.');
+      return;
+    }
+
+    let upgradeTarget = explicitTarget;
+    if (!upgradeTarget) {
+      const unitMatch = this.localState.assets.find((a) => a.scanArchiveId === archiveId);
+      if (unitMatch) upgradeTarget = { kind: 'unit', id: unitMatch.id };
+      else {
+        const terrMatch = this.localState.terrain.find((t) => t.scanArchiveId === archiveId);
+        if (terrMatch) upgradeTarget = { kind: 'terrain', id: terrMatch.id };
+      }
+    }
+
+    const jobId = `upgrade-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    this.scanJobKindById.set(jobId, archive.kind);
+    this.scanJobArchiveIdById.set(jobId, archiveId);
+    if (upgradeTarget) {
+      this.scanJobUpgradeTargetById.set(jobId, upgradeTarget);
+    }
+
+    const targetPref = el<HTMLSelectElement>('select-compute-target').value;
+    const computePeers = this.p2p.getComputePeers();
+    const peer = targetPref === 'auto' && computePeers.length > 0 ? computePeers[0] : null;
+
+    this.preparingScanJobs.set(jobId, {
+      jobId,
+      name: archive.name,
+      kind: archive.kind,
+      state: 'building',
+      viewCount: archive.views.length,
+      baseId: archive.baseId,
+      baseRotationDeg: archive.baseRotationDeg,
+      queuedAtMs: Date.now(),
+      startedAtMs: Date.now(),
+      usingMainThreadFallback: false,
+      stage: peer
+        ? `Re-uploading ${archive.views.length} raw views to ${peer.siteName} GPU...`
+        : `Decoding ${archive.views.length} retained views...`,
+    });
+    this.updateBuildQueueBadge();
+    this.renderModelLibrary();
+
+    const views: OrbitScanView[] = [];
+    for (let i = 0; i < archive.views.length; i++) {
+      const rv = archive.views[i];
+      const rgba = await decodeJpegDataUrlToRgba(rv.jpegDataUrl, rv.width, rv.height);
+      views.push({
+        azimuthDeg: rv.azimuthDeg,
+        elevationDeg: rv.elevationDeg,
+        width: rv.width,
+        height: rv.height,
+        rgba,
+        intrinsics: rv.intrinsics,
+        pose: rv.pose,
+        detectedTags: rv.detectedTags as DetectedAprilTag[] | undefined,
+      });
+    }
+
+    if (peer) {
+      void this.offloadOrbitScanToPeer({
+        jobId,
+        kind: archive.kind,
+        name: archive.name,
+        baseId: archive.baseId,
+        baseRotationDeg: archive.baseRotationDeg,
+        usingCoaster: archive.usingCoaster,
+        volume: archive.volume,
+        tagSpecs: archive.tagSpecs,
+        views,
+        payloadViews: archive.views,
+        peer,
+      });
+      this.toast(`Upgrading "${archive.name}" on ${peer.siteName} GPU...`);
+      return;
+    }
+
+    void this.enqueueLocalOrbitScanWithOptionalNeural({
+      jobId,
+      kind: archive.kind,
+      name: archive.name,
+      baseId: archive.baseId,
+      baseRotationDeg: archive.baseRotationDeg,
+      usingCoaster: archive.usingCoaster,
+      volume: archive.volume,
+      tagSpecs: archive.tagSpecs,
+      views,
+    });
+    this.toast(`Queued "${archive.name}" upgrade -> 2DGS Splat!`);
+  }
+
+  private async upgradeAllRetainedScans(): Promise<void> {
+    const summaries = await listScanArchiveSummaries();
+    if (summaries.length === 0) {
+      this.toast('No retained raw scan archives stored.');
+      return;
+    }
+    let started = 0;
+    for (const s of summaries) {
+      await this.upgradeScanArchiveById(s.archiveId);
+      started++;
+    }
+    this.toast(`Queued ${started} retained scan${started === 1 ? '' : 's'} to rebuild with the latest 2DGS scanner!`);
+  }
+
+  private async pruneOrphanedStoredBlobs(): Promise<void> {
+    const allHashes = await listGlbHashes();
+    let removed = 0;
+    for (const hash of allHashes) {
+      if (!this.isGlbHashReferenced(hash)) {
+        await deleteGlbBlob(hash);
+        this.knownGlbHashes.delete(hash);
+        this.knownGlbKinds.delete(hash);
+        this.renderer.unregisterGlbBlob(hash);
+        removed++;
+      }
+    }
+    await this.renderStorageBrowser();
+    this.toast(removed > 0 ? `Pruned ${removed} orphaned .GLB blob${removed === 1 ? '' : 's'}.` : 'No orphaned .GLB blobs found.');
+  }
+
+  private async clearAllDinov2Caches(): Promise<void> {
+    let cleared = 0;
+    for (const a of this.localState.assets) {
+      if (a.templates && a.templates.length > 0) {
+        a.templates = undefined;
+        a.updatedAt = Date.now();
+        cleared++;
+      }
+    }
+    if (cleared > 0) {
+      this.hasLocalBoardEdits = true;
+      await this.commitLocalState();
+      this.syncUiFromState();
+    }
+    await this.renderStorageBrowser();
+    this.toast(cleared > 0 ? `Cleared DINOv2 template caches on ${cleared} unit${cleared === 1 ? '' : 's'}.` : 'No DINOv2 caches stored.');
+  }
+
+  private async deleteAllRetainedScanArchives(): Promise<void> {
+    await clearAllScanArchives();
+    this.knownScanArchiveIds.clear();
+    for (const a of this.localState.assets) {
+      if (a.scanArchiveId) a.scanArchiveId = undefined;
+    }
+    for (const t of this.localState.terrain) {
+      if (t.scanArchiveId) t.scanArchiveId = undefined;
+    }
+    await this.commitLocalState();
+    this.renderModelLibrary();
+    await this.renderStorageBrowser();
+    this.toast('Deleted all retained raw scan archives (finished 3D models kept).');
+  }
+
+  private async renderStorageBrowser(): Promise<void> {
+    const summaryEl = document.getElementById('storage-summary');
+    const listEl = document.getElementById('storage-browser-list') as HTMLUListElement | null;
+    if (!summaryEl || !listEl) return;
+
+    const filter = (document.getElementById('select-storage-filter') as HTMLSelectElement | null)?.value ?? 'all';
+    const [siteEntries, blobSummaries, archiveSummaries, prefEntries] = await Promise.all([
+      listSiteStateEntries(),
+      listGlbBlobSummaries(),
+      listScanArchiveSummaries(),
+      Promise.resolve(listLocalPrefEntries()),
+    ]);
+
+    this.knownScanArchiveIds.clear();
+    for (const s of archiveSummaries) {
+      this.knownScanArchiveIds.add(s.archiveId);
+    }
+
+    const totalRoomsBytes = siteEntries.reduce((acc, s) => acc + s.byteLength, 0);
+    const totalGlbBytes = blobSummaries.reduce((acc, b) => acc + b.byteLength, 0);
+    const totalArchiveBytes = archiveSummaries.reduce((acc, a) => acc + a.byteSize, 0);
+    const totalPrefBytes = prefEntries.reduce((acc, p) => acc + p.byteLength, 0);
+    const templateBytes = estimateJsonBytes(this.localState.assets.map((a) => a.templates ?? []));
+    const totalBytes = totalRoomsBytes + totalGlbBytes + totalArchiveBytes + totalPrefBytes;
+
+    summaryEl.textContent =
+      `Total: ${formatStorageBytes(totalBytes)} · ` +
+      `Raw Scans (${archiveSummaries.length}): ${formatStorageBytes(totalArchiveBytes)} · ` +
+      `.GLBs (${blobSummaries.length}): ${formatStorageBytes(totalGlbBytes)} · ` +
+      `Rooms (${siteEntries.length}): ${formatStorageBytes(totalRoomsBytes)} · ` +
+      `DINOv2 Cache: ${formatStorageBytes(templateBytes)}`;
+
+    listEl.innerHTML = '';
+
+    const blobUsersByHash = new Map<string, string[]>();
+    const archiveUsersById = new Map<string, string[]>();
+    for (const s of siteEntries) {
+      for (const a of s.state.assets) {
+        if (a.glbHash) {
+          const arr = blobUsersByHash.get(a.glbHash) ?? [];
+          arr.push(`${a.name} (${s.roomCode})`);
+          blobUsersByHash.set(a.glbHash, arr);
+        }
+        if (a.scanArchiveId) {
+          const arr = archiveUsersById.get(a.scanArchiveId) ?? [];
+          arr.push(`${a.name} (${s.roomCode})`);
+          archiveUsersById.set(a.scanArchiveId, arr);
+        }
+      }
+      for (const t of s.state.terrain) {
+        if (t.glbHash) {
+          const arr = blobUsersByHash.get(t.glbHash) ?? [];
+          arr.push(`${t.name} [terrain] (${s.roomCode})`);
+          blobUsersByHash.set(t.glbHash, arr);
+        }
+        if (t.scanArchiveId) {
+          const arr = archiveUsersById.get(t.scanArchiveId) ?? [];
+          arr.push(`${t.name} [terrain] (${s.roomCode})`);
+          archiveUsersById.set(t.scanArchiveId, arr);
+        }
+      }
+    }
+
+    if (filter === 'all' || filter === 'archives') {
+      for (const arch of archiveSummaries) {
+        const li = document.createElement('li');
+        li.className = 'model-item';
+        const usedBy = archiveUsersById.get(arch.archiveId);
+        const dateStr = new Date(arch.capturedAtMs).toLocaleString([], {
+          month: 'short',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+        });
+
+        const head = document.createElement('div');
+        head.className = 'model-item-head';
+        head.innerHTML = `<strong>${escapeHtml(arch.name)}</strong><span class="pill pill-accent">Raw Scan · ${formatStorageBytes(arch.byteSize)}</span>`;
+
+        const meta = document.createElement('div');
+        meta.className = 'model-item-meta';
+        meta.textContent =
+          `${arch.kind.toUpperCase()} · ${arch.viewCount} views (${arch.resolutionLabel}) · ${dateStr} · ` +
+          (usedBy ? `Linked: ${usedBy.join(', ')}` : 'Unlinked (can still restore/upgrade)');
+
+        const actions = document.createElement('div');
+        actions.className = 'model-item-actions';
+
+        const upgBtn = document.createElement('button');
+        upgBtn.className = 'btn btn-ok';
+        upgBtn.textContent = usedBy ? 'Upgrade -> Splat' : 'Build -> Splat';
+        upgBtn.addEventListener('click', () => void this.upgradeScanArchiveById(arch.archiveId));
+
+        const expBtn = document.createElement('button');
+        expBtn.className = 'btn btn-secondary';
+        expBtn.textContent = 'Export JSON';
+        expBtn.addEventListener('click', () => {
+          void (async () => {
+            const full = await loadScanArchive(arch.archiveId);
+            if (!full) return;
+            const blob = new Blob([JSON.stringify(full)], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `${arch.name.toLowerCase().replace(/[^a-z0-9-_]+/g, '-')}-raw-scan.json`;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 5000);
+          })();
+        });
+
+        const delBtn = document.createElement('button');
+        delBtn.className = 'btn btn-danger';
+        delBtn.textContent = 'Delete';
+        delBtn.addEventListener('click', () => {
+          void (async () => {
+            await deleteScanArchive(arch.archiveId);
+            this.knownScanArchiveIds.delete(arch.archiveId);
+            for (const a of this.localState.assets) {
+              if (a.scanArchiveId === arch.archiveId) a.scanArchiveId = undefined;
+            }
+            for (const t of this.localState.terrain) {
+              if (t.scanArchiveId === arch.archiveId) t.scanArchiveId = undefined;
+            }
+            await this.commitLocalState();
+            this.renderModelLibrary();
+            await this.renderStorageBrowser();
+            this.toast(`Deleted raw scan archive "${arch.name}".`);
+          })();
+        });
+
+        actions.append(upgBtn, expBtn, delBtn);
+        li.append(head, meta, actions);
+        listEl.appendChild(li);
+      }
+    }
+
+    if (filter === 'all' || filter === 'blobs') {
+      for (const blob of blobSummaries) {
+        this.knownGlbKinds.set(blob.hash, blob.kind);
+        const li = document.createElement('li');
+        li.className = 'model-item';
+        const usedBy = blobUsersByHash.get(blob.hash);
+        const kindLabel = blob.kind === 'gaussian-splat' ? '2DGS Splat' : blob.kind === 'mesh' ? 'Triangle Mesh' : 'GLB';
+
+        const head = document.createElement('div');
+        head.className = 'model-item-head';
+        head.innerHTML = `<strong>.GLB ${escapeHtml(blob.hash.slice(0, 12))}</strong><span class="pill ${blob.kind === 'gaussian-splat' ? 'pill-ok' : 'pill-muted'}">${kindLabel} · ${formatStorageBytes(blob.byteLength)}</span>`;
+
+        const meta = document.createElement('div');
+        meta.className = 'model-item-meta';
+        meta.textContent = usedBy ? `Used by: ${usedBy.join(', ')}` : 'Orphaned .GLB (not referenced by any saved room)';
+
+        const actions = document.createElement('div');
+        actions.className = 'model-item-actions';
+
+        const dlBtn = document.createElement('button');
+        dlBtn.className = 'btn btn-secondary';
+        dlBtn.textContent = 'Download .GLB';
+        dlBtn.addEventListener('click', () => void this.downloadGlbByHash(blob.hash, usedBy?.[0] ?? blob.hash));
+
+        const delBtn = document.createElement('button');
+        delBtn.className = 'btn btn-danger';
+        delBtn.textContent = 'Delete';
+        delBtn.addEventListener('click', () => {
+          void (async () => {
+            await deleteGlbBlob(blob.hash);
+            this.knownGlbHashes.delete(blob.hash);
+            this.knownGlbKinds.delete(blob.hash);
+            this.renderer.unregisterGlbBlob(blob.hash);
+            await this.renderStorageBrowser();
+            this.toast(`Deleted .GLB blob ${blob.hash.slice(0, 10)}.`);
+          })();
+        });
+
+        actions.append(dlBtn, delBtn);
+        li.append(head, meta, actions);
+        listEl.appendChild(li);
+      }
+    }
+
+    if (filter === 'all' || filter === 'rooms') {
+      const currentRoom = el<HTMLInputElement>('input-room-code').value.trim() || 'sector-40k';
+      for (const room of siteEntries) {
+        const li = document.createElement('li');
+        li.className = 'model-item';
+        const isCurrent = room.roomCode === currentRoom;
+        const tmplBytes = estimateJsonBytes(room.state.assets.map((a) => a.templates ?? []));
+
+        const head = document.createElement('div');
+        head.className = 'model-item-head';
+        head.innerHTML = `<strong>Room: ${escapeHtml(room.roomCode)}${isCurrent ? ' (Active)' : ''}</strong><span class="pill pill-muted">${formatStorageBytes(room.byteLength)}</span>`;
+
+        const meta = document.createElement('div');
+        meta.className = 'model-item-meta';
+        meta.textContent =
+          `${room.state.assets.length} models · ${room.state.units.length} placed · ` +
+          `${room.state.terrain.length} terrain · DINOv2 cache ${formatStorageBytes(tmplBytes)}`;
+
+        const actions = document.createElement('div');
+        actions.className = 'model-item-actions';
+
+        const expBtn = document.createElement('button');
+        expBtn.className = 'btn btn-secondary';
+        expBtn.textContent = 'Export Room';
+        expBtn.addEventListener('click', () => {
+          const blob = new Blob([JSON.stringify(room.state, null, 2)], { type: 'application/json' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `ar-of-war-room-${room.roomCode}.json`;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 5000);
+        });
+        actions.appendChild(expBtn);
+
+        if (!isCurrent) {
+          const delBtn = document.createElement('button');
+          delBtn.className = 'btn btn-danger';
+          delBtn.textContent = 'Delete Room';
+          delBtn.addEventListener('click', () => {
+            void (async () => {
+              await deleteKvEntry(room.key);
+              await this.renderStorageBrowser();
+              this.toast(`Deleted saved room "${room.roomCode}".`);
+            })();
+          });
+          actions.appendChild(delBtn);
+        }
+
+        li.append(head, meta, actions);
+        listEl.appendChild(li);
+      }
+    }
+
+    if (filter === 'all' || filter === 'prefs') {
+      for (const pref of prefEntries) {
+        const li = document.createElement('li');
+        li.className = 'model-item';
+        const head = document.createElement('div');
+        head.className = 'model-item-head';
+        head.innerHTML = `<strong>${escapeHtml(pref.key)}</strong><span class="pill pill-muted">${formatStorageBytes(pref.byteLength)}</span>`;
+        const meta = document.createElement('div');
+        meta.className = 'model-item-meta';
+        meta.textContent = pref.preview || '(empty)';
+        const actions = document.createElement('div');
+        actions.className = 'model-item-actions';
+        const delBtn = document.createElement('button');
+        delBtn.className = 'btn btn-danger';
+        delBtn.textContent = 'Clear';
+        delBtn.addEventListener('click', () => {
+          deleteLocalPrefKey(pref.key);
+          void this.renderStorageBrowser();
+          this.toast(`Cleared "${pref.key}".`);
+        });
+        actions.appendChild(delBtn);
+        li.append(head, meta, actions);
+        listEl.appendChild(li);
+      }
+    }
+
+    if (listEl.children.length === 0) {
+      listEl.innerHTML = '<li class="model-item"><span class="model-item-meta">No stored items in this category yet.</span></li>';
+    }
   }
 
   private toast(msg: string, durationMs = 3600): void {

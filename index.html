@@ -222,6 +222,7 @@
 
           <button id="btn-viewer-save" class="btn btn-primary">Save Changes</button>
           <div class="row">
+            <button id="btn-viewer-upgrade-scan" class="btn btn-ok hidden">Upgrade from Raw Scan</button>
             <button id="btn-viewer-download" class="btn btn-secondary hidden">Download .GLB</button>
             <button id="btn-viewer-delete" class="btn btn-danger">Delete</button>
           </div>
@@ -436,6 +437,9 @@
             <div class="card">
               <h3>Unit Model Library (<span id="asset-count">0</span>)</h3>
               <p id="index-inline-status" class="hint">Models auto-index in the background. Tap Place to deploy on the board, or Edit to adjust name and base.</p>
+              <div class="row" style="margin-bottom:6px;">
+                <button id="btn-open-storage-browser" class="btn btn-secondary" type="button">Manage Retained Scans &amp; Site Data</button>
+              </div>
               <ul id="asset-library-list" class="model-list"></ul>
             </div>
 
@@ -491,7 +495,38 @@
                 <input id="chk-use-neural-scan" type="checkbox" checked />
                 <span>Use WebGPU neural matting &amp; depth for 3D scans (auto-fallback offline)</span>
               </label>
+              <label class="checkbox-row">
+                <input id="chk-retain-scan-data" type="checkbox" checked />
+                <span>Retain raw scan views with models so they can be upgraded without rescanning</span>
+              </label>
               <button id="btn-preload-dinov2" class="btn btn-primary">Preload DINOv2-ViT-S</button>
+            </div>
+
+            <div id="storage-browser-card" class="card">
+              <h3>Site Data &amp; Retained Storage</h3>
+              <p id="storage-summary" class="hint">Inspecting IndexedDB &amp; browser storage...</p>
+              <label class="field">
+                <span>Filter Stored Items</span>
+                <select id="select-storage-filter">
+                  <option value="all">All Stored Site Data</option>
+                  <option value="archives">Retained Raw Scans</option>
+                  <option value="blobs">3D Model .GLB Blobs</option>
+                  <option value="rooms">Saved Room States</option>
+                  <option value="prefs">Local Preferences</option>
+                </select>
+              </label>
+              <div class="row">
+                <button id="btn-storage-refresh" class="btn btn-secondary" type="button">Refresh</button>
+                <button id="btn-storage-upgrade-all" class="btn btn-primary" type="button">Upgrade Retained Scans</button>
+              </div>
+              <div class="row">
+                <button id="btn-storage-prune-blobs" class="btn btn-secondary" type="button">Prune Orphan .GLBs</button>
+                <button id="btn-storage-clear-templates" class="btn btn-secondary" type="button">Clear DINOv2 Cache</button>
+              </div>
+              <div class="row">
+                <button id="btn-storage-clear-archives" class="btn btn-danger" type="button">Delete All Raw Scans</button>
+              </div>
+              <ul id="storage-browser-list" class="model-list storage-list"></ul>
             </div>
 
             <div class="card">

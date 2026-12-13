@@ -489,13 +489,23 @@ export class ArTabletopRenderer {
       this.scene.background = null;
       this.renderer.setClearColor(0x000000, 0);
       this.matGroup.visible = false;
-      this.guideGroup.visible = true;
+      this.guideGroup.visible = !this.scanningIsolateActive;
     } else {
       this.scene.background = new THREE.Color(0x0d1117);
       this.renderer.setClearColor(0x0d1117, 1);
       this.matGroup.visible = true;
-      this.guideGroup.visible = true;
+      this.guideGroup.visible = !this.scanningIsolateActive;
     }
+    this.applyScanningIsolationVisibility();
+  }
+
+  private applyScanningIsolationVisibility(): void {
+    const showTable = !this.scanningIsolateActive;
+    this.unitsGroup.visible = showTable;
+    this.terrainGroup.visible = showTable;
+    this.selectionGroup.visible = showTable;
+    this.syncFocusGroup.visible = showTable;
+    this.guideGroup.visible = showTable;
   }
 
   async registerGlbBlob(hash: string, buffer: ArrayBuffer, targetHeightM?: number): Promise<void> {
@@ -719,10 +729,12 @@ export class ArTabletopRenderer {
   }
 
   private scanGuideKey = '';
+  private scanningIsolateActive = false;
 
   /**
    * Renders a live 3D translucent cylinder cage plus 2 elevation capture rings (lower green ring
    * & upper blue ring) showing incomplete camera angles brightly in AR space.
+   * Isolates the scanning zone so placed units, terrain, and board guides stay hidden while scanning.
    */
   setScanVolumeGuide(
     volume: ScanVolume | null,
@@ -731,6 +743,11 @@ export class ArTabletopRenderer {
     currentSector = -1,
     phase: 'ready' | 'capturing' | 'awaiting-swap' = 'ready',
   ): void {
+    const nextIsolate = volume !== null;
+    if (this.scanningIsolateActive !== nextIsolate) {
+      this.scanningIsolateActive = nextIsolate;
+      this.applyScanningIsolationVisibility();
+    }
     if (!volume) {
       if (this.scanGuideGroup.children.length > 0) {
         clearGroup(this.scanGuideGroup);

@@ -1233,3 +1233,15 @@ textarea {
     left: 100%;
   }
 }
+
+.storage-list {
+  max-height: 310px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.pill-accent {
+  color: #bae6fd;
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(12, 74, 110, 0.55);
+}

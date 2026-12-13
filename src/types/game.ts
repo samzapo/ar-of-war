@@ -278,6 +278,10 @@ export interface TerrainPiece {
   heightM: number;
   /** Optional custom imported .glb asset hash (transferred P2P via binary chunks). */
   glbHash?: string;
+  /** Retained raw scan archive ID in IndexedDB so the terrain can be upgraded when scanner improves. */
+  scanArchiveId?: string;
+  /** Reconstruction pipeline used to build the current GLB asset. */
+  reconstructionMode?: 'gaussian-splat' | 'tsdf' | 'photometric-vh' | 'visual-hull';
   /** Procedural template when no custom .glb is attached. */
   kind: 'ruin-2story' | 'ruin-1story' | 'crater' | 'crate-stack' | 'custom-glb';
   /** Walkable horizontal support surfaces in board frame. */
@@ -325,6 +329,10 @@ export interface UnitAssetMeta {
   /** Procedural silhouette style if no custom .glb scan is provided. */
   silhouette: 'marine' | 'terminator' | 'dreadnought' | 'tank' | 'monster' | 'custom-glb';
   glbHash?: string;
+  /** Retained raw scan archive ID in IndexedDB so the unit can be re-processed when scanner upgrades. */
+  scanArchiveId?: string;
+  /** Reconstruction pipeline used to build the current GLB asset. */
+  reconstructionMode?: 'gaussian-splat' | 'tsdf' | 'photometric-vh' | 'visual-hull';
   /** Lightweight color palette extracted from GLB/model for fast visual disambiguation. */
   colorSignature?: ColorSignature;
   /** Optional precomputed DINOv2-ViT-S multi-view embeddings for local/desktop pose matching. */
@@ -550,6 +558,33 @@ export interface RemoteScanResult {
   occupiedVoxels: number;
   calibratedFovDeg: number;
   elapsedMs: number;
+  reconstructionMode?: 'gaussian-splat' | 'tsdf' | 'photometric-vh' | 'visual-hull';
+}
+
+export interface RetainedScanViewRecord {
+  azimuthDeg: number;
+  elevationDeg: number;
+  width: number;
+  height: number;
+  jpegDataUrl: string;
+  intrinsics: CameraIntrinsics;
+  pose: BoardCameraPose;
+  detectedTags?: RemoteScanViewPayload['detectedTags'];
+}
+
+export interface RetainedScanArchive {
+  archiveId: string;
+  kind: 'mini' | 'terrain';
+  name: string;
+  baseId: string;
+  baseRotationDeg: number;
+  usingCoaster: boolean;
+  volume: RemoteScanRequest['volume'];
+  tagSpecs: BoardTagSpec[];
+  views: RetainedScanViewRecord[];
+  capturedAtMs: number;
+  byteSize: number;
+  calibratedFovDeg?: number;
   reconstructionMode?: 'gaussian-splat' | 'tsdf' | 'photometric-vh' | 'visual-hull';
 }
 

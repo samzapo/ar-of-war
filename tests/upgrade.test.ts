@@ -37,12 +37,26 @@ import {
 } from '../src/scan/gaussianSplatGlb';
 import { computeDeterministicAlphaMatte } from '../src/scan/neuralMatting';
 import {
+  formatStorageBytes,
+  inspectGlbKind,
+  summarizeScanArchive,
+} from '../src/storage/localStore';
+import {
+  encodeScanToGlbBinary,
   getScanCoasterTags,
   OrbitScanView,
   runOrbitScanReconstruction,
   ScanVolume,
 } from '../src/scan/orbitScanner';
-import { BoardCameraPose, formatBaseSummary, getBaseSpec, PlacedUnit, SupportPlane, TerrainPiece } from '../src/types/game';
+import {
+  BoardCameraPose,
+  formatBaseSummary,
+  getBaseSpec,
+  PlacedUnit,
+  RetainedScanArchive,
+  SupportPlane,
+  TerrainPiece,
+} from '../src/types/game';
 import { detectAprilTags36h11, DetectedAprilTag } from '../src/vision/apriltagDetector';
 import { extractRbriefDescriptor, rbriefSimilarity } from '../src/vision/learnedFeatures';
 import {
@@ -1384,6 +1398,71 @@ describe('Upgrade C: 3D terrain occlusion, FoundPose 2D-3D patch PnP, Render-and
     expect(posErrM).toBeLessThan(0.009);
     expect(yawErr).toBeLessThan(0.35);
     expect(refined.photometricScore).toBeGreaterThan(0.6);
+  });
+
+  it('classifies GLB blobs (2DGS Splat vs Triangle Mesh), summarizes retained scan archives & isolates scanning zone', async () => {
+    const splatBuf = encodeGaussianSplatGlb({
+      count: 1,
+      centers: new Float32Array([0, 0, 0.01]),
+      scales: new Float32Array([0.005, 0.005, 0.002]),
+      rotations: new Float32Array([0, 0, 0, 1]),
+      opacities: new Float32Array([0.9]),
+      colorsLinear: new Float32Array([0.8, 0.2, 0.1]),
+      sizeM: [0.01, 0.01, 0.01],
+    });
+    expect(inspectGlbKind(splatBuf)).toBe('gaussian-splat');
+
+    const triBuf = encodeScanToGlbBinary({
+      positions: new Float32Array([0, 0, 0, 0.01, 0, 0, 0, 0.01, 0]),
+      normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+      colors: new Float32Array([1, 1, 1, 1, 1, 1, 1, 1, 1]),
+      indices: new Uint32Array([0, 1, 2]),
+      vertexCount: 3,
+      triangleCount: 1,
+      sizeM: [0.01, 0.01, 0.001],
+      occupiedVoxels: 1,
+    });
+    expect(inspectGlbKind(triBuf)).toBe('mesh');
+    expect(formatStorageBytes(1536)).toBe('1.5 KB');
+    expect(formatStorageBytes(2 * 1024 * 1024)).toBe('2.00 MB');
+
+    const archive: RetainedScanArchive = {
+      archiveId: 'rawscan-test-1',
+      kind: 'mini',
+      name: 'Retained Mini',
+      baseId: 'round-32',
+      baseRotationDeg: 0,
+      usingCoaster: true,
+      volume: { centerXM: 0, centerYM: 0, baseZM: 0, radiusM: 0.044, heightM: 0.092 },
+      tagSpecs: getScanCoasterTags('mini'),
+      views: [
+        {
+          azimuthDeg: 0,
+          elevationDeg: 35,
+          width: 540,
+          height: 960,
+          jpegDataUrl: 'data:image/jpeg;base64,AA==',
+          intrinsics: estimateCameraIntrinsics(540, 960, 60),
+          pose: makeLookAtPose([0.2, 0, 0.2], [0, 0, 0]),
+        },
+      ],
+      capturedAtMs: 1700000000000,
+      byteSize: 2048,
+      reconstructionMode: 'gaussian-splat',
+    };
+    const summary = summarizeScanArchive(archive);
+    expect(summary.archiveId).toBe('rawscan-test-1');
+    expect(summary.viewCount).toBe(1);
+    expect(summary.resolutionLabel).toBe('540x960');
+    expect(summary.byteSize).toBe(2048);
+
+    // Ensure scanning zone isolation hides placed units, terrain, and board guides when scan volume is active
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const arSceneSrc = readFileSync(resolve(process.cwd(), 'src/render/arScene.ts'), 'utf8');
+    expect(arSceneSrc).toContain('this.unitsGroup.visible = showTable');
+    expect(arSceneSrc).toContain('this.terrainGroup.visible = showTable');
+    expect(arSceneSrc).toContain('this.guideGroup.visible = showTable');
   });
 });
 

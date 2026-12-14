@@ -231,13 +231,22 @@ export function autoCalibrateViewsFromTags(
   resolvedTagSpecs: BoardTagSpec[];
   calibratedDistortion?: { k1: number; k2: number };
 } {
-  const multiTagViews = views.filter((v) => (v.detectedTags?.length ?? 0) >= 2);
+  const getCleanTags = (v: OrbitScanView) => {
+    const dets = v.detectedTags ?? [];
+    const h0 = dets.filter((t) => t.hamming === 0);
+    return h0.length >= 2 ? h0 : dets;
+  };
+  const multiTagViews = views.filter((v) => getCleanTags(v).length >= 2);
   if (multiTagViews.length < 2) {
     return { views, calibratedFovDeg: fallbackFovDeg, resolvedTagSpecs: tagSpecs };
   }
 
-  const seedK1 = views.find((v) => Number.isFinite(v.intrinsics.k1))?.intrinsics.k1 ?? 0;
-  const seedK2 = views.find((v) => Number.isFinite(v.intrinsics.k2))?.intrinsics.k2 ?? 0;
+  const rawSeedK1 = views.find((v) => Number.isFinite(v.intrinsics.k1))?.intrinsics.k1 ?? 0;
+  const rawSeedK2 = views.find((v) => Number.isFinite(v.intrinsics.k2))?.intrinsics.k2 ?? 0;
+  // Discard runaway single-frame k2 seeds (e.g. -0.5 overfit to planar tag ring) and re-solve cleanly from pinhole.
+  const seedValid = Math.abs(rawSeedK1) <= 0.28 && Math.abs(rawSeedK2) <= 0.22;
+  const seedK1 = seedValid ? rawSeedK1 : 0;
+  const seedK2 = seedValid ? rawSeedK2 : 0;
 
   const makeK = (w: number, h: number, fovDeg: number, k1 = seedK1, k2 = seedK2): ScanCameraIntrinsics => {
     const base = estimateCameraIntrinsics(w, h, fovDeg);
@@ -253,7 +262,7 @@ export function autoCalibrateViewsFromTags(
       let count = 0;
       for (const v of multiTagViews) {
         const K = makeK(v.width, v.height, fovDeg, k1, k2);
-        const pose = solveBoardPoseFromTags(v.detectedTags!, specs, K, v.pose.timestampMs, v.pose);
+        const pose = solveBoardPoseFromTags(getCleanTags(v), specs, K, v.pose.timestampMs, v.pose);
         if (pose && Number.isFinite(pose.reprojErrorPx)) {
           // Cap outlier contribution cleanly so 1 blurry view cannot pull focal length calibration.
           errSum += Math.min(6.0, pose.reprojErrorPx);
@@ -363,15 +372,16 @@ export function autoCalibrateViewsFromTags(
   }
 
   const refinedViews = views.map((v) => {
-    const k1 = best.bestK1 !== 0 ? best.bestK1 : v.intrinsics.k1;
-    const k2 = best.bestK2 !== 0 ? best.bestK2 : v.intrinsics.k2;
+    const k1 = best.bestK1 !== 0 ? best.bestK1 : undefined;
+    const k2 = best.bestK2 !== 0 ? best.bestK2 : undefined;
     const baseK = estimateCameraIntrinsics(v.width, v.height, best.bestFov);
     const K: ScanCameraIntrinsics =
       k1 !== undefined || k2 !== undefined
         ? { ...baseK, ...(k1 !== undefined ? { k1 } : {}), ...(k2 !== undefined ? { k2 } : {}) }
         : baseK;
-    if (v.detectedTags && v.detectedTags.length >= 1) {
-      const solved = solveBoardPoseFromTags(v.detectedTags, best.specs, K, v.pose.timestampMs, v.pose);
+    const cleanTags = getCleanTags(v);
+    if (cleanTags.length >= 1) {
+      const solved = solveBoardPoseFromTags(cleanTags, best.specs, K, v.pose.timestampMs, v.pose);
       if (solved && solved.reprojErrorPx < 5.0) {
         return { ...v, intrinsics: K, pose: solved };
       }
@@ -1088,7 +1098,8 @@ function estimateTurntableCameraBackground(
     );
   });
 
-  // Cluster views by elevation angle (<= 12 deg) so multi-ring turntable scans match per ring.
+  // Cluster views by both elevation angle (<= 8 deg) AND camera distance (<= 11%) so multi-ring
+  // or distance-shifted turntable captures never mix zoomed backgrounds into one misaligned median.
   const bands: number[][] = [];
   const assigned = new Uint8Array(views.length);
   for (let i = 0; i < views.length; i++) {
@@ -1097,12 +1108,15 @@ function estimateTurntableCameraBackground(
     assigned[i] = 1;
     for (let j = i + 1; j < views.length; j++) {
       if (assigned[j]) continue;
-      if (Math.abs(views[j].elevationDeg - views[i].elevationDeg) <= 12) {
+      if (
+        Math.abs(views[j].elevationDeg - views[i].elevationDeg) <= 8 &&
+        Math.abs(camDists[j] - camDists[i]) / Math.max(0.05, camDists[i]) <= 0.11
+      ) {
         band.push(j);
         assigned[j] = 1;
       }
     }
-    if (band.length >= 4) bands.push(band);
+    if (band.length >= 3) bands.push(band);
   }
   if (bands.length === 0) {
     bands.push(views.map((_, i) => i));
@@ -1116,7 +1130,7 @@ function estimateTurntableCameraBackground(
   let matchedViews = 0;
 
   for (const band of bands) {
-    if (band.length < 4) continue;
+    if (band.length < 3) continue;
     const bandDists = band.map((k) => camDists[k]).sort((a, b) => a - b);
     const medDist = bandDists[bandDists.length >> 1];
 
@@ -1196,12 +1210,12 @@ function estimateTurntableCameraBackground(
 
       shifts.set(k, [bestDx, bestDy]);
       const distOk = Math.abs(camDists[k] - medDist) <= Math.max(0.03, medDist * 0.22);
-      if (bestSad < 13.5 && distOk) {
+      if (bestSad < 18.5 && distOk) {
         ttIndices.push(k);
       }
     }
 
-    if (ttIndices.length < Math.max(4, Math.ceil(band.length * 0.5))) continue;
+    if (ttIndices.length < Math.max(3, Math.ceil(band.length * 0.5))) continue;
 
     const nTt = ttIndices.length;
     const totalPx = refW * refH;

@@ -1187,6 +1187,15 @@ describe('Upgrade C: 3D terrain occlusion, FoundPose 2D-3D patch PnP, Render-and
       }
     }
 
+    const sh1 = new Float32Array(count * 9);
+    const sh2 = new Float32Array(count * 15);
+    for (let i = 0; i < count; i++) {
+      sh1[i * 9] = 0.08;
+      sh1[i * 9 + 4] = -0.05;
+      sh2[i * 15 + 2] = 0.04;
+      sh2[i * 15 + 14] = -0.03;
+    }
+
     const splatModel: GaussianSplatModelData = {
       count,
       centers,
@@ -1194,6 +1203,8 @@ describe('Upgrade C: 3D terrain occlusion, FoundPose 2D-3D patch PnP, Render-and
       rotations,
       opacities,
       colorsLinear,
+      sh1,
+      sh2,
       sizeM: [0.062, 0.062, 0.04],
     };
 
@@ -1204,6 +1215,17 @@ describe('Upgrade C: 3D terrain occlusion, FoundPose 2D-3D patch PnP, Render-and
     const glbBuf = encodeGaussianSplatGlb(splatModel, 'ruin-splat');
     const parsed = await parseGlbToBoardObject(glbBuf);
     expect(hasGaussianSplatChild(parsed.object)).toBe(true);
+    let loadedSh1 = false;
+    let loadedSh2 = false;
+    parsed.object.traverse((obj) => {
+      const g = obj as unknown as { isGaussianSplat?: boolean; splatGeometry?: THREE.BufferGeometry };
+      if (g.isGaussianSplat && g.splatGeometry) {
+        loadedSh1 = Boolean(g.splatGeometry.getAttribute('sphericalHarmonics1'));
+        loadedSh2 = Boolean(g.splatGeometry.getAttribute('sphericalHarmonics2'));
+      }
+    });
+    expect(loadedSh1).toBe(true);
+    expect(loadedSh2).toBe(true);
     expect(parsed.sizeM[0]).toBeGreaterThan(0.045);
     expect(parsed.sizeM[2]).toBeGreaterThan(0.032);
     expect(parsed.supportPlanes.length).toBeGreaterThanOrEqual(1);
@@ -1216,6 +1238,14 @@ describe('Upgrade C: 3D terrain occlusion, FoundPose 2D-3D patch PnP, Render-and
     expect(hasGaussianSplatChild(solidClone)).toBe(true);
     const ghostClone = cloneBoardObjectHierarchy(parsed.object, 'ghost', new THREE.MeshBasicMaterial());
     expect(hasGaussianSplatChild(ghostClone)).toBe(true);
+    let ghostHasSh2 = false;
+    ghostClone.traverse((obj) => {
+      const g = obj as unknown as { isGaussianSplat?: boolean; splatGeometry?: THREE.BufferGeometry };
+      if (g.isGaussianSplat && g.splatGeometry?.getAttribute('sphericalHarmonics2')) {
+        ghostHasSh2 = true;
+      }
+    });
+    expect(ghostHasSh2).toBe(true);
     const occludeClone = cloneBoardObjectHierarchy(
       parsed.object,
       'occlude',
@@ -1331,7 +1361,16 @@ describe('Upgrade C: 3D terrain occlusion, FoundPose 2D-3D patch PnP, Render-and
       views.push({ azimuthDeg: azDeg, elevationDeg: 32, width: W, height: H, rgba, mask, depthMap, intrinsics: K, pose });
     }
 
-    // 1. Scan directly to KHR_gaussian_splatting .glb
+    // 1. Scan directly to KHR_gaussian_splatting .glb (verify differentiable optimization reduces photometric error)
+    const resUnopt = await runOrbitScanReconstruction(views, volume, 'mini', 'crimson-knight-unopt', {
+      outputFormat: 'gaussian-splat',
+      tagSpecs: coasterTags,
+      adaptiveResolution: false,
+      gridXY: 40,
+      gridZ: 48,
+      maxSplats: 2600,
+      optimizeEpochs: 0,
+    });
     const res = await runOrbitScanReconstruction(views, volume, 'mini', 'crimson-knight-splat', {
       outputFormat: 'gaussian-splat',
       tagSpecs: coasterTags,
@@ -1339,7 +1378,7 @@ describe('Upgrade C: 3D terrain occlusion, FoundPose 2D-3D patch PnP, Render-and
       gridXY: 40,
       gridZ: 48,
       maxSplats: 2600,
-      optimizeEpochs: 4,
+      optimizeEpochs: 8,
     });
 
     expect(res.reconstructionMode).toBe('gaussian-splat');
@@ -1347,11 +1386,40 @@ describe('Upgrade C: 3D terrain occlusion, FoundPose 2D-3D patch PnP, Render-and
     expect(res.splatData!.count).toBeGreaterThan(250);
     expect(res.meshData.sizeM[2]).toBeGreaterThan(0.042);
 
-    // 2. Parse GLB and verify GaussianSplat buffers extract cleanly
+    // 2. Parse GLB and verify GaussianSplat buffers extract cleanly & optimizeEpochs lowers photometric error
+    const parsedUnopt = await parseGlbToBoardObject(resUnopt.glbBuffer);
+    const splatUnoptBuf = extractGaussianSplatBuffersFromObject(parsedUnopt.object);
+    expect(splatUnoptBuf).not.toBeNull();
     const parsed = await parseGlbToBoardObject(res.glbBuffer);
     const splatBuf = extractGaussianSplatBuffersFromObject(parsed.object);
     expect(splatBuf).not.toBeNull();
     expect(splatBuf!.count).toBe(res.splatData!.count);
+
+    const meanViewL1 = (buf: NonNullable<typeof splatBuf>) => {
+      let sum = 0;
+      let cnt = 0;
+      for (const vi of [0, 3, 6, 9]) {
+        const v = views[vi];
+        const ren = rasterizeGaussianSplatBuffers(buf, {
+          width: W,
+          height: H,
+          pose: v.pose,
+          intrinsics: v.intrinsics,
+          backgroundRgba: [24, 28, 34, 255],
+          outputSrgb: true,
+        });
+        for (let p = 0; p < W * H; p++) {
+          const p4 = p * 4;
+          sum +=
+            Math.abs(ren.rgba[p4] - v.rgba[p4]) +
+            Math.abs(ren.rgba[p4 + 1] - v.rgba[p4 + 1]) +
+            Math.abs(ren.rgba[p4 + 2] - v.rgba[p4 + 2]);
+          cnt += 3;
+        }
+      }
+      return sum / Math.max(1, cnt);
+    };
+    expect(meanViewL1(splatBuf!)).toBeLessThan(meanViewL1(splatUnoptBuf!) * 0.85);
 
     // 3. Place the scanned splat model at ground-truth pose and recover (x, y, yaw) via iComMa refinement
     const trueX = 0.085;

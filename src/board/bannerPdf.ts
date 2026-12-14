@@ -1,6 +1,7 @@
 import { BoardPreset, INCH_TO_M, MM_TO_M } from '../types/game';
 import { getScanCoasterTags, ScanCoasterVariant } from '../scan/orbitScanner';
 import { getTag36h11Bits, TAG36H11_BLACK_CELLS, TAG36H11_TOTAL_CELLS } from './apriltag36h11';
+import { getCoasterBaseGuides } from './coasterBaseGuides';
 
 const PT_PER_IN = 72;
 const PT_PER_M = PT_PER_IN / INCH_TO_M;
@@ -14,13 +15,122 @@ function pdfEsc(s: string): string {
   return s.replaceAll('\\', '\\\\').replaceAll('(', '\\(').replaceAll(')', '\\)');
 }
 
+function drawPdfEllipse(ops: string[], cx: number, cy: number, rx: number, ry: number): void {
+  const kx = 0.55228475 * rx;
+  const ky = 0.55228475 * ry;
+  ops.push(`${fmt(cx + rx)} ${fmt(cy)} m`);
+  ops.push(`${fmt(cx + rx)} ${fmt(cy + ky)} ${fmt(cx + kx)} ${fmt(cy + ry)} ${fmt(cx)} ${fmt(cy + ry)} c`);
+  ops.push(`${fmt(cx - kx)} ${fmt(cy + ry)} ${fmt(cx - rx)} ${fmt(cy + ky)} ${fmt(cx - rx)} ${fmt(cy)} c`);
+  ops.push(`${fmt(cx - rx)} ${fmt(cy - ky)} ${fmt(cx - kx)} ${fmt(cy - ry)} ${fmt(cx)} ${fmt(cy - ry)} c`);
+  ops.push(`${fmt(cx + kx)} ${fmt(cy - ry)} ${fmt(cx + rx)} ${fmt(cy - ky)} ${fmt(cx + rx)} ${fmt(cy)} c S`);
+}
+
 function drawPdfCircle(ops: string[], cx: number, cy: number, r: number): void {
-  const k = 0.55228475 * r;
-  ops.push(`${fmt(cx + r)} ${fmt(cy)} m`);
-  ops.push(`${fmt(cx + r)} ${fmt(cy + k)} ${fmt(cx + k)} ${fmt(cy + r)} ${fmt(cx)} ${fmt(cy + r)} c`);
-  ops.push(`${fmt(cx - k)} ${fmt(cy + r)} ${fmt(cx - r)} ${fmt(cy + k)} ${fmt(cx - r)} ${fmt(cy)} c`);
-  ops.push(`${fmt(cx - r)} ${fmt(cy - k)} ${fmt(cx - k)} ${fmt(cy - r)} ${fmt(cx)} ${fmt(cy - r)} c`);
-  ops.push(`${fmt(cx + k)} ${fmt(cy - r)} ${fmt(cx + r)} ${fmt(cy - k)} ${fmt(cx + r)} ${fmt(cy)} c S`);
+  drawPdfEllipse(ops, cx, cy, r, r);
+}
+
+function drawPdfCenteredLabel(
+  ops: string[],
+  x: number,
+  y: number,
+  text: string,
+  fontSizePt: number,
+  rgbFill: string,
+  whiteHalo = false,
+): void {
+  const approxWidth = text.length * fontSizePt * 0.58;
+  if (whiteHalo) {
+    const padX = 1.6;
+    const padY = 1.1;
+    ops.push('1 1 1 rg');
+    ops.push(
+      `${fmt(x - approxWidth * 0.5 - padX)} ${fmt(y - fontSizePt * 0.35 - padY)} ${fmt(approxWidth + 2 * padX)} ${fmt(fontSizePt + 2 * padY)} re f`,
+    );
+  }
+  ops.push(`${rgbFill} rg`);
+  ops.push(
+    `BT /F1 ${fontSizePt.toFixed(1)} Tf ${fmt(x - approxWidth * 0.5)} ${fmt(y - fontSizePt * 0.32)} Td (${pdfEsc(text)}) Tj ET`,
+  );
+}
+
+function appendCoasterBaseGuidesPdf(
+  ops: string[],
+  cx: number,
+  cy: number,
+  ringRadiusMm: number,
+  variant: ScanCoasterVariant,
+): void {
+  const guides = getCoasterBaseGuides(variant);
+  const ringR = ringRadiusMm * PT_PER_MM;
+
+  // Full-stage horizontal X & vertical Y centering axes.
+  ops.push('[] 0 d 0.6 w 0.80 0.84 0.89 RG');
+  ops.push(`${fmt(cx - ringR)} ${fmt(cy)} m ${fmt(cx + ringR)} ${fmt(cy)} l S`);
+  ops.push(`${fmt(cx)} ${fmt(cy - ringR)} m ${fmt(cx)} ${fmt(cy + ringR)} l S`);
+
+  // 1. Concentric circular base outlines (solid neutral slate).
+  for (const c of guides.circles) {
+    ops.push(c.primary ? '[] 0 d 0.72 w 0.28 0.33 0.41 RG' : '[] 0 d 0.45 w 0.58 0.64 0.72 RG');
+    drawPdfCircle(ops, cx, cy, c.radiusMm * PT_PER_MM);
+  }
+
+  // 2. Elliptical / oval base outlines (dashed steel-blue; major axis L horizontal along X, W along Y = 0 deg).
+  for (const e of guides.ellipses) {
+    ops.push(e.primary ? '[5.5 3.3] 0 d 0.72 w 0.23 0.43 0.59 RG' : '[4 3.3] 0 d 0.45 w 0.49 0.64 0.76 RG');
+    drawPdfEllipse(ops, cx, cy, e.rxMm * PT_PER_MM, e.ryMm * PT_PER_MM);
+  }
+
+  // 3. Outer scan-zone ring & center target crosshair inside the smallest (20 mm) circle.
+  ops.push('[8 5] 0 d 1.4 w 0.71 0.33 0.04 RG');
+  drawPdfCircle(ops, cx, cy, ringR);
+  ops.push('[] 0 d 1.0 w 0.71 0.33 0.04 RG');
+  const arm = 5.5 * PT_PER_MM;
+  ops.push(`${fmt(cx - arm)} ${fmt(cy)} m ${fmt(cx + arm)} ${fmt(cy)} l S`);
+  ops.push(`${fmt(cx)} ${fmt(cy - arm)} m ${fmt(cx)} ${fmt(cy + arm)} l S`);
+
+  // 4. Unit FRONT (+X) orientation arrow pointing right along +X (yaw = 0 deg in AR of War).
+  const tipX = (variant === 'mini' ? cx + ringR : cx + ringR + 4.2 * PT_PER_MM);
+  const baseX = tipX - 3.8 * PT_PER_MM;
+  const halfH = 1.9 * PT_PER_MM;
+  ops.push('0.71 0.33 0.04 rg');
+  ops.push(
+    `${fmt(tipX)} ${fmt(cy)} m ${fmt(baseX)} ${fmt(cy + halfH)} l ${fmt(baseX)} ${fmt(cy - halfH)} l f`,
+  );
+  if (variant !== 'mini') {
+    const labelX = cx + ringR + 10.5 * PT_PER_MM;
+    drawPdfCenteredLabel(ops, labelX, cy + 2.8 * PT_PER_MM, 'FRONT', 6.5, '0.57 0.25 0.05');
+    drawPdfCenteredLabel(ops, labelX, cy - 2.6 * PT_PER_MM, '(+X)', 6.0, '0.57 0.25 0.05');
+    const rearX = cx - ringR - 9.5 * PT_PER_MM;
+    drawPdfCenteredLabel(ops, rearX, cy, 'REAR (-X)', 5.5, '0.39 0.45 0.55');
+  }
+
+  // 5. Haloed size labels along staggered non-overlapping rays (PDF +Y is up).
+  for (const c of guides.circles) {
+    const lx = cx + c.labelOffsetXMm * PT_PER_MM;
+    const ly = cy + c.labelOffsetYMm * PT_PER_MM;
+    drawPdfCenteredLabel(
+      ops,
+      lx,
+      ly,
+      c.label,
+      4.8,
+      c.primary ? '0.12 0.16 0.23' : '0.39 0.45 0.55',
+      true,
+    );
+  }
+  for (const e of guides.ellipses) {
+    const lx = cx + e.labelOffsetXMm * PT_PER_MM;
+    const ly = cy + e.labelOffsetYMm * PT_PER_MM;
+    drawPdfCenteredLabel(
+      ops,
+      lx,
+      ly,
+      e.pdfLabel,
+      4.6,
+      e.primary ? '0.11 0.31 0.45' : '0.28 0.47 0.62',
+      true,
+    );
+  }
 }
 
 function appendAprilTagPdfOps(
@@ -275,23 +385,16 @@ export function buildScanCoasterTrueScalePdf(kind: ScanCoasterVariant = 'full-sh
     ops.push('[5 3.5] 0 d 0.9 w 0.58 0.64 0.72 RG');
     ops.push(`${fmt(inset)} ${fmt(inset)} ${fmt(widthPt - 2 * inset)} ${fmt(heightPt - 2 * inset)} re S`);
 
-    // Subtle 130 mm reference ring (e.g. Onager Dunecrawler / large walker base) + 190 mm max scan ring.
-    ops.push('[4 3] 0 d 0.75 w 0.78 0.83 0.89 RG');
-    drawPdfCircle(ops, cx, cy, 65 * PT_PER_MM);
-    ops.push('[8 5] 0 d 1.4 w 0.71 0.33 0.04 RG');
-    drawPdfCircle(ops, cx, cy, 95 * PT_PER_MM);
+    // Exact 1:1 circular (20-180 mm) & elliptical (40x25-170x105 mm) base outlines + FRONT (+X) orientation arrow.
+    appendCoasterBaseGuidesPdf(ops, cx, cy, 95, 'full-sheet');
 
-    // Center scan point target bullseye & crosshairs.
-    ops.push('[] 0 d 1.1 w 0.71 0.33 0.04 RG');
-    drawPdfCircle(ops, cx, cy, 6 * PT_PER_MM);
-    const arm = 8.5 * PT_PER_MM;
-    ops.push(`${fmt(cx - arm)} ${fmt(cy)} m ${fmt(cx + arm)} ${fmt(cy)} l S`);
-    ops.push(`${fmt(cx)} ${fmt(cy - arm)} m ${fmt(cx)} ${fmt(cy + arm)} l S`);
-    ops.push('0.71 0.33 0.04 rg');
-    ops.push(`BT /F1 8 Tf ${fmt(cx - 46)} ${fmt(cy - 13 * PT_PER_MM)} Td (${pdfEsc('CENTER SCAN POINT')}) Tj ET`);
-    ops.push(`BT /F1 7.5 Tf ${fmt(cx - 88)} ${fmt(cy + 75 * PT_PER_MM)} Td (${pdfEsc('MAX SCAN ZONE: 190 mm DIA (216 mm CLEAR)')}) Tj ET`);
-    ops.push(`0.01 0.41 0.63 rg BT /F1 7 Tf ${fmt(cx - 84)} ${fmt(cy - 76 * PT_PER_MM)} Td (${pdfEsc('PLACE MODEL ON CENTER - TAGS #36-#39 (222 x 158 mm)')}) Tj ET`);
-    ops.push(`0.48 0.55 0.65 rg BT /F1 6.5 Tf ${fmt(cx - 19)} ${fmt(cy - 61 * PT_PER_MM)} Td (${pdfEsc('130 mm DIA')}) Tj ET`);
+    // Clear corner-corridor legends strictly outside the 190 mm scan ring.
+    drawPdfCenteredLabel(ops, 204 * PT_PER_MM, heightPt - 16.0 * PT_PER_MM, 'CENTER SCAN POINT - 190 mm MAX', 6.2, '0.57 0.25 0.05');
+    drawPdfCenteredLabel(ops, 204 * PT_PER_MM, heightPt - 19.6 * PT_PER_MM, 'OVALS: LENGTH ALONG X (0 DEG)', 5.6, '0.23 0.43 0.59');
+    drawPdfCenteredLabel(ops, 79 * PT_PER_MM, 20.4 * PT_PER_MM, 'SOLID: ROUND BASE DIA (mm)', 6.0, '0.28 0.33 0.41');
+    drawPdfCenteredLabel(ops, 79 * PT_PER_MM, 16.6 * PT_PER_MM, 'DASHED: OVAL BASE LxW (mm)', 6.0, '0.23 0.43 0.59');
+    drawPdfCenteredLabel(ops, 200 * PT_PER_MM, 20.4 * PT_PER_MM, 'FACE MODEL RIGHT (+X)', 6.0, '0.57 0.25 0.05');
+    drawPdfCenteredLabel(ops, 200 * PT_PER_MM, 16.6 * PT_PER_MM, 'TAGS #36-#39 (222 x 158 mm)', 5.8, '0.01 0.41 0.63');
 
     // 100 mm vertical scale verification bar along left corridor (clear of corner tags & center circle).
     const vX = 20 * PT_PER_MM;
@@ -315,17 +418,29 @@ export function buildScanCoasterTrueScalePdf(kind: ScanCoasterVariant = 'full-sh
     // Right corridor sheet spec note.
     ops.push(`0.22 0.29 0.39 rg BT /F1 7 Tf 0 1 -1 0 ${fmt(widthPt - 20 * PT_PER_MM)} ${fmt(cy - 102)} Tm (${pdfEsc('FULL-SHEET 360 COASTER - 11" x 8.5" - PRINT 100% ACTUAL SIZE')}) Tj ET`);
   } else {
-    const ringR = (isMini ? 39 : 66) * PT_PER_MM;
+    const ringRadiusMm = isMini ? 39 : 66;
     const boxW = (isMini ? 175 : 228) * PT_PER_MM;
     const boxH = (isMini ? 192 : 182) * PT_PER_MM;
     ops.push('[] 0 d 0.9 w 0.79 0.84 0.89 RG');
     ops.push(`${fmt(cx - boxW * 0.5)} ${fmt(cy - boxH * 0.5)} ${fmt(boxW)} ${fmt(boxH)} re S`);
-    ops.push('[6 4] 0 d 1.4 w 0.71 0.33 0.04 RG');
-    drawPdfCircle(ops, cx, cy, ringR);
-    ops.push('[] 0 d 0.9 w 0.71 0.33 0.04 RG');
-    const arm = 10 * PT_PER_MM;
-    ops.push(`${fmt(cx - arm)} ${fmt(cy)} m ${fmt(cx + arm)} ${fmt(cy)} l S`);
-    ops.push(`${fmt(cx)} ${fmt(cy - arm)} m ${fmt(cx)} ${fmt(cy + arm)} l S`);
+
+    appendCoasterBaseGuidesPdf(ops, cx, cy, ringRadiusMm, kind);
+
+    if (isMini) {
+      const boxTop = cy + boxH * 0.5;
+      const boxLeft = cx - boxW * 0.5;
+      const boxRight = cx + boxW * 0.5;
+      drawPdfCenteredLabel(ops, boxLeft + 34 * PT_PER_MM, boxTop - 13.5 * PT_PER_MM, 'MINI 360 COASTER', 6.5, '0.57 0.25 0.05');
+      drawPdfCenteredLabel(ops, boxLeft + 34 * PT_PER_MM, boxTop - 17.5 * PT_PER_MM, 'TAGS #30-#33 (120 mm)', 5.6, '0.01 0.41 0.63');
+      drawPdfCenteredLabel(ops, boxRight - 34 * PT_PER_MM, boxTop - 13.5 * PT_PER_MM, 'FACE UNIT RIGHT (+X)', 6.5, '0.57 0.25 0.05');
+      drawPdfCenteredLabel(ops, boxRight - 34 * PT_PER_MM, boxTop - 17.5 * PT_PER_MM, 'OVALS: L ALONG X (0 DEG)', 5.6, '0.23 0.43 0.59');
+      drawPdfCenteredLabel(ops, boxLeft + 34 * PT_PER_MM, cy - 58 * PT_PER_MM, 'SOLID: ROUND DIA (mm)', 5.6, '0.28 0.33 0.41');
+      drawPdfCenteredLabel(ops, boxRight - 34 * PT_PER_MM, cy - 58 * PT_PER_MM, 'DASHED: OVAL LxW (mm)', 5.6, '0.23 0.43 0.59');
+    } else {
+      const boxTop = cy + boxH * 0.5;
+      drawPdfCenteredLabel(ops, cx, boxTop - 9.5 * PT_PER_MM, 'PLACE PIECE ON CENTER - FACE RIGHT (+X) - OVALS: L ALONG X (0 DEG)', 6.5, '0.57 0.25 0.05');
+      drawPdfCenteredLabel(ops, cx, boxTop - 13.5 * PT_PER_MM, 'SOLID: ROUND DIA (mm) - DASHED: OVAL LxW (mm) - TAGS #30-#33 (180x128 mm)', 5.8, '0.28 0.33 0.41');
+    }
 
     const barY = cy - boxH * 0.5 + 6 * PT_PER_MM;
     const barHalf = 50 * PT_PER_MM;
@@ -341,8 +456,9 @@ export function buildScanCoasterTrueScalePdf(kind: ScanCoasterVariant = 'full-sh
     const ty = cy + tag.yM * PT_PER_M;
     const { totalPt } = appendAprilTagPdfOps(ops, tx, ty, tag.blackSizeM, tag.id);
 
-    // Keep orientation arrow & ID label strictly inward for corner tags near paper edges.
-    const placeBelow = isFullSheet && tag.yM > 0;
+    // Keep orientation arrow & ID label clear of paper edges (full-sheet top tags) and clear of the
+    // center base guide ring (mini coaster South tag #30).
+    const placeBelow = (isFullSheet && tag.yM > 0) || (isMini && tag.yM < 0);
     const triApexY = placeBelow ? ty - totalPt * 0.5 - 1.0 * PT_PER_MM : ty + totalPt * 0.5 + 3.4 * PT_PER_MM;
     const triBaseY = placeBelow ? ty - totalPt * 0.5 - 3.4 * PT_PER_MM : ty + totalPt * 0.5 + 1.0 * PT_PER_MM;
     ops.push('0.71 0.33 0.04 rg');

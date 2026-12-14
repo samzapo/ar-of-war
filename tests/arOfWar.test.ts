@@ -10,6 +10,7 @@ import {
   normalizeSiteStateToBattlefieldOrigin,
 } from '../src/board/boardConfig';
 import { buildBoardTrueScalePdf, buildScanCoasterTrueScalePdf } from '../src/board/bannerPdf';
+import { COASTER_CIRCLE_SPECS, COASTER_ELLIPSE_SPECS, getCoasterBaseGuides } from '../src/board/coasterBaseGuides';
 import { buildPrintableHtml, buildScanCoasterHtml } from '../src/board/printableSheet';
 import { buildSampleSkirmish, createDefaultArmyCatalog } from '../src/data/defaultCatalog';
 import {
@@ -1076,6 +1077,64 @@ describe('360-degree fiducial orbit 3D scanner', () => {
     expect(pdfText).toContain('TOP #36 \\(32mm\\)');
     expect(pdfText).toContain('TOP #39 \\(32mm\\)');
     expect(pdfText).toContain('VERIFY SCALE: EXACTLY 100 mm \\(3.94 in\\)');
+  });
+
+  it('draws every circular and elliptical base outline at exact canonical +X orientation clear of all coaster tags', () => {
+    // Full-sheet coaster includes every circular (20..180 mm) and elliptical (40x25..170x105 mm) base guide.
+    const fullGuides = getCoasterBaseGuides('full-sheet');
+    expect(fullGuides.circles.length).toBe(COASTER_CIRCLE_SPECS.length);
+    expect(fullGuides.ellipses.length).toBe(COASTER_ELLIPSE_SPECS.length);
+
+    for (const kind of ['mini', 'terrain', 'full-sheet'] as const) {
+      const guides = getCoasterBaseGuides(kind);
+      const tags = getScanCoasterTags(kind);
+      const html = buildScanCoasterHtml(kind);
+      const pdfText = new TextDecoder('latin1').decode(buildScanCoasterTrueScalePdf(kind));
+
+      // Every circle & ellipse must stay completely outside every AprilTag's 10x10 quiet zone.
+      for (const tag of tags) {
+        const halfQuietMm = ((tag.blackSizeM * 1000) * TAG36H11_TOTAL_CELLS) / TAG36H11_BLACK_CELLS * 0.5;
+        const tx = tag.xM * 1000;
+        const ty = tag.yM * 1000;
+        const nearestX = Math.max(0, Math.abs(tx) - halfQuietMm);
+        const nearestY = Math.max(0, Math.abs(ty) - halfQuietMm);
+        const minClearDist = Math.hypot(nearestX, nearestY);
+
+        for (const c of guides.circles) {
+          expect(c.radiusMm).toBeLessThan(minClearDist - 2);
+          // Exact 1:1 millimeter radius in HTML SVG and matching label in PDF.
+          expect(html).toContain(`r="${c.radiusMm.toFixed(2)}"`);
+          expect(pdfText).toContain(`(${c.label}) Tj`);
+        }
+
+        for (const e of guides.ellipses) {
+          // Canonical AR of War orientation: Length along horizontal X (rx > ry), Width along vertical Y.
+          expect(e.rxMm).toBeGreaterThan(e.ryMm);
+          // Verify the quiet-zone nearest corner lies strictly outside the ellipse: (x/rx)^2 + (y/ry)^2 > 1.
+          const ellipseNorm = (nearestX / e.rxMm) ** 2 + (nearestY / e.ryMm) ** 2;
+          expect(ellipseNorm).toBeGreaterThan(1.08);
+          expect(html).toContain(`rx="${e.rxMm.toFixed(2)}" ry="${e.ryMm.toFixed(2)}"`);
+          expect(html).toContain(`>${e.label}</text>`);
+          expect(pdfText).toContain(`(${e.pdfLabel}) Tj`);
+        }
+      }
+
+      // Every coaster printout displays the +X FRONT orientation cue.
+      expect(html).toContain('(+X)');
+      expect(pdfText).toContain('\\(+X\\)');
+
+      // Verify no two base size labels collide (minimum center-to-center spacing >= 4.2 mm).
+      const allLabels = [
+        ...guides.circles.map((c) => ({ x: c.labelOffsetXMm, y: c.labelOffsetYMm, text: c.label })),
+        ...guides.ellipses.map((e) => ({ x: e.labelOffsetXMm, y: e.labelOffsetYMm, text: e.label })),
+      ];
+      for (let i = 0; i < allLabels.length; i++) {
+        for (let j = i + 1; j < allLabels.length; j++) {
+          const d = Math.hypot(allLabels[i].x - allLabels[j].x, allLabels[i].y - allLabels[j].y);
+          expect(d, `${kind}: ${allLabels[i].text} vs ${allLabels[j].text}`).toBeGreaterThanOrEqual(4.2);
+        }
+      }
+    }
   });
 
   it('reconstructs a 130 mm base Onager-sized walker on the full-sheet coaster scanned as a mini', async () => {

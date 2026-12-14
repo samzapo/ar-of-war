@@ -2,6 +2,7 @@ import { BoardPreset, INCH_TO_M } from '../types/game';
 import { getScanCoasterTags, ScanCoasterVariant } from '../scan/orbitScanner';
 import { generateTag36h11Svg, getTag36h11Bits, TAG36H11_BLACK_CELLS, TAG36H11_TOTAL_CELLS } from './apriltag36h11';
 import { computeTagDimensionSegments } from './boardConfig';
+import { getCoasterBaseGuides } from './coasterBaseGuides';
 
 function appendAprilTagSvg(
   elements: string[],
@@ -235,12 +236,102 @@ export function openPrintableCalibrationSheet(preset: BoardPreset): void {
   openOrDownloadHtml(html, `ar-of-war-${preset.id}-tags.html`);
 }
 
+function appendCoasterBaseGuidesSvg(
+  els: string[],
+  cx: number,
+  cy: number,
+  ringRadiusMm: number,
+  variant: ScanCoasterVariant,
+): void {
+  const guides = getCoasterBaseGuides(variant);
+
+  // Full-stage horizontal X & vertical Y centering axes (subtle slate hairlines).
+  els.push(
+    `<line x1="${(cx - ringRadiusMm).toFixed(2)}" y1="${cy.toFixed(2)}" x2="${(cx + ringRadiusMm).toFixed(2)}" y2="${cy.toFixed(2)}" stroke="#cbd5e1" stroke-width="0.22"/>`,
+  );
+  els.push(
+    `<line x1="${cx.toFixed(2)}" y1="${(cy - ringRadiusMm).toFixed(2)}" x2="${cx.toFixed(2)}" y2="${(cy + ringRadiusMm).toFixed(2)}" stroke="#cbd5e1" stroke-width="0.22"/>`,
+  );
+
+  // 1. Concentric circular base outlines (solid neutral slate hairlines; Citadel primaries slightly crisper).
+  for (const c of guides.circles) {
+    const stroke = c.primary ? '#475569' : '#94a3b8';
+    const sw = c.primary ? '0.26' : '0.16';
+    els.push(
+      `<circle cx="${cx.toFixed(2)}" cy="${cy.toFixed(2)}" r="${c.radiusMm.toFixed(2)}" fill="none" stroke="${stroke}" stroke-width="${sw}"/>`,
+    );
+  }
+
+  // 2. Elliptical / oval base outlines (dashed muted steel-blue; major axis L horizontal along X, W along Y = 0 deg).
+  for (const e of guides.ellipses) {
+    const stroke = e.primary ? '#3b6e96' : '#7ea4c2';
+    const sw = e.primary ? '0.26' : '0.16';
+    const dash = e.primary ? '2.0 1.2' : '1.4 1.2';
+    els.push(
+      `<ellipse cx="${cx.toFixed(2)}" cy="${cy.toFixed(2)}" rx="${e.rxMm.toFixed(2)}" ry="${e.ryMm.toFixed(2)}" fill="none" stroke="${stroke}" stroke-width="${sw}" stroke-dasharray="${dash}"/>`,
+    );
+  }
+
+  // 3. Outer scan-zone ring & center target crosshair inside the smallest (20 mm) circle.
+  els.push(
+    `<circle cx="${cx.toFixed(2)}" cy="${cy.toFixed(2)}" r="${ringRadiusMm.toFixed(2)}" fill="none" stroke="#b45309" stroke-width="0.6" stroke-dasharray="3.2 2"/>`,
+  );
+  els.push(
+    `<line x1="${(cx - 5.5).toFixed(2)}" y1="${cy.toFixed(2)}" x2="${(cx + 5.5).toFixed(2)}" y2="${cy.toFixed(2)}" stroke="#b45309" stroke-width="0.4"/>`,
+  );
+  els.push(
+    `<line x1="${cx.toFixed(2)}" y1="${(cy - 5.5).toFixed(2)}" x2="${cx.toFixed(2)}" y2="${(cy + 5.5).toFixed(2)}" stroke="#b45309" stroke-width="0.4"/>`,
+  );
+  els.push(`<circle cx="${cx.toFixed(2)}" cy="${cy.toFixed(2)}" r="1.1" fill="#b45309"/>`);
+
+  // 4. Unit FRONT (+X) orientation arrow pointing right along the +X axis (yaw = 0 deg in AR of War).
+  const tipX = variant === 'mini' ? cx + ringRadiusMm : cx + ringRadiusMm + 4.2;
+  const baseX = tipX - 3.8;
+  els.push(
+    `<polygon points="${tipX.toFixed(2)},${cy.toFixed(2)} ${baseX.toFixed(2)},${(cy - 1.9).toFixed(2)} ${baseX.toFixed(2)},${(cy + 1.9).toFixed(2)}" fill="#b45309"/>`,
+  );
+  if (variant !== 'mini') {
+    const labelX = cx + ringRadiusMm + 10.5;
+    els.push(
+      `<text x="${labelX.toFixed(2)}" y="${(cy - 2.6).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.5" fill="#92400e">FRONT</text>`,
+    );
+    els.push(
+      `<text x="${labelX.toFixed(2)}" y="${(cy + 3.4).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.2" fill="#92400e">(+X)</text>`,
+    );
+    const rearX = cx - ringRadiusMm - 9.5;
+    els.push(
+      `<text x="${rearX.toFixed(2)}" y="${(cy + 0.8).toFixed(2)}" text-anchor="middle" font-family="monospace" font-size="2.1" fill="#64748b">REAR (-X)</text>`,
+    );
+  }
+
+  // 5. Crisp white-haloed size labels along staggered non-overlapping rays.
+  for (const c of guides.circles) {
+    const lx = cx + c.labelOffsetXMm;
+    const ly = cy - c.labelOffsetYMm + 0.6;
+    const fill = c.primary ? '#1e293b' : '#64748b';
+    const weight = c.primary ? '700' : '400';
+    els.push(
+      `<text x="${lx.toFixed(2)}" y="${ly.toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="${weight}" font-size="1.75" fill="${fill}" paint-order="stroke" stroke="#ffffff" stroke-width="0.95" stroke-linejoin="round">${c.label}</text>`,
+    );
+  }
+
+  for (const e of guides.ellipses) {
+    const lx = cx + e.labelOffsetXMm;
+    const ly = cy - e.labelOffsetYMm + 0.55;
+    const fill = e.primary ? '#1d4f73' : '#47789e';
+    const weight = e.primary ? '700' : '400';
+    els.push(
+      `<text x="${lx.toFixed(2)}" y="${ly.toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="${weight}" font-size="1.7" fill="${fill}" paint-order="stroke" stroke="#ffffff" stroke-width="0.95" stroke-linejoin="round">${e.label}</text>`,
+    );
+  }
+}
+
 /**
  * Generates an ink-saver, white-background 1-page 100% scale printable 360-degree Fiducial Scan Coaster:
- *  - Mini Coaster: Portrait 175 x 192 mm (4 cardinal tags #30..#33 at r = 60 mm, 80 mm center stage)
- *  - Terrain Coaster: Landscape 228 x 182 mm (4 corner tags #30..#33 at +/-90 mm x +/-64 mm, 140 mm open center)
+ *  - Mini Coaster: Portrait 175 x 192 mm (4 cardinal tags #30..#33 at r = 60 mm, 78 mm stage with round/oval guides)
+ *  - Terrain Coaster: Landscape 228 x 182 mm (4 corner tags #30..#33 at +/-90 mm x +/-64 mm, 132 mm stage with round/oval guides)
  *  - Full-Sheet Coaster: Full US Letter Landscape 279.4 x 215.9 mm (4 corner tags #36..#39 at furthest 0.5" printable corners,
- *    center scan point crosshair, 190 mm max scan circle / >216 mm corner-tag clearance)
+ *    complete 20–180 mm round & 40x25–170x105 mm oval base templates in canonical +X orientation, 190 mm scan zone)
  */
 export function buildScanCoasterHtml(kind: ScanCoasterVariant): string {
   if (kind === 'full-sheet') {
@@ -256,27 +347,34 @@ export function buildScanCoasterHtml(kind: ScanCoasterVariant): string {
   // Slightly above vertical center so the 100 mm verification ruler sits cleanly underneath.
   const cy = isMini ? 88 : 86;
   const ringRadiusMm = isMini ? 39 : 66;
-  const spacingText = isMini
-    ? 'CARDINAL TAG SPACING: 120 mm (28 mm tags)'
-    : 'CORNER TAG SPACING: 180 mm x 128 mm (30 mm tags)';
 
   const els: string[] = [
     // White ink-saver page with thin outline only!
     `<rect x="0.3" y="0.3" width="${(widthMm - 0.6).toFixed(1)}" height="${(heightMm - 0.6).toFixed(1)}" fill="#ffffff" stroke="#cbd5e1" stroke-width="0.4"/>`,
-    // Center target circle & crosshair for placing the mini / terrain.
-    `<circle cx="${cx}" cy="${cy}" r="${ringRadiusMm}" fill="none" stroke="#b45309" stroke-width="0.6" stroke-dasharray="3 2"/>`,
-    `<line x1="${cx - 10}" y1="${cy}" x2="${cx + 10}" y2="${cy}" stroke="#b45309" stroke-width="0.35"/>`,
-    `<line x1="${cx}" y1="${cy - 10}" x2="${cx}" y2="${cy + 10}" stroke="#b45309" stroke-width="0.35"/>`,
-    `<text x="${cx}" y="${cy + ringRadiusMm - 4}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="3.1" fill="#92400e">PLACE ${isMini ? 'MINIATURE' : 'TERRAIN PIECE'} HERE (CENTER)</text>`,
-    `<text x="${cx}" y="${cy - ringRadiusMm + 6}" text-anchor="middle" font-family="monospace" font-size="2.7" fill="#0369a1">${spacingText}</text>`,
   ];
 
-  // Center-to-center mm dimension guides between coaster tags.
+  // Center-to-center mm dimension guides between coaster tags (behind base templates).
   if (isMini) {
-    els.push(`<line x1="${cx - 60}" y1="${cy}" x2="${cx + 60}" y2="${cy}" stroke="#0284c7" stroke-width="0.3" stroke-dasharray="2 1.5" opacity="0.5"/>`);
+    els.push(`<line x1="${cx - 60}" y1="${cy}" x2="${cx + 60}" y2="${cy}" stroke="#0284c7" stroke-width="0.25" stroke-dasharray="2 1.5" opacity="0.35"/>`);
   } else {
-    els.push(`<line x1="${cx - 90}" y1="${cy - 64}" x2="${cx + 90}" y2="${cy - 64}" stroke="#0284c7" stroke-width="0.3" stroke-dasharray="2 1.5" opacity="0.5"/>`);
-    els.push(`<line x1="${cx - 90}" y1="${cy - 64}" x2="${cx - 90}" y2="${cy + 64}" stroke="#0284c7" stroke-width="0.3" stroke-dasharray="2 1.5" opacity="0.5"/>`);
+    els.push(`<line x1="${cx - 90}" y1="${cy - 64}" x2="${cx + 90}" y2="${cy - 64}" stroke="#0284c7" stroke-width="0.25" stroke-dasharray="2 1.5" opacity="0.4"/>`);
+    els.push(`<line x1="${cx - 90}" y1="${cy - 64}" x2="${cx - 90}" y2="${cy + 64}" stroke="#0284c7" stroke-width="0.25" stroke-dasharray="2 1.5" opacity="0.4"/>`);
+  }
+
+  // Exact 1:1 circular & elliptical base outlines + FRONT (+X) orientation arrow.
+  appendCoasterBaseGuidesSvg(els, cx, cy, ringRadiusMm, kind);
+
+  // Clear margin notes placed strictly in open white corridors outside all rings & tags.
+  if (isMini) {
+    els.push(`<text x="34" y="13.5" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.5" fill="#92400e">MINI 360° COASTER</text>`);
+    els.push(`<text x="34" y="17.2" text-anchor="middle" font-family="monospace" font-size="2.1" fill="#0369a1">TAGS #30-#33 (120 mm)</text>`);
+    els.push(`<text x="${(widthMm - 34).toFixed(1)}" y="13.5" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.5" fill="#92400e">FACE UNIT RIGHT ▶ (+X)</text>`);
+    els.push(`<text x="${(widthMm - 34).toFixed(1)}" y="17.2" text-anchor="middle" font-family="monospace" font-size="2.1" fill="#3b6e96">OVALS: L ALONG X (0°)</text>`);
+    els.push(`<text x="34" y="${(cy + 58).toFixed(1)}" text-anchor="middle" font-family="monospace" font-size="2.1" fill="#475569">SOLID: ROUND Ø (mm)</text>`);
+    els.push(`<text x="${(widthMm - 34).toFixed(1)}" y="${(cy + 58).toFixed(1)}" text-anchor="middle" font-family="monospace" font-size="2.1" fill="#3b6e96">DASHED: OVAL L×W (mm)</text>`);
+  } else {
+    els.push(`<text x="${cx}" y="9.5" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.5" fill="#92400e">PLACE PIECE ON CENTER · FACE RIGHT (+X) ▶ · OVALS: L ALONG X (0°)</text>`);
+    els.push(`<text x="${cx}" y="13.3" text-anchor="middle" font-family="monospace" font-size="2.2" fill="#475569">SOLID: ROUND Ø (mm) · DASHED: OVAL L×W (mm) · TAGS #30-#33 (180×128 mm)</text>`);
   }
 
   for (const tag of tags) {
@@ -310,7 +408,7 @@ export function buildScanCoasterHtml(kind: ScanCoasterVariant): string {
 </head>
 <body>
   <div class="bar no-print">
-    <div><strong>360° ${isMini ? 'Miniature' : 'Terrain'} Scan Coaster</strong> (${widthMm}×${heightMm} mm · fits standard US Letter &amp; A4, ink-saver white) — Print at <strong>100% / Actual Size</strong>.</div>
+    <div><strong>360° ${isMini ? 'Miniature' : 'Terrain'} Scan Coaster</strong> (${widthMm}×${heightMm} mm · fits standard US Letter &amp; A4, ink-saver white) — Print at <strong>100% / Actual Size</strong>. Face model right along <strong>FRONT (+X) ▶</strong>.</div>
     <button onclick="window.print()" style="padding:6px 12px;font-weight:600;cursor:pointer;">Print 100% Scale</button>
   </div>
   <svg xmlns="http://www.w3.org/2000/svg" width="${widthMm}mm" height="${heightMm}mm" viewBox="0 0 ${widthMm} ${heightMm}">
@@ -331,19 +429,30 @@ function buildFullSheetScanCoasterHtml(): string {
   const els: string[] = [
     // Printer-safe 0.5" (12.7 mm) inner outline so corner tags (#36..#39) never clip on home printers.
     `<rect x="${safeInsetMm.toFixed(2)}" y="${safeInsetMm.toFixed(2)}" width="${(widthMm - 2 * safeInsetMm).toFixed(2)}" height="${(heightMm - 2 * safeInsetMm).toFixed(2)}" fill="#ffffff" stroke="#94a3b8" stroke-width="0.35" stroke-dasharray="2 1.5"/>`,
-    // Subtle 130 mm reference base ring (Onager Dunecrawler / large walker) + 190 mm maximum scan ring.
-    `<circle cx="${cx.toFixed(2)}" cy="${cy.toFixed(2)}" r="65" fill="none" stroke="#cbd5e1" stroke-width="0.35" stroke-dasharray="2 1.5"/>`,
-    `<text x="${cx.toFixed(2)}" y="${(cy + 61.5).toFixed(2)}" text-anchor="middle" font-family="monospace" font-size="2.3" fill="#64748b">130 mm Ø</text>`,
-    `<circle cx="${cx.toFixed(2)}" cy="${cy.toFixed(2)}" r="95" fill="none" stroke="#b45309" stroke-width="0.6" stroke-dasharray="3.2 2"/>`,
-    // Center scan point target bullseye & crosshair right at exact sheet center (139.70, 107.95).
-    `<circle cx="${cx.toFixed(2)}" cy="${cy.toFixed(2)}" r="6" fill="none" stroke="#b45309" stroke-width="0.5"/>`,
-    `<circle cx="${cx.toFixed(2)}" cy="${cy.toFixed(2)}" r="1.4" fill="#b45309"/>`,
-    `<line x1="${(cx - 8.5).toFixed(2)}" y1="${cy.toFixed(2)}" x2="${(cx + 8.5).toFixed(2)}" y2="${cy.toFixed(2)}" stroke="#b45309" stroke-width="0.45"/>`,
-    `<line x1="${cx.toFixed(2)}" y1="${(cy - 8.5).toFixed(2)}" x2="${cx.toFixed(2)}" y2="${(cy + 8.5).toFixed(2)}" stroke="#b45309" stroke-width="0.45"/>`,
-    `<text x="${cx.toFixed(2)}" y="${(cy + 13.0).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.8" fill="#92400e">CENTER SCAN POINT</text>`,
-    `<text x="${cx.toFixed(2)}" y="${(cy - 75.0).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.7" fill="#92400e">MAX SCAN ZONE: 190 mm Ø (216 mm CLEAR)</text>`,
-    `<text x="${cx.toFixed(2)}" y="${(cy + 76.0).toFixed(2)}" text-anchor="middle" font-family="monospace" font-size="2.5" fill="#0369a1">PLACE MODEL ON CENTER · TAGS #36-#39 (222 × 158 mm)</text>`,
   ];
+
+  // Exact 1:1 circular (20–180 mm) & elliptical (40×25–170×105 mm) base outlines + FRONT (+X) orientation arrow.
+  appendCoasterBaseGuidesSvg(els, cx, cy, 95, 'full-sheet');
+
+  // Crisp legends positioned in the four open white corner-corridor gaps outside the 190 mm scan ring.
+  els.push(
+    `<text x="204" y="16.0" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.3" fill="#92400e">CENTER SCAN POINT · 190 mm MAX</text>`,
+  );
+  els.push(
+    `<text x="204" y="19.4" text-anchor="middle" font-family="monospace" font-size="2.0" fill="#3b6e96">OVALS: LENGTH ALONG X (0°)</text>`,
+  );
+  els.push(
+    `<text x="79" y="${(heightMm - 20.4).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.2" fill="#475569">SOLID: ROUND BASE Ø (mm)</text>`,
+  );
+  els.push(
+    `<text x="79" y="${(heightMm - 16.8).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.2" fill="#3b6e96">DASHED: OVAL BASE L×W (mm)</text>`,
+  );
+  els.push(
+    `<text x="200" y="${(heightMm - 20.4).toFixed(2)}" text-anchor="middle" font-family="monospace" font-weight="700" font-size="2.2" fill="#92400e">FACE MODEL RIGHT ▶ (+X)</text>`,
+  );
+  els.push(
+    `<text x="200" y="${(heightMm - 16.8).toFixed(2)}" text-anchor="middle" font-family="monospace" font-size="2.1" fill="#0369a1">TAGS #36-#39 (222×158 mm)</text>`,
+  );
 
   for (const tag of tags) {
     const tx = cx + tag.xM * 1000;

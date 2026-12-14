@@ -682,15 +682,25 @@ export async function precomputeNeuralMattesForViews(
     tagSpecs?: readonly BoardTagSpec[];
     useNeural?: boolean;
     forceRecompute?: boolean;
+    signal?: AbortSignal;
   } = {},
 ): Promise<{ views: OrbitScanView[]; backend: NeuralMattingBackend }> {
+  if (options.signal?.aborted) {
+    return { views, backend: 'unloaded' };
+  }
   const tagSpecs = options.tagSpecs ?? [];
   const useNeural = options.useNeural !== false;
   const matter = getSharedNeuralMatting();
   const backend: NeuralMattingBackend = useNeural ? await matter.ensureLoaded(options) : 'fallback';
+  if (options.signal?.aborted) {
+    return { views, backend };
+  }
 
   const out: OrbitScanView[] = [];
   for (let i = 0; i < views.length; i++) {
+    if (options.signal?.aborted) {
+      return { views, backend };
+    }
     const v = views[i];
     if (v.alphaMask && v.alphaMask.length === v.width * v.height && !options.forceRecompute) {
       out.push(v);
@@ -707,6 +717,9 @@ export async function precomputeNeuralMattesForViews(
       useNeural && (backend === 'webgpu' || backend === 'wasm')
         ? await matter.matteView(v, volume, tagSpecs, options)
         : computeDeterministicAlphaMatte(v, volume, tagSpecs);
+    if (options.signal?.aborted) {
+      return { views, backend };
+    }
     out.push({ ...v, alphaMask });
   }
   return { views: out, backend };

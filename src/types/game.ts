@@ -583,6 +583,10 @@ export interface RetainedScanArchive {
   tagSpecs: BoardTagSpec[];
   views: RetainedScanViewRecord[];
   capturedAtMs: number;
+  /** Timestamp of the most recent completed 3D build/upgrade from this archive. */
+  lastBuiltAtMs?: number;
+  /** Splat count produced by the most recent gaussian-splat build/upgrade. */
+  lastBuiltSplatCount?: number;
   byteSize: number;
   calibratedFovDeg?: number;
   reconstructionMode?: 'gaussian-splat' | 'tsdf' | 'photometric-vh' | 'visual-hull';

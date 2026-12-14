@@ -183,6 +183,7 @@ export function computeVisualHullField(
   volume: ScanVolume,
   grid: GridSpec,
   consensusThreshold: number,
+  useViewAlphaMasks = true,
 ): { rawField: Float32Array; field: Float32Array; occupiedVoxels: number; effectiveThreshold: number } {
   const { nx, ny, nz, px, py, pz, dx, dy, dz, xStart, yStart, zStart } = grid;
   const total = px * py * pz;
@@ -190,7 +191,7 @@ export function computeVisualHullField(
   const field = new Float32Array(total);
 
   const alphas = views.map((v) =>
-    v.alphaMask && v.alphaMask.length === v.width * v.height ? v.alphaMask : null,
+    useViewAlphaMasks && v.alphaMask && v.alphaMask.length === v.width * v.height ? v.alphaMask : null,
   );
   const minSeen = Math.min(4, views.length);
   const minCandidateThresh = Math.min(consensusThreshold, 0.7);
@@ -309,8 +310,9 @@ export function fuseDepthMapsToTsdf(
   volume: ScanVolume,
   grid: GridSpec,
   consensusThreshold: number,
+  useViewAlphaMasks = true,
 ): VolumetricCarveResult {
-  const vh = computeVisualHullField(views, projectors, masks, volume, grid, consensusThreshold);
+  const vh = computeVisualHullField(views, projectors, masks, volume, grid, consensusThreshold, useViewAlphaMasks);
   if (vh.occupiedVoxels < 10) {
     return { ...vh, mode: 'visual-hull', carvedConcavityVoxels: 0 };
   }
@@ -331,7 +333,7 @@ export function fuseDepthMapsToTsdf(
   const truncDist = Math.max(0.005, 2.8 * Math.max(dx, dy, dz));
   const tmpProj = new Float64Array(3);
   const alphas = views.map((v) =>
-    v.alphaMask && v.alphaMask.length === v.width * v.height ? v.alphaMask : null,
+    useViewAlphaMasks && v.alphaMask && v.alphaMask.length === v.width * v.height ? v.alphaMask : null,
   );
 
   const fusedField = new Float32Array(vh.field.length);

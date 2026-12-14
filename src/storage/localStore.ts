@@ -18,6 +18,8 @@ export interface RetainedScanArchiveSummary {
   viewCount: number;
   resolutionLabel: string;
   capturedAtMs: number;
+  lastBuiltAtMs?: number;
+  lastBuiltSplatCount?: number;
   byteSize: number;
   calibratedFovDeg?: number;
   reconstructionMode?: RetainedScanArchive['reconstructionMode'];
@@ -284,6 +286,8 @@ export function summarizeScanArchive(archive: RetainedScanArchive): RetainedScan
     viewCount: archive.views.length,
     resolutionLabel: v0 ? `${v0.width}x${v0.height}` : 'unknown',
     capturedAtMs: archive.capturedAtMs,
+    lastBuiltAtMs: archive.lastBuiltAtMs,
+    lastBuiltSplatCount: archive.lastBuiltSplatCount,
     byteSize: archive.byteSize,
     calibratedFovDeg: archive.calibratedFovDeg,
     reconstructionMode: archive.reconstructionMode,

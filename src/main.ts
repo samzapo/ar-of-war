@@ -326,6 +326,39 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T
   }
 }
 
+async function withAbortableTimeout<T>(
+  run: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+): Promise<T | null> {
+  const controller = new AbortController();
+  let timer: number | undefined;
+  try {
+    return await Promise.race([
+      run(controller.signal),
+      new Promise<null>((resolve) => {
+        timer = window.setTimeout(() => {
+          controller.abort();
+          resolve(null);
+        }, timeoutMs);
+      }),
+    ]);
+  } catch {
+    return null;
+  } finally {
+    if (timer !== undefined) window.clearTimeout(timer);
+  }
+}
+
+function formatShortTimestamp(ms: number): string {
+  return new Date(ms).toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
 async function decodeJpegDataUrlToRgba(dataUrl: string, width: number, height: number): Promise<Uint8ClampedArray> {
   const img = new Image();
   await new Promise<void>((resolve, reject) => {
@@ -2948,12 +2981,14 @@ class ArOfWarApp {
         detectedTags: rv.detectedTags as DetectedAprilTag[] | undefined,
       });
     }
+    const outputFormat = req.options?.outputFormat ?? 'gaussian-splat';
+    const allowNeuralPrecompute = outputFormat !== 'gaussian-splat' && this.renderer.isWebGpuSupported;
     const result = await runOrbitScanReconstruction(views, req.volume, req.kind, req.name, {
-      outputFormat: req.options?.outputFormat ?? 'gaussian-splat',
+      outputFormat,
       tagSpecs: req.tagSpecs,
       adaptiveResolution: req.options?.adaptiveResolution ?? true,
-      useNeuralMatting: req.options?.useNeuralMatting ?? this.renderer.isWebGpuSupported,
-      useDepthEstimation: req.options?.useDepthEstimation ?? this.renderer.isWebGpuSupported,
+      useNeuralMatting: outputFormat === 'gaussian-splat' ? false : (req.options?.useNeuralMatting ?? allowNeuralPrecompute),
+      useDepthEstimation: outputFormat === 'gaussian-splat' ? false : (req.options?.useDepthEstimation ?? allowNeuralPrecompute),
       usePhotometricCarving: req.options?.usePhotometricCarving ?? true,
       bakeUvTexture: req.options?.bakeUvTexture ?? true,
       textureSize: req.options?.textureSize,
@@ -3194,9 +3229,11 @@ class ArOfWarApp {
       const modelFmt = this.getModelFormatLabel(asset.glbHash, asset.reconstructionMode);
       titleEl.textContent = `Edit Unit · ${asset.name}`;
       nameInput.value = asset.name;
+      const updatedSuffix = asset.glbHash && asset.updatedAt ? ` · Updated ${formatShortTimestamp(asset.updatedAt)}` : '';
       metaEl.textContent =
         `${modelFmt} · ${formatBaseSummary(asset.baseId, asset.baseRotationDeg)} · ${(dims[0] * 1000).toFixed(0)}×${(dims[1] * 1000).toFixed(0)}×${(dims[2] * 1000).toFixed(0)} mm · ` +
-        (asset.templates?.length ? `${asset.templates.length} DINOv2 views` : 'Auto-indexing...');
+        (asset.templates?.length ? `${asset.templates.length} DINOv2 views` : 'Auto-indexing...') +
+        updatedSuffix;
       dlBtn.classList.toggle('hidden', !asset.glbHash);
       const hasArchive = Boolean(asset.scanArchiveId && this.knownScanArchiveIds.has(asset.scanArchiveId));
       upgBtn.classList.toggle('hidden', !hasArchive);
@@ -3212,9 +3249,10 @@ class ArOfWarApp {
       const modelFmt = this.getModelFormatLabel(piece.glbHash, piece.reconstructionMode, piece.kind);
       titleEl.textContent = `Edit Terrain · ${piece.name}`;
       nameInput.value = piece.name;
+      const updatedSuffix = piece.glbHash && piece.updatedAt ? ` · Updated ${formatShortTimestamp(piece.updatedAt)}` : '';
       metaEl.textContent =
         `${modelFmt} · ${(dims[0] * 1000).toFixed(0)}×${(dims[1] * 1000).toFixed(0)}×${(dims[2] * 1000).toFixed(0)} mm · ` +
-        `${piece.supportPlanes.length} elevated support floor${piece.supportPlanes.length === 1 ? '' : 's'}`;
+        `${piece.supportPlanes.length} elevated support floor${piece.supportPlanes.length === 1 ? '' : 's'}${updatedSuffix}`;
       dlBtn.classList.toggle('hidden', !piece.glbHash);
       const hasArchive = Boolean(piece.scanArchiveId && this.knownScanArchiveIds.has(piece.scanArchiveId));
       upgBtn.classList.toggle('hidden', !hasArchive);
@@ -3902,7 +3940,7 @@ class ArOfWarApp {
       usingMainThreadFallback: false,
       stage: peer
         ? `Uploading ${allViews.length} views to ${peer.siteName} GPU...`
-        : 'Preparing neural masks & depth...',
+        : 'Optimizing 3D Gaussian Splat model...',
     });
     this.updateBuildQueueBadge();
     this.renderModelLibrary();
@@ -4031,8 +4069,8 @@ class ArOfWarApp {
         options: {
           outputFormat: 'gaussian-splat',
           adaptiveResolution: true,
-          useNeuralMatting: true,
-          useDepthEstimation: true,
+          useNeuralMatting: false,
+          useDepthEstimation: false,
           usePhotometricCarving: true,
           bakeUvTexture: true,
         },
@@ -4110,10 +4148,16 @@ class ArOfWarApp {
     volume: ScanVolume;
     tagSpecs: ReturnType<typeof getBoardTrackingTags>;
     views: OrbitScanView[];
+    outputFormat?: 'gaussian-splat' | 'mesh';
   }): Promise<void> {
     try {
+      const outputFormat = params.outputFormat ?? 'gaussian-splat';
       let preparedViews = params.views;
+      // Differentiable 3DGS builds its own geometry-grounded multi-view floor/turntable background
+      // model and photometric carving; skip single-view portrait neural matting (which shreds
+      // tabletop miniatures on fiducial coasters) and slow 24-view monocular depth estimation.
       const useNeuralScan =
+        outputFormat !== 'gaussian-splat' &&
         this.renderer.isWebGpuSupported &&
         el<HTMLInputElement>('chk-use-neural-scan').checked &&
         (typeof navigator === 'undefined' || navigator.onLine !== false);
@@ -4121,29 +4165,33 @@ class ArOfWarApp {
       if (useNeuralScan) {
         try {
           this.setPreparingJobStage(params.jobId, 'Running neural background matte...');
-          const matted = await withTimeout(
-            precomputeNeuralMattesForViews(preparedViews, params.volume, {
-              tagSpecs: params.tagSpecs,
-              useNeural: true,
-              onProgress: (m) => {
-                this.log(`[Scan Matte] ${m}`);
-                this.setPreparingJobStage(params.jobId, m);
-              },
-            }),
+          const matted = await withAbortableTimeout(
+            (signal) =>
+              precomputeNeuralMattesForViews(preparedViews, params.volume, {
+                tagSpecs: params.tagSpecs,
+                useNeural: true,
+                signal,
+                onProgress: (m) => {
+                  this.log(`[Scan Matte] ${m}`);
+                  this.setPreparingJobStage(params.jobId, m);
+                },
+              }),
             28000,
           );
           if (matted) {
             preparedViews = matted.views;
           }
           this.setPreparingJobStage(params.jobId, 'Estimating depth maps...');
-          const depthed = await withTimeout(
-            precomputeDepthMapsForViews(preparedViews, params.volume, {
-              tagSpecs: params.tagSpecs,
-              onProgress: (m) => {
-                this.log(`[Scan Depth] ${m}`);
-                this.setPreparingJobStage(params.jobId, m);
-              },
-            }),
+          const depthed = await withAbortableTimeout(
+            (signal) =>
+              precomputeDepthMapsForViews(preparedViews, params.volume, {
+                tagSpecs: params.tagSpecs,
+                signal,
+                onProgress: (m) => {
+                  this.log(`[Scan Depth] ${m}`);
+                  this.setPreparingJobStage(params.jobId, m);
+                },
+              }),
             28000,
           );
           if (depthed) {
@@ -4167,7 +4215,7 @@ class ArOfWarApp {
         views: preparedViews,
         collectDiagnostics: this.debugRecorder.enabled,
         options: {
-          outputFormat: 'gaussian-splat',
+          outputFormat,
           adaptiveResolution: true,
           usePhotometricCarving: true,
           bakeUvTexture: true,
@@ -4307,6 +4355,23 @@ class ArOfWarApp {
         reconMode === 'gaussian-splat'
           ? `${result.occupiedVoxels} splats`
           : `${result.triangleCount} tris`;
+
+      // Record updated build timestamp & stats on the retained scan archive so Site Data reflects upgrades.
+      if (archiveId) {
+        const arch = await this.loadRetainedArchiveWithFallback(archiveId);
+        if (arch) {
+          arch.lastBuiltAtMs = nowMs;
+          arch.calibratedFovDeg = result.calibratedFovDeg;
+          arch.reconstructionMode = reconMode;
+          arch.lastBuiltSplatCount = reconMode === 'gaussian-splat' ? result.occupiedVoxels : undefined;
+          if (this.retainedArchiveFallback.has(archiveId)) {
+            this.retainedArchiveFallback.set(archiveId, arch);
+          }
+          await saveScanArchive(arch).catch(() => {
+            this.retainedArchiveFallback.set(archiveId, arch);
+          });
+        }
+      }
 
       if (result.kind === 'mini') {
         const heightM = Math.max(0.02, result.sizeM[2]);
@@ -5337,7 +5402,8 @@ class ArOfWarApp {
 
         const meta = document.createElement('div');
         meta.className = 'model-item-meta';
-        meta.textContent = `${formatBaseSummary(a.baseId, a.baseRotationDeg)} · ${Math.round(a.heightM * 1000)} mm tall · ${idxBadge}`;
+        const updatedText = a.glbHash && a.updatedAt ? ` · Updated ${formatShortTimestamp(a.updatedAt)}` : '';
+        meta.textContent = `${formatBaseSummary(a.baseId, a.baseRotationDeg)} · ${Math.round(a.heightM * 1000)} mm tall · ${idxBadge}${updatedText}`;
 
         const actions = document.createElement('div');
         actions.className = 'model-item-actions';
@@ -5433,7 +5499,8 @@ class ArOfWarApp {
 
         const meta = document.createElement('div');
         meta.className = 'model-item-meta';
-        meta.textContent = `${Math.round(t.widthM * 1000)}×${Math.round(t.depthM * 1000)}×${Math.round(t.heightM * 1000)} mm · ${t.supportPlanes.length} elevated floor${t.supportPlanes.length === 1 ? '' : 's'}`;
+        const updatedText = t.glbHash && t.updatedAt ? ` · Updated ${formatShortTimestamp(t.updatedAt)}` : '';
+        meta.textContent = `${Math.round(t.widthM * 1000)}×${Math.round(t.depthM * 1000)}×${Math.round(t.heightM * 1000)} mm · ${t.supportPlanes.length} elevated floor${t.supportPlanes.length === 1 ? '' : 's'}${updatedText}`;
 
         const actions = document.createElement('div');
         actions.className = 'model-item-actions';
@@ -5473,7 +5540,8 @@ class ArOfWarApp {
 
         const meta = document.createElement('div');
         meta.className = 'model-item-meta';
-        meta.textContent = `${Math.round(t.widthM * 1000)}×${Math.round(t.depthM * 1000)}×${Math.round(t.heightM * 1000)} mm · ${t.supportPlanes.length} elevated floor${t.supportPlanes.length === 1 ? '' : 's'}`;
+        const updatedText = t.glbHash && t.updatedAt ? ` · Updated ${formatShortTimestamp(t.updatedAt)}` : '';
+        meta.textContent = `${Math.round(t.widthM * 1000)}×${Math.round(t.depthM * 1000)}×${Math.round(t.heightM * 1000)} mm · ${t.supportPlanes.length} elevated floor${t.supportPlanes.length === 1 ? '' : 's'}${updatedText}`;
 
         li.append(head, meta);
         terrainList.appendChild(li);
@@ -5761,7 +5829,7 @@ class ArOfWarApp {
       return;
     }
 
-    void this.enqueueLocalOrbitScanWithOptionalNeural({
+    await this.enqueueLocalOrbitScanWithOptionalNeural({
       jobId,
       kind: archive.kind,
       name: archive.name,
@@ -5907,12 +5975,12 @@ class ArOfWarApp {
         const li = document.createElement('li');
         li.className = 'model-item';
         const usedBy = archiveUsersById.get(arch.archiveId);
-        const dateStr = new Date(arch.capturedAtMs).toLocaleString([], {
-          month: 'short',
-          day: 'numeric',
-          hour: '2-digit',
-          minute: '2-digit',
-        });
+        const capturedStr = formatShortTimestamp(arch.capturedAtMs);
+        const builtStr = arch.lastBuiltAtMs ? ` · Built ${formatShortTimestamp(arch.lastBuiltAtMs)}` : '';
+        const splatStr =
+          typeof arch.lastBuiltSplatCount === 'number' && arch.lastBuiltSplatCount > 0
+            ? ` (${arch.lastBuiltSplatCount.toLocaleString()} splats)`
+            : '';
 
         const head = document.createElement('div');
         head.className = 'model-item-head';
@@ -5921,7 +5989,7 @@ class ArOfWarApp {
         const meta = document.createElement('div');
         meta.className = 'model-item-meta';
         meta.textContent =
-          `${arch.kind.toUpperCase()} · ${arch.viewCount} views (${arch.resolutionLabel}) · ${dateStr} · ` +
+          `${arch.kind.toUpperCase()} · ${arch.viewCount} views (${arch.resolutionLabel}) · Captured ${capturedStr}${builtStr}${splatStr} · ` +
           (usedBy ? `Linked: ${usedBy.join(', ')}` : 'Unlinked (can still restore/upgrade)');
 
         const actions = document.createElement('div');

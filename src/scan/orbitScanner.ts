@@ -1382,11 +1382,15 @@ export function extractMultiViewPlaneParallaxMasks(
   kind: ScanTargetKind = 'mini',
   tagSpecs: BoardTagSpec[] = [],
   prepared?: { gains: [number, number, number][]; normRgbas: Uint8ClampedArray[] },
+  options?: { ignoreAlphaMask?: boolean },
 ): Uint8Array[] {
   if (views.every((v) => v.mask && v.mask.length === v.width * v.height)) {
     return views.map((v) => v.mask!);
   }
-  if (views.every((v) => (v.mask && v.mask.length === v.width * v.height) || (v.alphaMask && v.alphaMask.length === v.width * v.height))) {
+  if (
+    !options?.ignoreAlphaMask &&
+    views.every((v) => (v.mask && v.mask.length === v.width * v.height) || (v.alphaMask && v.alphaMask.length === v.width * v.height))
+  ) {
     return views.map((v) => extractOrbitForegroundMask(v, volume, tagSpecs));
   }
   if (views.length < 4) {
@@ -2542,8 +2546,12 @@ export async function runOrbitScanReconstruction(
     heightM: Math.max(volume.heightM, isFullSheet ? 0.19 : kind === 'mini' ? 0.14 : 0.2),
   };
 
+  const isGaussianSplat = options.outputFormat === 'gaussian-splat';
   let views = calibratedViews;
-  if (options.useNeuralMatting) {
+  // Differentiable 3DGS builds its own multi-view floor/turntable background model & photometric
+  // carving; skip single-view portrait neural matting (which shreds tabletop minis on fiducial
+  // coasters) and slow per-view monocular depth estimation for gaussian-splat output.
+  if (options.useNeuralMatting && !isGaussianSplat) {
     const matted = await precomputeNeuralMattesForViews(views, searchVolume, {
       tagSpecs: resolvedTagSpecs,
       useNeural: true,
@@ -2551,7 +2559,7 @@ export async function runOrbitScanReconstruction(
     });
     views = matted.views;
   }
-  if (options.useDepthEstimation) {
+  if (options.useDepthEstimation && !isGaussianSplat) {
     const depthRes = await precomputeDepthMapsForViews(views, searchVolume, {
       tagSpecs: resolvedTagSpecs,
       onProgress: options.onProgress,
@@ -2571,7 +2579,9 @@ export async function runOrbitScanReconstruction(
 
   options.onProgress?.(`Extracting ${views.length} plane-parallax silhouettes & carving 3D mesh...`);
   const prepared = computePerViewExposureGains(views, resolvedTagSpecs);
-  const masks = extractMultiViewPlaneParallaxMasks(views, searchVolume, kind, resolvedTagSpecs, prepared);
+  const masks = extractMultiViewPlaneParallaxMasks(views, searchVolume, kind, resolvedTagSpecs, prepared, {
+    ignoreAlphaMask: isGaussianSplat,
+  });
   const inlierMasks = inlierIdxs.map((i) => masks[i]);
 
   let diagnostics: ScanReconstructionDiagnostics | undefined;

@@ -1761,9 +1761,11 @@ export function reconstructGaussianSplatFromOrbitViews(
   const grid: GridSpec = { nx, ny, nz, px, py, pz, dx, dy, dz, xStart, yStart, zStart };
 
   options.onProgress?.('Seeding tight 3D geometry shell...');
+  // Always honor `scene.seedMasks` (multi-view floor+turntable or explicit external masks) rather
+  // than letting single-view neural `view.alphaMask` silently override and shred the hull.
   const carved = hasDepth
-    ? fuseDepthMapsToTsdf(views, projectors, scene.seedMasks, volume, grid, seedConsensus)
-    : computeVisualHullField(views, projectors, scene.seedMasks, volume, grid, seedConsensus);
+    ? fuseDepthMapsToTsdf(views, projectors, scene.seedMasks, volume, grid, seedConsensus, false)
+    : computeVisualHullField(views, projectors, scene.seedMasks, volume, grid, seedConsensus, false);
 
   if (carved.occupiedVoxels < 10) {
     throw new Error(

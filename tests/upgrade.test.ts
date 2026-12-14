@@ -38,7 +38,7 @@ import {
   subsampleGaussianSplatBuffers,
 } from '../src/render/splatRasterizer';
 import { refineSplatPoseIComMa } from '../src/pose/splatPoseRefiner';
-import { alignRelativeDepthToMetricPlane } from '../src/scan/depthEstimator';
+import { alignRelativeDepthToMetricPlane, precomputeDepthMapsForViews } from '../src/scan/depthEstimator';
 import { buildFastViewProjectors, computeVisualHullField } from '../src/scan/tsdfFusion';
 import {
   encodeGaussianSplatGlb,
@@ -2054,6 +2054,150 @@ describe('Upgrade C: 3D terrain occlusion, FoundPose 2D-3D patch PnP, Render-and
     expect(ts2).toEqual({ created: 0, updatedInPlace: 1, unchanged: 0, removed: 0 });
     expect(tEntries.get('site-a:t1')!.object).toBe(tObj);
     expect(tObj.position.x).toBeCloseTo(0.25, 6);
+  });
+
+  it('prevents shredded single-view neural alphaMasks from collapsing 3DGS scans, supports AbortSignal, and tracks archive rebuild timestamps', async () => {
+    const coasterTags = getScanCoasterTags('mini');
+    const volume: ScanVolume = { centerXM: 0, centerYM: 0, baseZM: 0, radiusM: 0.044, heightM: 0.09 };
+    const W = 128;
+    const H = 128;
+    const K = estimateCameraIntrinsics(W, H, 58);
+
+    // Build a 12-view synthetic turntable scan of an orange miniature standing on white coaster paper,
+    // then attach shredded ~0.8% foreground neural alphaMasks (simulating portrait matting failing on a coaster).
+    const views: OrbitScanView[] = [];
+    for (let i = 0; i < 12; i++) {
+      const az = (i * Math.PI * 2) / 12;
+      const elev = (i % 2 === 0 ? 32 : 48) * (Math.PI / 180);
+      const r = 0.22;
+      const eye: [number, number, number] = [
+        Math.cos(az) * Math.cos(elev) * r,
+        Math.sin(az) * Math.cos(elev) * r,
+        0.02 + Math.sin(elev) * r,
+      ];
+      const pose = makeLookAtPose(eye, [0, 0, 0.025]);
+      const rgba = new Uint8ClampedArray(W * H * 4);
+      const alphaMask = new Float32Array(W * H);
+
+      for (let py = 0; py < H; py++) {
+        for (let px = 0; px < W; px++) {
+          const idx = py * W + px;
+          const p4 = idx * 4;
+          const floorPt = unprojectPixelToPlaneZ(pose, K, px + 0.5, py + 0.5, 0);
+          const onPaper = floorPt !== null && Math.hypot(floorPt[0], floorPt[1]) < 0.095;
+          rgba[p4] = onPaper ? 205 : 62;
+          rgba[p4 + 1] = onPaper ? 203 : 54;
+          rgba[p4 + 2] = onPaper ? 200 : 48;
+          rgba[p4 + 3] = 255;
+
+          // Project a solid 30mm-diameter x 55mm-tall orange cylinder onto the coaster center
+          const camC = getCameraCenterInBoard(pose);
+          if (floorPt) {
+            const dx = floorPt[0] - camC[0];
+            const dy = floorPt[1] - camC[1];
+            const dz = floorPt[2] - camC[2];
+            for (let s = 1; s <= 36; s++) {
+              const tRay = 0.35 + (s / 36) * 0.72;
+              const wx = camC[0] + dx * tRay;
+              const wy = camC[1] + dy * tRay;
+              const wz = camC[2] + dz * tRay;
+              if (wz >= 0 && wz <= 0.055 && Math.hypot(wx, wy) <= 0.015) {
+                rgba[p4] = 195;
+                rgba[p4 + 1] = 82;
+                rgba[p4 + 2] = 32;
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      // Attach a shredded neural alphaMask covering only a tiny 5x5 px patch near the middle of the chest
+      const chest = projectBoardPoint(pose, K, [0, 0, 0.032]);
+      const cu = Math.round(chest.u);
+      const cv = Math.round(chest.v);
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          const x = cu + dx;
+          const y = cv + dy;
+          if (x >= 0 && x < W && y >= 0 && y < H) {
+            alphaMask[y * W + x] = 1.0;
+          }
+        }
+      }
+
+      views.push({
+        azimuthDeg: (az * 180) / Math.PI,
+        elevationDeg: (elev * 180) / Math.PI,
+        width: W,
+        height: H,
+        rgba,
+        alphaMask,
+        intrinsics: K,
+        pose,
+      });
+    }
+
+    const res = await runOrbitScanReconstruction(views, volume, 'mini', 'shredded-alpha-regression', {
+      outputFormat: 'gaussian-splat',
+      tagSpecs: coasterTags,
+      adaptiveResolution: false,
+      gridXY: 36,
+      gridZ: 44,
+      maxSplats: 3000,
+      optimizeEpochs: 4,
+    });
+    expect(res.reconstructionMode).toBe('gaussian-splat');
+    expect(res.splatData).toBeDefined();
+    expect(res.splatData!.count).toBeGreaterThan(250);
+    expect(res.meshData.sizeM[2]).toBeGreaterThan(0.042);
+
+    // AbortSignal short-circuits both neural precompute helpers immediately without touching views
+    const ac = new AbortController();
+    ac.abort();
+    const abortedMatte = await precomputeNeuralMattesForViews(views.slice(0, 1), volume, {
+      tagSpecs: coasterTags,
+      useNeural: true,
+      signal: ac.signal,
+    });
+    expect(abortedMatte.backend).toBe('unloaded');
+    const abortedDepth = await precomputeDepthMapsForViews(views.slice(0, 1), volume, {
+      tagSpecs: coasterTags,
+      signal: ac.signal,
+    });
+    expect(abortedDepth.backend).toBe('unloaded');
+
+    // Retained scan archive summaries preserve rebuild timestamps & splat counts
+    const archive: RetainedScanArchive = {
+      archiveId: 'rawscan-upgrade-ts',
+      kind: 'mini',
+      name: 'Kastelan Robot',
+      baseId: 'none',
+      baseRotationDeg: 0,
+      usingCoaster: true,
+      volume,
+      tagSpecs: coasterTags,
+      views: [
+        {
+          azimuthDeg: 0,
+          elevationDeg: 32,
+          width: 540,
+          height: 960,
+          jpegDataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
+          intrinsics: K,
+          pose: views[0].pose,
+        },
+      ],
+      capturedAtMs: 1700000000000,
+      lastBuiltAtMs: 1700003600000,
+      lastBuiltSplatCount: 18420,
+      byteSize: 4096,
+      reconstructionMode: 'gaussian-splat',
+    };
+    const summary = summarizeScanArchive(archive);
+    expect(summary.capturedAtMs).toBe(1700000000000);
+    expect(summary.lastBuiltAtMs).toBe(1700003600000);
+    expect(summary.lastBuiltSplatCount).toBe(18420);
   });
 });
 

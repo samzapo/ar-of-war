@@ -452,17 +452,24 @@ export async function precomputeDepthMapsForViews(
   options: DepthEstimatorOptions & {
     tagSpecs?: readonly BoardTagSpec[];
     forceRecompute?: boolean;
+    signal?: AbortSignal;
   } = {},
 ): Promise<{ views: OrbitScanView[]; backend: DepthBackend }> {
+  if (options.signal?.aborted) {
+    return { views, backend: 'unloaded' };
+  }
   const tagSpecs = options.tagSpecs ?? [];
   const estimator = getSharedDepthEstimator();
   const backend = await estimator.ensureLoaded(options);
-  if (backend === 'unavailable') {
+  if (backend === 'unavailable' || options.signal?.aborted) {
     return { views, backend };
   }
 
   const out: OrbitScanView[] = [];
   for (let i = 0; i < views.length; i++) {
+    if (options.signal?.aborted) {
+      return { views, backend };
+    }
     const v = views[i];
     if (v.depthMap && v.depthMap.length === v.width * v.height && !options.forceRecompute) {
       out.push(v);
@@ -470,6 +477,9 @@ export async function precomputeDepthMapsForViews(
     }
     options.onProgress?.(`Estimating depth map ${i + 1}/${views.length}...`);
     const aligned = await estimator.estimateViewDepth(v, volume, tagSpecs, options);
+    if (options.signal?.aborted) {
+      return { views, backend };
+    }
     out.push(aligned ? { ...v, depthMap: aligned.metricDepth } : v);
   }
   return { views: out, backend };

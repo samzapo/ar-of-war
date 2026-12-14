@@ -1459,6 +1459,9 @@ export async function executeLocalizationJob(
       dinov2Used ? { matcher, detObs } : undefined,
       getBattlefieldBoundsM(preset),
       req.selectedUnitIds,
+      options.splatBuffersByKey && options.splatBuffersByKey.size > 0
+        ? { frames: decodedSweeps, splatBuffersByKey: options.splatBuffersByKey }
+        : undefined,
     );
 
     if (options.useRenderCompare !== false && decodedSweeps.length > 0 && matchedIndices.length > 0) {
@@ -1623,6 +1626,10 @@ function relocatePlacedUnitsCore(
   },
   boardBoundsM?: [number, number, number, number],
   selectedUnitIds?: string[],
+  splatMatch?: {
+    frames: BinaryMaskFrame[];
+    splatBuffersByKey: ReadonlyMap<string, RawGaussianSplatBuffers>;
+  },
 ): { units: PlacedUnit[]; matchedCount: number; matchedIndices: number[] } {
   const out = existingUnits.map((u) => ({ ...u }));
   if (out.length === 0 || detections.length === 0) {
@@ -1731,6 +1738,7 @@ function relocatePlacedUnitsCore(
       let foundX: number | undefined;
       let foundY: number | undefined;
       let confidence = det.occupancyScore;
+      let usedVisualMatch = false;
       const obs = visual?.detObs[di];
       if (visual && obs && asset?.templates?.length) {
         const hasPatches = asset.templates.some((t) => Boolean(t.patchTokens && t.patchTokens.length > 0));
@@ -1748,12 +1756,53 @@ function relocatePlacedUnitsCore(
           }
           score += (fpMatch.confidence - 0.5) * 1.2;
           confidence = Math.min(0.99, 0.5 * det.occupancyScore + 0.5 * fpMatch.confidence);
+          usedVisualMatch = true;
         } else {
           const match = visual.matcher.matchMultiViewCrops(obs, [asset], det.estimatedDiameterM, det.estimatedHeightM);
           if (match) {
             yawRad = match.yawRad;
             score += (match.confidence - 0.5) * 1.2;
             confidence = Math.min(0.99, 0.5 * det.occupancyScore + 0.5 * match.confidence);
+            usedVisualMatch = true;
+          }
+        }
+      }
+
+      // When multiple units/detections compete and DINOv2 templates are absent, score pairs directly
+      // with a fast coarse 3DGS photometric alignment so scanned splat models disambiguate cleanly.
+      const pairCount = movableUnitIndices.length * availableDetIndices.length;
+      if (
+        !usedVisualMatch &&
+        splatMatch &&
+        splatMatch.frames.length > 0 &&
+        (movableUnitIndices.length > 1 || availableDetIndices.length > 1) &&
+        pairCount <= 16 &&
+        sizeErr < 0.09
+      ) {
+        const splatBuf =
+          (unit.glbHash ? splatMatch.splatBuffersByKey.get(unit.glbHash) : undefined) ??
+          splatMatch.splatBuffersByKey.get(unit.assetId);
+        if (splatBuf && splatBuf.count > 0) {
+          const sr = refineSplatPoseIComMa(splatBuf, splatMatch.frames, {
+            initialX: det.xM,
+            initialY: det.yM,
+            zM: det.zM,
+            initialYawRad: unit.yawRad,
+            widthM: footprint.widthM,
+            depthM: footprint.depthM,
+            heightM: unit.heightM,
+            maxShiftM: 0.02,
+            maxYawDeltaRad: Math.PI,
+            maxFrames: 2,
+            iterations: 6,
+            maxSplats: 1200,
+          });
+          score += (sr.combinedScore - 0.55) * 1.8;
+          if (sr.combinedScore > 0.45) {
+            yawRad = sr.yawRad;
+            foundX = sr.xM;
+            foundY = sr.yM;
+            confidence = Math.min(0.99, 0.45 * det.occupancyScore + 0.55 * sr.combinedScore);
           }
         }
       }
@@ -1813,8 +1862,10 @@ function refineLocalizedUnitPose(
       widthM: fp.widthM,
       depthM: fp.depthM,
       heightM: unit.heightM,
-      maxShiftM: 0.022,
+      maxShiftM: 0.028,
       maxYawDeltaRad: dinov2Used ? 0.55 : Math.PI,
+      checkFlip180: dinov2Used,
+      maxFrames: 6,
     });
     if (sr.combinedScore > 0.12) {
       unit.xM = sr.xM;

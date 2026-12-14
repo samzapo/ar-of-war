@@ -39,8 +39,13 @@ export function installFastSplatBoundsAndRaycast(splat: THREE.Object3D & Gaussia
   if (geo) {
     if (!geo.boundingBox) geo.computeBoundingBox();
     if (!geo.boundingSphere) geo.computeBoundingSphere();
-    if (!splat.boundingBox && geo.boundingBox) splat.boundingBox = geo.boundingBox.clone();
-    if (!splat.boundingSphere && geo.boundingSphere) splat.boundingSphere = geo.boundingSphere.clone();
+    if (!splat.boundingBox && geo.boundingBox) {
+      splat.boundingBox = geo.boundingBox.clone().expandByScalar(0.002);
+    }
+    if (!splat.boundingSphere && geo.boundingSphere) {
+      splat.boundingSphere = geo.boundingSphere.clone();
+      splat.boundingSphere.radius += 0.002;
+    }
   }
   if (!splat.boundingBox) splat.computeBoundingBox();
   if (!splat.boundingSphere) splat.computeBoundingSphere();
@@ -802,6 +807,55 @@ function addProceduralSilhouette(
  * - Centers X/Y at origin and places lowest vertex cleanly at Z = 0
  * - Optionally scales to match `targetHeightM` if provided.
  */
+/**
+ * Computes tight board-space bounds for an imported GLB scene.
+ * For `GaussianSplat` nodes, uses opaque splat centers directly instead of Three.js's
+ * `GaussianSplat.computeBoundingBox()`, which pads every splat isotropically by `±2 * maxScale`
+ * (~4-5 mm) and would otherwise float scanned miniatures off the board and shrink them under
+ * `targetHeightM` scaling.
+ */
+function computeTightBoardObjectBounds(root: THREE.Object3D): THREE.Box3 {
+  root.updateMatrixWorld(true);
+  const box = new THREE.Box3();
+  const pt = new THREE.Vector3();
+  const meshBox = new THREE.Box3();
+
+  root.traverse((obj) => {
+    if (isGaussianSplatNode(obj)) {
+      const posAttr = obj.splatGeometry?.getAttribute('position') as THREE.BufferAttribute | undefined;
+      if (!posAttr || posAttr.count === 0) return;
+      const colAttr = obj.splatGeometry?.getAttribute('color') as THREE.BufferAttribute | undefined;
+      const colArr = colAttr?.array as Uint8ClampedArray | Uint8Array | undefined;
+      const n = posAttr.count;
+      let addedOpaque = 0;
+      for (let i = 0; i < n; i++) {
+        if (colArr && colArr[i * 4 + 3] < 20) continue;
+        pt.set(posAttr.getX(i), posAttr.getY(i), posAttr.getZ(i)).applyMatrix4(obj.matrixWorld);
+        box.expandByPoint(pt);
+        addedOpaque++;
+      }
+      if (addedOpaque === 0) {
+        for (let i = 0; i < n; i++) {
+          pt.set(posAttr.getX(i), posAttr.getY(i), posAttr.getZ(i)).applyMatrix4(obj.matrixWorld);
+          box.expandByPoint(pt);
+        }
+      }
+      return;
+    }
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh || !mesh.geometry) return;
+    if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+    if (!mesh.geometry.boundingBox || mesh.geometry.boundingBox.isEmpty()) return;
+    meshBox.copy(mesh.geometry.boundingBox).applyMatrix4(mesh.matrixWorld);
+    box.union(meshBox);
+  });
+
+  if (box.isEmpty()) {
+    box.setFromObject(root);
+  }
+  return box;
+}
+
 export async function parseGlbToBoardObject(
   buffer: ArrayBuffer | ArrayBufferView,
   targetHeightM?: number,
@@ -828,7 +882,7 @@ export async function parseGlbToBoardObject(
   model.rotation.x = Math.PI / 2;
   model.updateMatrixWorld(true);
 
-  const box = new THREE.Box3().setFromObject(model);
+  let box = computeTightBoardObjectBounds(model);
   const size = new THREE.Vector3();
   const center = new THREE.Vector3();
   box.getSize(size);
@@ -839,7 +893,7 @@ export async function parseGlbToBoardObject(
     scale = targetHeightM / size.z;
     model.scale.multiplyScalar(scale);
     model.updateMatrixWorld(true);
-    box.setFromObject(model);
+    box = computeTightBoardObjectBounds(model);
     box.getSize(size);
     box.getCenter(center);
   }

@@ -1,5 +1,11 @@
 import {
   RawGaussianSplatBuffers,
+  SH_C1,
+  SH_C2_0,
+  SH_C2_1,
+  SH_C2_2,
+  SH_C2_3,
+  SH_C2_4,
   subsampleGaussianSplatBuffers,
 } from '../render/splatRasterizer';
 import { BoardCameraPose, CameraIntrinsics } from '../types/game';
@@ -27,6 +33,8 @@ export interface SplatPoseRefinementOptions {
   heightM: number;
   maxShiftM?: number;
   maxYawDeltaRad?: number;
+  /** Also check the 180-deg opposite yaw basin even when `maxYawDeltaRad` is tight (protects against DINOv2 front/back flips). */
+  checkFlip180?: boolean;
   maxFrames?: number;
   iterations?: number;
   maxSplats?: number;
@@ -51,6 +59,10 @@ const SRGB_TO_LIN = (() => {
   return lut;
 })();
 
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
 function normalizeAngleRad(a: number): number {
   let out = a % (2 * Math.PI);
   if (out <= -Math.PI) out += 2 * Math.PI;
@@ -62,42 +74,53 @@ function angleDiffRad(a: number, b: number): number {
   return normalizeAngleRad(a - b);
 }
 
+interface SelectedRoiSpec {
+  frame: SplatCompareFrame;
+  az: number;
+  score: number;
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  camBoard: [number, number, number];
+}
+
 interface PreparedRoiFrame {
   w: number;
   h: number;
   intrinsics: CameraIntrinsics;
   R: number[];
   t: [number, number, number];
-  tgtR: Float32Array;
-  tgtG: Float32Array;
-  tgtB: Float32Array;
+  camBoard: [number, number, number];
+  /** Target perceptual sRGB [0..1] for illumination-robust photometric gradients. */
+  tgtSR: Float32Array;
+  tgtSG: Float32Array;
+  tgtSB: Float32Array;
+  /** Target linear luminance [0..1] for closed-form per-frame exposure matching. */
+  tgtLinLum: Float32Array;
   tgtAlpha: Float32Array;
   hasRgb: boolean;
 }
 
-function prepareRoiFrames(
+function selectRoiFrameSpecs(
   frames: SplatCompareFrame[],
   opts: SplatPoseRefinementOptions,
-): PreparedRoiFrame[] {
-  const r = Math.max(0.025, Math.max(opts.widthM, opts.depthM) * 0.65);
+  maxShiftM: number,
+): SelectedRoiSpec[] {
+  // Include maxShiftM in the 3D ROI footprint so shifted initial poses never clip the miniature.
+  const r = Math.max(0.025, Math.max(opts.widthM, opts.depthM) * 0.62) + Math.min(0.032, maxShiftM);
   const corners: [number, number, number][] = [
     [opts.initialX - r, opts.initialY - r, opts.zM],
+    [opts.initialX + r, opts.initialY - r, opts.zM],
+    [opts.initialX - r, opts.initialY + r, opts.zM],
     [opts.initialX + r, opts.initialY + r, opts.zM],
-    [opts.initialX - r, opts.initialY + r, opts.zM + opts.heightM],
+    [opts.initialX - r, opts.initialY - r, opts.zM + opts.heightM],
     [opts.initialX + r, opts.initialY - r, opts.zM + opts.heightM],
+    [opts.initialX - r, opts.initialY + r, opts.zM + opts.heightM],
+    [opts.initialX + r, opts.initialY + r, opts.zM + opts.heightM],
   ];
 
-  interface ScoredFrame {
-    frame: SplatCompareFrame;
-    az: number;
-    score: number;
-    x0: number;
-    y0: number;
-    x1: number;
-    y1: number;
-  }
-
-  const eligible: ScoredFrame[] = [];
+  const eligible: SelectedRoiSpec[] = [];
   for (const f of frames) {
     const center = projectBoardPoint(f.pose, f.intrinsics, [
       opts.initialX,
@@ -149,16 +172,16 @@ function prepareRoiFrames(
     }
     if (fg < 16) continue;
 
-    const cam = getCameraCenterInBoard(f.pose);
-    const az = Math.atan2(cam[1] - opts.initialY, cam[0] - opts.initialX);
-    eligible.push({ frame: f, az, score: cw * ch + (f.rgba ? 500 : 0), x0, y0, x1, y1 });
+    const camBoard = getCameraCenterInBoard(f.pose);
+    const az = Math.atan2(camBoard[1] - opts.initialY, camBoard[0] - opts.initialX);
+    eligible.push({ frame: f, az, score: cw * ch + (f.rgba ? 500 : 0), x0, y0, x1, y1, camBoard });
   }
 
   if (eligible.length === 0) return [];
   eligible.sort((a, b) => b.score - a.score);
 
-  const maxFrames = opts.maxFrames ?? 4;
-  const chosen: ScoredFrame[] = [eligible[0]];
+  const maxFrames = opts.maxFrames ?? 6;
+  const chosen: SelectedRoiSpec[] = [eligible[0]];
   const used = new Set([0]);
   while (chosen.length < Math.min(maxFrames, eligible.length)) {
     let bestIdx = -1;
@@ -170,7 +193,7 @@ function prepareRoiFrames(
         const d = Math.abs(angleDiffRad(eligible[i].az, ch.az));
         if (d < minAng) minAng = d;
       }
-      const s = minAng / Math.PI + 0.25 * (eligible[i].score / Math.max(1, eligible[0].score));
+      const s = minAng / Math.PI + 0.22 * (eligible[i].score / Math.max(1, eligible[0].score));
       if (s > bestScore) {
         bestScore = s;
         bestIdx = i;
@@ -181,9 +204,12 @@ function prepareRoiFrames(
     chosen.push(eligible[bestIdx]);
   }
 
-  const targetMaxDim = 68;
+  return chosen;
+}
+
+function buildPreparedRoiFrames(specs: SelectedRoiSpec[], targetMaxDim: number): PreparedRoiFrame[] {
   const prepared: PreparedRoiFrame[] = [];
-  for (const ch of chosen) {
+  for (const ch of specs) {
     const f = ch.frame;
     const roiW = ch.x1 - ch.x0;
     const roiH = ch.y1 - ch.y0;
@@ -194,9 +220,10 @@ function prepareRoiFrames(
     const syF = h / roiH;
 
     const total = w * h;
-    const tgtR = new Float32Array(total);
-    const tgtG = new Float32Array(total);
-    const tgtB = new Float32Array(total);
+    const tgtSR = new Float32Array(total);
+    const tgtSG = new Float32Array(total);
+    const tgtSB = new Float32Array(total);
+    const tgtLinLum = new Float32Array(total);
     const tgtAlpha = new Float32Array(total);
     const hasRgb = Boolean(f.rgba && f.rgba.length >= f.width * f.height * 4);
     const hasAlpha = Boolean(f.alphaMask && f.alphaMask.length >= f.width * f.height);
@@ -218,9 +245,13 @@ function prepareRoiFrames(
             : 0;
         if (hasRgb) {
           const p4 = sIdx * 4;
-          tgtR[dIdx] = SRGB_TO_LIN[f.rgba![p4]];
-          tgtG[dIdx] = SRGB_TO_LIN[f.rgba![p4 + 1]];
-          tgtB[dIdx] = SRGB_TO_LIN[f.rgba![p4 + 2]];
+          const r8 = f.rgba![p4];
+          const g8 = f.rgba![p4 + 1];
+          const b8 = f.rgba![p4 + 2];
+          tgtSR[dIdx] = r8 / 255;
+          tgtSG[dIdx] = g8 / 255;
+          tgtSB[dIdx] = b8 / 255;
+          tgtLinLum[dIdx] = 0.299 * SRGB_TO_LIN[r8] + 0.587 * SRGB_TO_LIN[g8] + 0.114 * SRGB_TO_LIN[b8];
         }
       }
     }
@@ -238,9 +269,11 @@ function prepareRoiFrames(
       },
       R: f.pose.R,
       t: f.pose.t,
-      tgtR,
-      tgtG,
-      tgtB,
+      camBoard: ch.camBoard,
+      tgtSR,
+      tgtSG,
+      tgtSB,
+      tgtLinLum,
       tgtAlpha,
       hasRgb,
     });
@@ -249,35 +282,70 @@ function prepareRoiFrames(
   return prepared;
 }
 
+interface PoseEvalScratch {
+  cap: number;
+  visIdx: Int32Array;
+  visDepth: Float32Array;
+  visXc: Float32Array;
+  visYc: Float32Array;
+  visU: Float32Array;
+  visV: Float32Array;
+  visInvA: Float32Array;
+  visInvB: Float32Array;
+  visInvC: Float32Array;
+  visBaseA: Float32Array;
+  visRadX: Uint16Array;
+  visRadY: Uint16Array;
+  visColR: Float32Array;
+  visColG: Float32Array;
+  visColB: Float32Array;
+  order: Int32Array;
+}
+
+function allocPoseEvalScratch(cap: number): PoseEvalScratch {
+  return {
+    cap,
+    visIdx: new Int32Array(cap),
+    visDepth: new Float32Array(cap),
+    visXc: new Float32Array(cap),
+    visYc: new Float32Array(cap),
+    visU: new Float32Array(cap),
+    visV: new Float32Array(cap),
+    visInvA: new Float32Array(cap),
+    visInvB: new Float32Array(cap),
+    visInvC: new Float32Array(cap),
+    visBaseA: new Float32Array(cap),
+    visRadX: new Uint16Array(cap),
+    visRadY: new Uint16Array(cap),
+    visColR: new Float32Array(cap),
+    visColG: new Float32Array(cap),
+    visColB: new Float32Array(cap),
+    order: new Int32Array(cap),
+  };
+}
+
 /**
  * Differentiable forward + backward evaluation of `(xM, yM, zM, yawRad)` against prepared ROI frames
- * (iComMa-style photometric + silhouette alignment over Gaussian Splat assets).
+ * using exact EWA 3DGS projection, view-dependent SH1/SH2 colors, per-frame closed-form exposure
+ * alignment, and perceptual sRGB Charbonnier + silhouette loss.
  */
 function evaluateAndGradPose(
   splats: RawGaussianSplatBuffers,
   frames: PreparedRoiFrame[],
+  scratch: PoseEvalScratch,
   xM: number,
   yM: number,
   zM: number,
   yawRad: number,
   computeGradients: boolean,
+  useSh = true,
 ): { loss: number; iou: number; rgbScore: number; gx: number; gy: number; gyaw: number } {
-  const n = splats.count;
+  const n = Math.min(splats.count, scratch.cap);
   const cosY = Math.cos(yawRad);
   const sinY = Math.sin(yawRad);
-
-  const visIdx = new Int32Array(n);
-  const visDepth = new Float32Array(n);
-  const visXc = new Float32Array(n);
-  const visYc = new Float32Array(n);
-  const visU = new Float32Array(n);
-  const visV = new Float32Array(n);
-  const visInvA = new Float32Array(n);
-  const visInvB = new Float32Array(n);
-  const visInvC = new Float32Array(n);
-  const visBaseA = new Float32Array(n);
-  const visRadX = new Uint16Array(n);
-  const visRadY = new Uint16Array(n);
+  const hasSh1 = Boolean(useSh && splats.sh1 && splats.sh1.length >= n * 9);
+  const hasSh2 = Boolean(hasSh1 && splats.sh2 && splats.sh2.length >= n * 15);
+  const bm = splats.shBasisMatrix;
 
   let totalLoss = 0;
   let iouSum = 0;
@@ -288,7 +356,7 @@ function evaluateAndGradPose(
   let gyawSum = 0;
 
   for (const rf of frames) {
-    const { w, h, intrinsics, R, t, tgtR, tgtG, tgtB, tgtAlpha, hasRgb } = rf;
+    const { w, h, intrinsics, R, t, camBoard, tgtSR, tgtSG, tgtSB, tgtLinLum, tgtAlpha, hasRgb } = rf;
     const { fx, fy, cx, cy } = intrinsics;
     const totalPx = w * h;
 
@@ -305,6 +373,12 @@ function evaluateAndGradPose(
     const tx = R[0] * xM + R[1] * yM + R[2] * zM + t[0];
     const ty = R[3] * xM + R[4] * yM + R[5] * zM + t[1];
     const tz = R[6] * xM + R[7] * yM + R[8] * zM + t[2];
+
+    const dCamX = camBoard[0] - xM;
+    const dCamY = camBoard[1] - yM;
+    const camLocX = cosY * dCamX + sinY * dCamY;
+    const camLocY = -sinY * dCamX + cosY * dCamY;
+    const camLocZ = camBoard[2] - zM;
 
     let visCount = 0;
     for (let i = 0; i < n; i++) {
@@ -367,37 +441,81 @@ function evaluateAndGradPose(
       if (det <= 1e-8) continue;
 
       const alphaScale = Math.sqrt(Math.max(0, aBase * cBase - b * b) / det);
-      const baseA = (aByte / 255) * Math.max(0.42, alphaScale);
+      const baseA = (aByte / 255) * Math.max(0.45, alphaScale);
       if (baseA < 0.025) continue;
 
-      const radX = Math.min(24, Math.max(1, Math.ceil(Math.sqrt(Math.max(0.25, 3.8 * a)))));
-      const radY = Math.min(24, Math.max(1, Math.ceil(Math.sqrt(Math.max(0.25, 3.8 * c)))));
+      const radX = Math.min(26, Math.max(1, Math.ceil(Math.sqrt(Math.max(0.25, 4.0 * a)))));
+      const radY = Math.min(26, Math.max(1, Math.ceil(Math.sqrt(Math.max(0.25, 4.0 * c)))));
       if (u + radX < 0 || u - radX >= w || v + radY < 0 || v - radY >= h) continue;
 
       const invDet = 1 / det;
-      visIdx[visCount] = i;
-      visDepth[visCount] = z;
-      visXc[visCount] = x;
-      visYc[visCount] = y;
-      visU[visCount] = u;
-      visV[visCount] = v;
-      visInvA[visCount] = c * invDet;
-      visInvB[visCount] = -b * invDet;
-      visInvC[visCount] = a * invDet;
-      visBaseA[visCount] = baseA;
-      visRadX[visCount] = radX;
-      visRadY[visCount] = radY;
+      const c4 = i * 4;
+      let sr = splats.colorsRgba[c4] / 255;
+      let sg = splats.colorsRgba[c4 + 1] / 255;
+      let sb = splats.colorsRgba[c4 + 2] / 255;
+
+      if (hasSh1) {
+        const rx = lx - camLocX;
+        const ry = ly - camLocY;
+        const rz = lz - camLocZ;
+        const rl = Math.hypot(rx, ry, rz) || 1;
+        const nx = rx / rl;
+        const ny = ry / rl;
+        const nz = rz / rl;
+        const gxD = bm ? bm[0] * nx + bm[1] * ny + bm[2] * nz : nx;
+        const gyD = bm ? bm[3] * nx + bm[4] * ny + bm[5] * nz : nz;
+        const gzD = bm ? bm[6] * nx + bm[7] * ny + bm[8] * nz : -ny;
+        const b0 = -SH_C1 * gyD;
+        const b1 = SH_C1 * gzD;
+        const b2 = -SH_C1 * gxD;
+        const s1 = splats.sh1!;
+        const o9 = i * 9;
+        sr += b0 * s1[o9] + b1 * s1[o9 + 3] + b2 * s1[o9 + 6];
+        sg += b0 * s1[o9 + 1] + b1 * s1[o9 + 4] + b2 * s1[o9 + 7];
+        sb += b0 * s1[o9 + 2] + b1 * s1[o9 + 5] + b2 * s1[o9 + 8];
+        if (hasSh2) {
+          const b3 = SH_C2_0 * gxD * gyD;
+          const b4 = SH_C2_1 * gyD * gzD;
+          const b5 = SH_C2_2 * (2 * gzD * gzD - gxD * gxD - gyD * gyD);
+          const b6 = SH_C2_3 * gxD * gzD;
+          const b7 = SH_C2_4 * (gxD * gxD - gyD * gyD);
+          const s2 = splats.sh2!;
+          const o15 = i * 15;
+          sr += b3 * s2[o15] + b4 * s2[o15 + 3] + b5 * s2[o15 + 6] + b6 * s2[o15 + 9] + b7 * s2[o15 + 12];
+          sg += b3 * s2[o15 + 1] + b4 * s2[o15 + 4] + b5 * s2[o15 + 7] + b6 * s2[o15 + 10] + b7 * s2[o15 + 13];
+          sb += b3 * s2[o15 + 2] + b4 * s2[o15 + 5] + b5 * s2[o15 + 8] + b6 * s2[o15 + 11] + b7 * s2[o15 + 14];
+        }
+        sr = clamp(sr, 0, 1);
+        sg = clamp(sg, 0, 1);
+        sb = clamp(sb, 0, 1);
+      }
+
+      scratch.visIdx[visCount] = i;
+      scratch.visDepth[visCount] = z;
+      scratch.visXc[visCount] = x;
+      scratch.visYc[visCount] = y;
+      scratch.visU[visCount] = u;
+      scratch.visV[visCount] = v;
+      scratch.visInvA[visCount] = c * invDet;
+      scratch.visInvB[visCount] = -b * invDet;
+      scratch.visInvC[visCount] = a * invDet;
+      scratch.visBaseA[visCount] = baseA;
+      scratch.visRadX[visCount] = radX;
+      scratch.visRadY[visCount] = radY;
+      scratch.visColR[visCount] = sr;
+      scratch.visColG[visCount] = sg;
+      scratch.visColB[visCount] = sb;
       visCount++;
     }
 
     if (visCount === 0) {
-      totalLoss += 1;
+      totalLoss += 1.2;
       continue;
     }
 
-    const order = new Int32Array(visCount);
-    for (let i = 0; i < visCount; i++) order[i] = i;
-    order.sort((a, b) => visDepth[a] - visDepth[b]);
+    for (let i = 0; i < visCount; i++) scratch.order[i] = i;
+    const order = scratch.order.subarray(0, visCount);
+    order.sort((a, b) => scratch.visDepth[a] - scratch.visDepth[b]);
 
     const predR = new Float32Array(totalPx);
     const predG = new Float32Array(totalPx);
@@ -407,22 +525,20 @@ function evaluateAndGradPose(
 
     for (let oi = 0; oi < visCount; oi++) {
       const k = order[oi];
-      const i = visIdx[k];
-      const c4 = i * 4;
-      const sr = splats.colorsRgba[c4] / 255;
-      const sg = splats.colorsRgba[c4 + 1] / 255;
-      const sb = splats.colorsRgba[c4 + 2] / 255;
-      const baseA = visBaseA[k];
-      const u = visU[k];
-      const v = visV[k];
-      const invA = visInvA[k];
-      const invB = visInvB[k];
-      const invC = visInvC[k];
+      const sr = scratch.visColR[k];
+      const sg = scratch.visColG[k];
+      const sb = scratch.visColB[k];
+      const baseA = scratch.visBaseA[k];
+      const u = scratch.visU[k];
+      const v = scratch.visV[k];
+      const invA = scratch.visInvA[k];
+      const invB = scratch.visInvB[k];
+      const invC = scratch.visInvC[k];
 
-      const px0 = Math.max(0, Math.floor(u - visRadX[k]));
-      const px1 = Math.min(w - 1, Math.ceil(u + visRadX[k]));
-      const py0 = Math.max(0, Math.floor(v - visRadY[k]));
-      const py1 = Math.min(h - 1, Math.ceil(v + visRadY[k]));
+      const px0 = Math.max(0, Math.floor(u - scratch.visRadX[k]));
+      const px1 = Math.min(w - 1, Math.ceil(u + scratch.visRadX[k]));
+      const py0 = Math.max(0, Math.floor(v - scratch.visRadY[k]));
+      const py1 = Math.min(h - 1, Math.ceil(v + scratch.visRadY[k]));
 
       for (let py = py0; py <= py1; py++) {
         const dy = py + 0.5 - v;
@@ -430,12 +546,12 @@ function evaluateAndGradPose(
         for (let px = px0; px <= px1; px++) {
           const pIdx = rowOff + px;
           const T = trans[pIdx];
-          if (T < 0.02) continue;
+          if (T < 0.015) continue;
           const dx = px + 0.5 - u;
           const power = -0.5 * (invA * dx * dx + 2 * invB * dx * dy + invC * dy * dy);
-          if (power < -2.0) continue;
+          if (power < -2.1) continue;
           const alpha = Math.min(0.97, baseA * Math.exp(power));
-          if (alpha < 0.02) continue;
+          if (alpha < 0.018) continue;
 
           const weight = T * alpha;
           predR[pIdx] += weight * sr;
@@ -444,6 +560,27 @@ function evaluateAndGradPose(
           trans[pIdx] = T * (1 - alpha);
           lastTouchOrderIdx[pIdx] = oi;
         }
+      }
+    }
+
+    // Closed-form optimal linear exposure gain g for illumination invariance between scan & live play.
+    let expGain = 1.0;
+    if (hasRgb) {
+      let num = 0;
+      let den = 0;
+      let cnt = 0;
+      for (let p = 0; p < totalPx; p++) {
+        const aPred = 1 - trans[p];
+        if (tgtAlpha[p] >= 0.35 && aPred >= 0.3) {
+          const pLum = (0.299 * predR[p] + 0.587 * predG[p] + 0.114 * predB[p]) / aPred;
+          const tLum = tgtLinLum[p];
+          num += pLum * tLum;
+          den += pLum * pLum;
+          cnt++;
+        }
+      }
+      if (cnt >= 12 && den > 1e-5) {
+        expGain = clamp(num / den, 0.52, 1.9);
       }
     }
 
@@ -456,13 +593,14 @@ function evaluateAndGradPose(
     const dL_dB = computeGradients ? new Float32Array(totalPx) : null;
     const dL_dAlphaTot = computeGradients ? new Float32Array(totalPx) : null;
     const invNorm = 1 / Math.max(1, totalPx * frames.length);
+    const invGamma = 1 / 2.2;
 
     let frameLoss = 0;
     for (let p = 0; p < totalPx; p++) {
       const aPred = 1 - trans[p];
       const aTgt = tgtAlpha[p];
       const aDiff = aPred - aTgt;
-      frameLoss += 0.9 * aDiff * aDiff;
+      frameLoss += 1.05 * aDiff * aDiff;
 
       const pOn = aPred > 0.35;
       const tOn = aTgt > 0.35;
@@ -470,23 +608,35 @@ function evaluateAndGradPose(
       if (pOn || tOn) union++;
 
       if (dL_dAlphaTot) {
-        dL_dAlphaTot[p] = 2 * 0.9 * aDiff * invNorm;
+        dL_dAlphaTot[p] = 2 * 1.05 * aDiff * invNorm;
       }
 
       if (hasRgb && aTgt >= 0.35 && aPred >= 0.25) {
-        const dr = predR[p] - tgtR[p];
-        const dg = predG[p] - tgtG[p];
-        const db = predB[p] - tgtB[p];
-        const sq = Math.sqrt(dr * dr + dg * dg + db * db + 1e-4);
-        frameLoss += 1.45 * sq;
+        // Compare exposure-aligned predicted color against target in perceptual sRGB space so dark
+        // paint (purple cloaks, grey bases) and bright metallic highlights both drive sharp gradients.
+        const gR = expGain * predR[p];
+        const gG = expGain * predG[p];
+        const gB = expGain * predB[p];
+        const cR = clamp(gR, 1e-4, 1);
+        const cG = clamp(gG, 1e-4, 1);
+        const cB = clamp(gB, 1e-4, 1);
+        const pSR = Math.pow(cR, invGamma);
+        const pSG = Math.pow(cG, invGamma);
+        const pSB = Math.pow(cB, invGamma);
+
+        const dr = pSR - tgtSR[p];
+        const dg = pSG - tgtSG[p];
+        const db = pSB - tgtSB[p];
+        const sq = Math.sqrt(dr * dr + dg * dg + db * db + 0.0025);
+        frameLoss += 1.25 * sq;
         rgbErrSum += (Math.abs(dr) + Math.abs(dg) + Math.abs(db)) / 3;
         rgbCnt++;
 
         if (dL_dR && dL_dG && dL_dB) {
-          const wRgb = (1.45 * invNorm) / sq;
-          dL_dR[p] = wRgb * dr;
-          dL_dG[p] = wRgb * dg;
-          dL_dB[p] = wRgb * db;
+          const wRgb = (1.25 * invNorm) / sq;
+          dL_dR[p] = gR > 1e-4 && gR < 1 ? wRgb * dr * expGain * Math.min(6.0, (pSR / cR) * invGamma) : 0;
+          dL_dG[p] = gG > 1e-4 && gG < 1 ? wRgb * dg * expGain * Math.min(6.0, (pSG / cG) * invGamma) : 0;
+          dL_dB[p] = gB > 1e-4 && gB < 1 ? wRgb * db * expGain * Math.min(6.0, (pSB / cB) * invGamma) : 0;
         }
       }
     }
@@ -494,7 +644,7 @@ function evaluateAndGradPose(
     totalLoss += frameLoss / totalPx;
     iouSum += union > 0 ? inter / union : 0;
     if (rgbCnt > 0) {
-      rgbSimSum += Math.max(0, 1 - (rgbErrSum / rgbCnt) * 2.2);
+      rgbSimSum += Math.max(0, 1 - (rgbErrSum / rgbCnt) * 2.5);
       rgbFrames++;
     }
 
@@ -508,25 +658,24 @@ function evaluateAndGradPose(
 
     for (let oi = visCount - 1; oi >= 0; oi--) {
       const k = order[oi];
-      const i = visIdx[k];
-      const c4 = i * 4;
-      const sr = splats.colorsRgba[c4] / 255;
-      const sg = splats.colorsRgba[c4 + 1] / 255;
-      const sb = splats.colorsRgba[c4 + 2] / 255;
-      const baseA = visBaseA[k];
-      const u = visU[k];
-      const v = visV[k];
-      const z = visDepth[k];
-      const xCam = visXc[k];
-      const yCam = visYc[k];
-      const invA = visInvA[k];
-      const invB = visInvB[k];
-      const invC = visInvC[k];
+      const i = scratch.visIdx[k];
+      const sr = scratch.visColR[k];
+      const sg = scratch.visColG[k];
+      const sb = scratch.visColB[k];
+      const baseA = scratch.visBaseA[k];
+      const u = scratch.visU[k];
+      const v = scratch.visV[k];
+      const z = scratch.visDepth[k];
+      const xCam = scratch.visXc[k];
+      const yCam = scratch.visYc[k];
+      const invA = scratch.visInvA[k];
+      const invB = scratch.visInvB[k];
+      const invC = scratch.visInvC[k];
 
-      const px0 = Math.max(0, Math.floor(u - visRadX[k]));
-      const px1 = Math.min(w - 1, Math.ceil(u + visRadX[k]));
-      const py0 = Math.max(0, Math.floor(v - visRadY[k]));
-      const py1 = Math.min(h - 1, Math.ceil(v + visRadY[k]));
+      const px0 = Math.max(0, Math.floor(u - scratch.visRadX[k]));
+      const px1 = Math.min(w - 1, Math.ceil(u + scratch.visRadX[k]));
+      const py0 = Math.max(0, Math.floor(v - scratch.visRadY[k]));
+      const py1 = Math.min(h - 1, Math.ceil(v + scratch.visRadY[k]));
 
       let gU = 0;
       let gV = 0;
@@ -539,9 +688,9 @@ function evaluateAndGradPose(
 
           const dx = px + 0.5 - u;
           const power = -0.5 * (invA * dx * dx + 2 * invB * dx * dy + invC * dy * dy);
-          if (power < -2.0) continue;
+          if (power < -2.1) continue;
           const alpha = Math.min(0.97, baseA * Math.exp(power));
-          if (alpha < 0.02) continue;
+          if (alpha < 0.018) continue;
 
           const oneMinusAlpha = 1 - alpha;
           const Tbefore = transCur[pIdx] / Math.max(0.03, oneMinusAlpha);
@@ -596,21 +745,111 @@ function evaluateAndGradPose(
   };
 }
 
+function runAdamSE2(
+  splats: RawGaussianSplatBuffers,
+  frames: PreparedRoiFrame[],
+  scratch: PoseEvalScratch,
+  startX: number,
+  startY: number,
+  zM: number,
+  startYaw: number,
+  anchorX: number,
+  anchorY: number,
+  anchorYaw: number,
+  maxShiftM: number,
+  maxYawDeltaRad: number,
+  allowFlip180: boolean,
+  steps: number,
+  lrXyStart: number,
+  lrXyEnd: number,
+  lrYawStart: number,
+  lrYawEnd: number,
+  updateYaw: boolean,
+  useSh: boolean,
+): { xM: number; yM: number; yawRad: number; evalRes: ReturnType<typeof evaluateAndGradPose> } {
+  let curX = startX;
+  let curY = startY;
+  let curYaw = normalizeAngleRad(startYaw);
+  let bestX = curX;
+  let bestY = curY;
+  let bestYaw = curYaw;
+  let bestEval = evaluateAndGradPose(splats, frames, scratch, curX, curY, zM, curYaw, false, useSh);
+
+  let mx = 0, vx = 0, my = 0, vy = 0, mw = 0, vw = 0;
+  const beta1 = 0.85;
+  const beta2 = 0.99;
+  const eps = 1e-8;
+
+  for (let step = 1; step <= steps; step++) {
+    const ev = evaluateAndGradPose(splats, frames, scratch, curX, curY, zM, curYaw, true, useSh);
+    if (ev.loss < bestEval.loss) {
+      bestEval = ev;
+      bestX = curX;
+      bestY = curY;
+      bestYaw = curYaw;
+    }
+
+    const prog = steps > 1 ? (step - 1) / (steps - 1) : 1;
+    const cosDecay = 0.5 * (1 + Math.cos(Math.PI * prog));
+    const lrXy = lrXyEnd + (lrXyStart - lrXyEnd) * cosDecay;
+    const lrYaw = lrYawEnd + (lrYawStart - lrYawEnd) * cosDecay;
+
+    const b1 = 1 - Math.pow(beta1, step);
+    const b2 = 1 - Math.pow(beta2, step);
+
+    mx = beta1 * mx + (1 - beta1) * ev.gx;
+    vx = beta2 * vx + (1 - beta2) * ev.gx * ev.gx;
+    my = beta1 * my + (1 - beta1) * ev.gy;
+    vy = beta2 * vy + (1 - beta2) * ev.gy * ev.gy;
+
+    const dx = (lrXy * (mx / b1)) / (Math.sqrt(vx / b2) + eps);
+    const dy = (lrXy * (my / b1)) / (Math.sqrt(vy / b2) + eps);
+    curX = clamp(curX - dx, anchorX - maxShiftM, anchorX + maxShiftM);
+    curY = clamp(curY - dy, anchorY - maxShiftM, anchorY + maxShiftM);
+
+    if (updateYaw) {
+      mw = beta1 * mw + (1 - beta1) * ev.gyaw;
+      vw = beta2 * vw + (1 - beta2) * ev.gyaw * ev.gyaw;
+      const dw = (lrYaw * (mw / b1)) / (Math.sqrt(vw / b2) + eps);
+      const nextYaw = normalizeAngleRad(curYaw - dw);
+      const dOrig = Math.abs(angleDiffRad(nextYaw, anchorYaw));
+      const dFlip = allowFlip180 ? Math.abs(angleDiffRad(nextYaw, normalizeAngleRad(anchorYaw + Math.PI))) : Infinity;
+      if (Math.min(dOrig, dFlip) <= maxYawDeltaRad) {
+        curYaw = nextYaw;
+      }
+    }
+  }
+
+  const finalEval = evaluateAndGradPose(splats, frames, scratch, curX, curY, zM, curYaw, false, useSh);
+  if (finalEval.loss < bestEval.loss) {
+    bestEval = finalEval;
+    bestX = curX;
+    bestY = curY;
+    bestYaw = curYaw;
+  }
+
+  return { xM: bestX, yM: bestY, yawRad: bestYaw, evalRes: bestEval };
+}
+
 /**
  * Refines a miniature's planar `(xM, yM, yawRad)` pose against multi-view camera frames
- * using iComMa-style differentiable Gaussian Splat photometric + silhouette inversion.
+ * using 3-stage coarse-to-fine differentiable 3DGS photometric + silhouette inversion:
+ *  0. Fast XY translation pre-alignment (removes large initial shift before yaw testing),
+ *  1. 12-angle coarse yaw sweep + multi-hypothesis Top-3 joint SE(2) refinement (escapes 180 deg traps),
+ *  2. High-detail fine SE(2) polish with exposure-invariant perceptual sRGB + view-dependent SH1/SH2.
  */
 export function refineSplatPoseIComMa(
   rawSplats: RawGaussianSplatBuffers,
   frames: SplatCompareFrame[],
   options: SplatPoseRefinementOptions,
 ): SplatPoseRefinementResult {
-  const maxShiftM = options.maxShiftM ?? 0.024;
+  const maxShiftM = options.maxShiftM ?? 0.026;
   const maxYawDeltaRad = options.maxYawDeltaRad ?? Math.PI;
+  const allowFlip180 = Boolean(options.checkFlip180) || maxYawDeltaRad >= Math.PI - 0.15;
   const iterations = options.iterations ?? 16;
 
-  const prepared = prepareRoiFrames(frames, options);
-  if (prepared.length === 0 || rawSplats.count === 0) {
+  const specs = selectRoiFrameSpecs(frames, options, maxShiftM);
+  if (specs.length === 0 || rawSplats.count === 0) {
     return {
       xM: options.initialX,
       yM: options.initialY,
@@ -622,107 +861,154 @@ export function refineSplatPoseIComMa(
     };
   }
 
-  const splats = subsampleGaussianSplatBuffers(rawSplats, options.maxSplats ?? 2200);
+  const fineMaxSplats = Math.min(rawSplats.count, options.maxSplats ?? 3600);
+  const coarseMaxSplats = Math.min(fineMaxSplats, 1400);
+  const fineSplats = subsampleGaussianSplatBuffers(rawSplats, fineMaxSplats);
+  const coarseSplats =
+    coarseMaxSplats < fineSplats.count ? subsampleGaussianSplatBuffers(rawSplats, coarseMaxSplats) : fineSplats;
 
-  let bestX = options.initialX;
-  let bestY = options.initialY;
-  let bestYaw = normalizeAngleRad(options.initialYawRad);
-  let bestEval = evaluateAndGradPose(splats, prepared, bestX, bestY, options.zM, bestYaw, false);
+  const coarseFrames = buildPreparedRoiFrames(specs, 52);
+  const fineFrames = buildPreparedRoiFrames(specs, 84);
+  const scratch = allocPoseEvalScratch(fineSplats.count);
 
-  // 1. Coarse yaw hypothesis sweep within allowed angular window (resolves 180 deg symmetry).
+  const initYaw = normalizeAngleRad(options.initialYawRad);
+
+  // Stage 0: Fast XY-only pre-alignment on coarse splats so the coarse yaw sweep evaluates near the true center.
+  const preAlign = runAdamSE2(
+    coarseSplats,
+    coarseFrames,
+    scratch,
+    options.initialX,
+    options.initialY,
+    options.zM,
+    initYaw,
+    options.initialX,
+    options.initialY,
+    initYaw,
+    maxShiftM,
+    maxYawDeltaRad,
+    allowFlip180,
+    6,
+    0.0042,
+    0.0012,
+    0,
+    0,
+    false,
+    false,
+  );
+  const preX = preAlign.xM;
+  const preY = preAlign.yM;
+
+  // Stage 1a: 12-angle (30 deg) coarse yaw sweep at pre-aligned XY.
   const yawCandidates: number[] = [];
   if (maxYawDeltaRad >= Math.PI - 0.15) {
-    for (let k = 0; k < 8; k++) {
-      yawCandidates.push(normalizeAngleRad(options.initialYawRad + (k * Math.PI) / 4));
+    for (let k = 0; k < 12; k++) {
+      yawCandidates.push(normalizeAngleRad(initYaw + (k * Math.PI) / 6));
     }
   } else {
     for (const frac of [-1, -0.5, 0, 0.5, 1]) {
-      yawCandidates.push(normalizeAngleRad(options.initialYawRad + frac * maxYawDeltaRad));
+      yawCandidates.push(normalizeAngleRad(initYaw + frac * maxYawDeltaRad));
+    }
+    if (options.checkFlip180) {
+      const flipCenter = normalizeAngleRad(initYaw + Math.PI);
+      for (const frac of [-0.5, 0, 0.5]) {
+        yawCandidates.push(normalizeAngleRad(flipCenter + frac * maxYawDeltaRad));
+      }
     }
   }
+
+  const scoredYaws: Array<{ yaw: number; loss: number }> = [];
   for (const candYaw of yawCandidates) {
-    if (Math.abs(angleDiffRad(candYaw, bestYaw)) < 0.05) continue;
-    const ev = evaluateAndGradPose(
-      splats,
-      prepared,
+    const ev = evaluateAndGradPose(coarseSplats, coarseFrames, scratch, preX, preY, options.zM, candYaw, false, true);
+    scoredYaws.push({ yaw: candYaw, loss: ev.loss });
+  }
+  scoredYaws.sort((a, b) => a.loss - b.loss);
+
+  // Pick up to 3 distinct yaw basins (>= 40 deg apart), explicitly guaranteeing the 180 deg opposite basin is tested.
+  const topHypotheses: number[] = [];
+  for (const sy of scoredYaws) {
+    if (topHypotheses.every((h) => Math.abs(angleDiffRad(sy.yaw, h)) >= 0.7)) {
+      topHypotheses.push(sy.yaw);
+      if (topHypotheses.length >= 3) break;
+    }
+  }
+  if (allowFlip180 && topHypotheses.length > 0) {
+    const oppYaw = normalizeAngleRad(topHypotheses[0] + Math.PI);
+    const hasOpp = topHypotheses.some((h) => Math.abs(angleDiffRad(oppYaw, h)) < 0.7);
+    if (!hasOpp) {
+      if (topHypotheses.length >= 3) topHypotheses[2] = oppYaw;
+      else topHypotheses.push(oppYaw);
+    }
+  }
+
+  // Stage 1b: Joint SE(2) coarse refinement of each top yaw hypothesis to definitively break 180 deg symmetry.
+  let winner = {
+    xM: preX,
+    yM: preY,
+    yawRad: topHypotheses[0] ?? initYaw,
+    loss: Infinity,
+  };
+  for (const hypYaw of topHypotheses) {
+    const res = runAdamSE2(
+      coarseSplats,
+      coarseFrames,
+      scratch,
+      preX,
+      preY,
+      options.zM,
+      hypYaw,
       options.initialX,
       options.initialY,
-      options.zM,
-      candYaw,
-      false,
+      initYaw,
+      maxShiftM,
+      maxYawDeltaRad,
+      allowFlip180,
+      8,
+      0.0028,
+      0.0008,
+      0.085,
+      0.022,
+      true,
+      true,
     );
-    if (ev.loss < bestEval.loss) {
-      bestEval = ev;
-      bestYaw = candYaw;
+    if (res.evalRes.loss < winner.loss) {
+      winner = { xM: res.xM, yM: res.yM, yawRad: res.yawRad, loss: res.evalRes.loss };
     }
   }
 
-  // 2. Differentiable SE(2) Adam optimization using exact 3DGS backward gradients.
-  let curX = bestX;
-  let curY = bestY;
-  let curYaw = bestYaw;
-  let mx = 0;
-  let vx = 0;
-  let my = 0;
-  let vy = 0;
-  let mw = 0;
-  let vw = 0;
+  // Stage 2: High-resolution fine SE(2) polish using spatially-stratified splats + SH1/SH2.
+  const fineSteps = Math.max(6, Math.min(20, Math.round(iterations * 0.75)));
+  const polished = runAdamSE2(
+    fineSplats,
+    fineFrames,
+    scratch,
+    winner.xM,
+    winner.yM,
+    options.zM,
+    winner.yawRad,
+    options.initialX,
+    options.initialY,
+    initYaw,
+    maxShiftM,
+    maxYawDeltaRad,
+    allowFlip180,
+    fineSteps,
+    0.0018,
+    0.0003,
+    0.048,
+    0.008,
+    true,
+    true,
+  );
 
-  const beta1 = 0.85;
-  const beta2 = 0.99;
-  const eps = 1e-8;
-  const lrXy = 0.0022;
-  const lrYaw = 0.08;
-
-  for (let step = 1; step <= iterations; step++) {
-    const ev = evaluateAndGradPose(splats, prepared, curX, curY, options.zM, curYaw, true);
-    if (ev.loss < bestEval.loss) {
-      bestEval = ev;
-      bestX = curX;
-      bestY = curY;
-      bestYaw = curYaw;
-    }
-
-    const b1 = 1 - Math.pow(beta1, step);
-    const b2 = 1 - Math.pow(beta2, step);
-
-    mx = beta1 * mx + (1 - beta1) * ev.gx;
-    vx = beta2 * vx + (1 - beta2) * ev.gx * ev.gx;
-    my = beta1 * my + (1 - beta1) * ev.gy;
-    vy = beta2 * vy + (1 - beta2) * ev.gy * ev.gy;
-    mw = beta1 * mw + (1 - beta1) * ev.gyaw;
-    vw = beta2 * vw + (1 - beta2) * ev.gyaw * ev.gyaw;
-
-    const dx = ((lrXy * (mx / b1)) / (Math.sqrt(vx / b2) + eps));
-    const dy = ((lrXy * (my / b1)) / (Math.sqrt(vy / b2) + eps));
-    const dw = ((lrYaw * (mw / b1)) / (Math.sqrt(vw / b2) + eps));
-
-    curX = Math.max(options.initialX - maxShiftM, Math.min(options.initialX + maxShiftM, curX - dx));
-    curY = Math.max(options.initialY - maxShiftM, Math.min(options.initialY + maxShiftM, curY - dy));
-
-    const nextYaw = normalizeAngleRad(curYaw - dw);
-    const deltaInit = angleDiffRad(nextYaw, options.initialYawRad);
-    if (Math.abs(deltaInit) <= maxYawDeltaRad) {
-      curYaw = nextYaw;
-    }
-  }
-
-  const finalEval = evaluateAndGradPose(splats, prepared, curX, curY, options.zM, curYaw, false);
-  if (finalEval.loss < bestEval.loss) {
-    bestEval = finalEval;
-    bestX = curX;
-    bestY = curY;
-    bestYaw = curYaw;
-  }
-
-  const combinedScore = 0.62 * bestEval.rgbScore + 0.38 * bestEval.iou;
+  const combinedScore = 0.58 * polished.evalRes.rgbScore + 0.42 * polished.evalRes.iou;
   return {
-    xM: bestX,
-    yM: bestY,
-    yawRad: bestYaw,
-    photometricScore: bestEval.rgbScore,
-    iouScore: bestEval.iou,
+    xM: polished.xM,
+    yM: polished.yM,
+    yawRad: polished.yawRad,
+    photometricScore: polished.evalRes.rgbScore,
+    iouScore: polished.evalRes.iou,
     combinedScore,
-    iterations,
+    iterations: fineSteps,
   };
 }

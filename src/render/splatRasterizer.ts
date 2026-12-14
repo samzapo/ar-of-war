@@ -13,7 +13,23 @@ export interface RawGaussianSplatBuffers {
   covariances: Float32Array;
   /** Interleaved linear RGBA bytes [0..255], length = count * 4. */
   colorsRgba: Uint8ClampedArray;
+  /** Optional unpacked SH degree-1 RGB coefficients (9 floats/splat, glTF SH frame). */
+  sh1?: Float32Array;
+  /** Optional unpacked SH degree-2 RGB coefficients (15 floats/splat, glTF SH frame). */
+  sh2?: Float32Array;
+  /**
+   * Optional 3x3 row-major rotation mapping unit-local Board Z-up ray direction `(dx, dy, dz)`
+   * to the glTF SH frame (default `(dx, dz, -dy)` for standard +90 deg X-rotated glTF).
+   */
+  shBasisMatrix?: Float32Array;
 }
+
+export const SH_C1 = 0.4886025119029199;
+export const SH_C2_0 = 1.0925484305920792;
+export const SH_C2_1 = -1.0925484305920792;
+export const SH_C2_2 = 0.31539156525252005;
+export const SH_C2_3 = -1.0925484305920792;
+export const SH_C2_4 = 0.5462742152960396;
 
 export interface RasterizeSplatOptions {
   width: number;
@@ -86,8 +102,12 @@ export function extractGaussianSplatBuffersFromObject(root: THREE.Object3D): Raw
     pos: THREE.BufferAttribute;
     cov: THREE.BufferAttribute;
     col: THREE.BufferAttribute;
+    sh1?: Uint32Array;
+    sh2?: Uint32Array;
   }> = [];
   let totalCount = 0;
+  let anySh1 = false;
+  let anySh2 = false;
 
   root.traverse((obj) => {
     const gObj = obj as unknown as {
@@ -99,7 +119,13 @@ export function extractGaussianSplatBuffersFromObject(root: THREE.Object3D): Raw
     const cov = gObj.splatGeometry.getAttribute('covariance') as THREE.BufferAttribute | undefined;
     const col = gObj.splatGeometry.getAttribute('color') as THREE.BufferAttribute | undefined;
     if (!pos || !cov || !col || pos.count <= 0) return;
-    splatNodes.push({ matrixWorld: obj.matrixWorld, pos, cov, col });
+    const sh1Attr = gObj.splatGeometry.getAttribute('sphericalHarmonics1') as THREE.BufferAttribute | undefined;
+    const sh2Attr = gObj.splatGeometry.getAttribute('sphericalHarmonics2') as THREE.BufferAttribute | undefined;
+    const sh1 = sh1Attr?.array instanceof Uint32Array ? sh1Attr.array : undefined;
+    const sh2 = sh2Attr?.array instanceof Uint32Array ? sh2Attr.array : undefined;
+    if (sh1) anySh1 = true;
+    if (sh2) anySh2 = true;
+    splatNodes.push({ matrixWorld: obj.matrixWorld, pos, cov, col, sh1, sh2 });
     totalCount += pos.count;
   });
 
@@ -108,7 +134,24 @@ export function extractGaussianSplatBuffersFromObject(root: THREE.Object3D): Raw
   const centers = new Float32Array(totalCount * 3);
   const covariances = new Float32Array(totalCount * 6);
   const colorsRgba = new Uint8ClampedArray(totalCount * 4);
+  const outSh1 = anySh1 ? new Float32Array(totalCount * 9) : undefined;
+  const outSh2 = anySh2 ? new Float32Array(totalCount * 15) : undefined;
   const tmpPt = new THREE.Vector3();
+
+  // Extract inverse orthonormal rotation of the primary splat node so Board Z-up rays
+  // map accurately into the glTF SH frame regardless of base rotation.
+  let shBasisMatrix: Float32Array | undefined;
+  if (anySh1 || anySh2) {
+    const e0 = splatNodes[0].matrixWorld.elements;
+    const l0 = Math.hypot(e0[0], e0[1], e0[2]) || 1;
+    const l1 = Math.hypot(e0[4], e0[5], e0[6]) || 1;
+    const l2 = Math.hypot(e0[8], e0[9], e0[10]) || 1;
+    shBasisMatrix = new Float32Array([
+      e0[0] / l0, e0[1] / l0, e0[2] / l0,
+      e0[4] / l1, e0[5] / l1, e0[6] / l1,
+      e0[8] / l2, e0[9] / l2, e0[10] / l2,
+    ]);
+  }
 
   let writeIdx = 0;
   for (const node of splatNodes) {
@@ -123,6 +166,9 @@ export function extractGaussianSplatBuffersFromObject(root: THREE.Object3D): Raw
     const a20 = e[2];
     const a21 = e[6];
     const a22 = e[10];
+
+    const sh1Bytes = node.sh1 ? new Uint8Array(node.sh1.buffer, node.sh1.byteOffset, node.sh1.byteLength) : null;
+    const sh2Bytes = node.sh2 ? new Uint8Array(node.sh2.buffer, node.sh2.byteOffset, node.sh2.byteLength) : null;
 
     const n = node.pos.count;
     for (let i = 0; i < n; i++) {
@@ -167,33 +213,123 @@ export function extractGaussianSplatBuffersFromObject(root: THREE.Object3D): Raw
       colorsRgba[o4 + 2] = srcCol[i * 4 + 2];
       colorsRgba[o4 + 3] = srcCol[i * 4 + 3];
 
+      if (outSh1 && sh1Bytes) {
+        const sOff = i * 12; // 3 uint32 words = 12 bytes per splat
+        const dOff = writeIdx * 9;
+        for (let c = 0; c < 9; c++) {
+          outSh1[dOff + c] = (sh1Bytes[sOff + c] - 128) / 128;
+        }
+      }
+      if (outSh2 && sh2Bytes) {
+        const sOff = i * 16; // 4 uint32 words = 16 bytes per splat
+        const dOff = writeIdx * 15;
+        for (let c = 0; c < 15; c++) {
+          outSh2[dOff + c] = (sh2Bytes[sOff + c] - 128) / 128;
+        }
+      }
+
       writeIdx++;
     }
   }
 
-  return { count: totalCount, centers, covariances, colorsRgba };
+  return {
+    count: totalCount,
+    centers,
+    covariances,
+    colorsRgba,
+    ...(outSh1 ? { sh1: outSh1 } : {}),
+    ...(outSh2 ? { sh2: outSh2 } : {}),
+    ...(shBasisMatrix ? { shBasisMatrix } : {}),
+  };
 }
 
 /**
- * Downsamples `RawGaussianSplatBuffers` deterministically to at most `maxCount` splats
- * (scaling covariance areas proportionally so visual coverage stays continuous).
+ * Downsamples `RawGaussianSplatBuffers` deterministically to at most `maxCount` splats using
+ * spatial-stratified importance selection (preferring opaque, visually prominent surface splats
+ * evenly distributed across the 3D surface and widening covariance areas to keep continuous,
+ * hole-free silhouettes).
  */
 export function subsampleGaussianSplatBuffers(
   src: RawGaussianSplatBuffers,
   maxCount: number,
 ): RawGaussianSplatBuffers {
   if (src.count <= maxCount || maxCount <= 0) return src;
-  const step = src.count / maxCount;
-  // Slightly widen covariance variance to keep smooth hole-free coverage when subsampling.
-  const covScale = Math.min(2.4, Math.sqrt(step));
+  const n = src.count;
 
-  const outCount = Math.min(src.count, maxCount);
+  // Compute bounding box & per-splat visual importance = opacity * spatial extent.
+  let minX = Infinity, maxX = -Infinity;
+  let minY = Infinity, maxY = -Infinity;
+  let minZ = Infinity, maxZ = -Infinity;
+  const scores = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const x = src.centers[i * 3];
+    const y = src.centers[i * 3 + 1];
+    const z = src.centers[i * 3 + 2];
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (y < minY) minY = y; if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+    const alpha = src.colorsRgba[i * 4 + 3] / 255;
+    const o6 = i * 6;
+    const tr = Math.max(1e-9, src.covariances[o6] + src.covariances[o6 + 3] + src.covariances[o6 + 5]);
+    scores[i] = alpha * Math.sqrt(tr);
+  }
+
+  const spanX = Math.max(0.005, maxX - minX);
+  const spanY = Math.max(0.005, maxY - minY);
+  const spanZ = Math.max(0.005, maxZ - minZ);
+  // Target surface voxel grid (~2D manifold across the bounding surface) so every limb/detail gets coverage.
+  const surfArea = 2 * (spanX * spanY + spanY * spanZ + spanZ * spanX);
+  const cellPitch = Math.max(0.0005, Math.sqrt(surfArea / Math.max(64, maxCount * 1.15)));
+  const nx = Math.max(1, Math.min(256, Math.ceil(spanX / cellPitch)));
+  const ny = Math.max(1, Math.min(256, Math.ceil(spanY / cellPitch)));
+  const invCell = 1 / cellPitch;
+
+  const bestPerCell = new Map<number, number>();
+  for (let i = 0; i < n; i++) {
+    if (src.colorsRgba[i * 4 + 3] < 16) continue;
+    const gx = Math.min(nx - 1, Math.max(0, Math.floor((src.centers[i * 3] - minX) * invCell)));
+    const gy = Math.min(ny - 1, Math.max(0, Math.floor((src.centers[i * 3 + 1] - minY) * invCell)));
+    const gz = Math.max(0, Math.floor((src.centers[i * 3 + 2] - minZ) * invCell));
+    const key = gz * nx * ny + gy * nx + gx;
+    const prev = bestPerCell.get(key);
+    if (prev === undefined || scores[i] > scores[prev]) {
+      bestPerCell.set(key, i);
+    }
+  }
+
+  let selected: number[];
+  const cellWinners = Array.from(bestPerCell.values());
+  if (cellWinners.length >= maxCount) {
+    // Keep spatially distributed winners prioritized slightly by importance, striding evenly if dense.
+    cellWinners.sort((a, b) => scores[b] - scores[a]);
+    selected = cellWinners.slice(0, maxCount);
+  } else {
+    const picked = new Uint8Array(n);
+    selected = cellWinners.slice();
+    for (const idx of selected) picked[idx] = 1;
+    const remaining: number[] = [];
+    for (let i = 0; i < n; i++) {
+      if (!picked[i] && src.colorsRgba[i * 4 + 3] >= 16) remaining.push(i);
+    }
+    remaining.sort((a, b) => scores[b] - scores[a]);
+    const need = Math.min(remaining.length, maxCount - selected.length);
+    for (let k = 0; k < need; k++) selected.push(remaining[k]);
+  }
+
+  const outCount = Math.min(n, selected.length);
+  if (outCount === 0) return src;
+  const ratio = n / outCount;
+  // Widen 2D surface covariance proportionally so downsampled splats remain hole-free.
+  const covScale = Math.min(3.4, Math.pow(ratio, 0.65));
+
   const centers = new Float32Array(outCount * 3);
   const covariances = new Float32Array(outCount * 6);
   const colorsRgba = new Uint8ClampedArray(outCount * 4);
+  const sh1 = src.sh1 ? new Float32Array(outCount * 9) : undefined;
+  const sh2 = src.sh2 ? new Float32Array(outCount * 15) : undefined;
 
   for (let i = 0; i < outCount; i++) {
-    const si = Math.min(src.count - 1, Math.floor(i * step));
+    const si = selected[i];
     const s3 = si * 3;
     const d3 = i * 3;
     centers[d3] = src.centers[s3];
@@ -212,9 +348,24 @@ export function subsampleGaussianSplatBuffers(
     colorsRgba[d4 + 1] = src.colorsRgba[s4 + 1];
     colorsRgba[d4 + 2] = src.colorsRgba[s4 + 2];
     colorsRgba[d4 + 3] = src.colorsRgba[s4 + 3];
+
+    if (sh1 && src.sh1) {
+      sh1.set(src.sh1.subarray(si * 9, si * 9 + 9), i * 9);
+    }
+    if (sh2 && src.sh2) {
+      sh2.set(src.sh2.subarray(si * 15, si * 15 + 15), i * 15);
+    }
   }
 
-  return { count: outCount, centers, covariances, colorsRgba };
+  return {
+    count: outCount,
+    centers,
+    covariances,
+    colorsRgba,
+    ...(sh1 ? { sh1 } : {}),
+    ...(sh2 ? { sh2 } : {}),
+    ...(src.shBasisMatrix ? { shBasisMatrix: src.shBasisMatrix } : {}),
+  };
 }
 
 /**
@@ -416,13 +567,61 @@ export function rasterizeGaussianSplatBuffers(
   const trans = new Float32Array(totalPx).fill(1);
   const hasInitDepth = Boolean(options.initialDepthM);
 
+  const hasSh1 = Boolean(buffers.sh1 && buffers.sh1.length >= buffers.count * 9);
+  const hasSh2 = Boolean(hasSh1 && buffers.sh2 && buffers.sh2.length >= buffers.count * 15);
+  // Camera center in object-local Board Z-up frame for view-dependent SH evaluation.
+  const camBoardX = -(R[0] * t[0] + R[3] * t[1] + R[6] * t[2]);
+  const camBoardY = -(R[1] * t[0] + R[4] * t[1] + R[7] * t[2]);
+  const camBoardZ = -(R[2] * t[0] + R[5] * t[1] + R[8] * t[2]);
+  const dCamX = camBoardX - ox;
+  const dCamY = camBoardY - oy;
+  const camLocX = cosY * dCamX + sinY * dCamY;
+  const camLocY = -sinY * dCamX + cosY * dCamY;
+  const camLocZ = camBoardZ - oz;
+  const bm = buffers.shBasisMatrix;
+
   for (let oi = 0; oi < visCount; oi++) {
     const k = order[oi];
     const srcIdx = visIndices[k];
     const c4 = srcIdx * 4;
-    const sr = buffers.colorsRgba[c4] / 255;
-    const sg = buffers.colorsRgba[c4 + 1] / 255;
-    const sb = buffers.colorsRgba[c4 + 2] / 255;
+    let sr = buffers.colorsRgba[c4] / 255;
+    let sg = buffers.colorsRgba[c4 + 1] / 255;
+    let sb = buffers.colorsRgba[c4 + 2] / 255;
+
+    if (hasSh1) {
+      const i3 = srcIdx * 3;
+      const rx = buffers.centers[i3] - camLocX;
+      const ry = buffers.centers[i3 + 1] - camLocY;
+      const rz = buffers.centers[i3 + 2] - camLocZ;
+      const rl = Math.hypot(rx, ry, rz) || 1;
+      const nx = rx / rl, ny = ry / rl, nz = rz / rl;
+      const gx = bm ? bm[0] * nx + bm[1] * ny + bm[2] * nz : nx;
+      const gy = bm ? bm[3] * nx + bm[4] * ny + bm[5] * nz : nz;
+      const gz = bm ? bm[6] * nx + bm[7] * ny + bm[8] * nz : -ny;
+      const b0 = -SH_C1 * gy;
+      const b1 = SH_C1 * gz;
+      const b2 = -SH_C1 * gx;
+      const s1 = buffers.sh1!;
+      const o9 = srcIdx * 9;
+      sr += b0 * s1[o9] + b1 * s1[o9 + 3] + b2 * s1[o9 + 6];
+      sg += b0 * s1[o9 + 1] + b1 * s1[o9 + 4] + b2 * s1[o9 + 7];
+      sb += b0 * s1[o9 + 2] + b1 * s1[o9 + 5] + b2 * s1[o9 + 8];
+      if (hasSh2) {
+        const b3 = SH_C2_0 * gx * gy;
+        const b4 = SH_C2_1 * gy * gz;
+        const b5 = SH_C2_2 * (2 * gz * gz - gx * gx - gy * gy);
+        const b6 = SH_C2_3 * gx * gz;
+        const b7 = SH_C2_4 * (gx * gx - gy * gy);
+        const s2 = buffers.sh2!;
+        const o15 = srcIdx * 15;
+        sr += b3 * s2[o15] + b4 * s2[o15 + 3] + b5 * s2[o15 + 6] + b6 * s2[o15 + 9] + b7 * s2[o15 + 12];
+        sg += b3 * s2[o15 + 1] + b4 * s2[o15 + 4] + b5 * s2[o15 + 7] + b6 * s2[o15 + 10] + b7 * s2[o15 + 13];
+        sb += b3 * s2[o15 + 2] + b4 * s2[o15 + 5] + b5 * s2[o15 + 8] + b6 * s2[o15 + 11] + b7 * s2[o15 + 14];
+      }
+      sr = sr < 0 ? 0 : sr > 1 ? 1 : sr;
+      sg = sg < 0 ? 0 : sg > 1 ? 1 : sg;
+      sb = sb < 0 ? 0 : sb > 1 ? 1 : sb;
+    }
     const baseA = visAlpha[k];
     const zCam = visDepth[k];
     const u = visU[k];

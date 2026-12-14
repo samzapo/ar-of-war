@@ -35,6 +35,7 @@ import {
   extractGaussianSplatBuffersFromObject,
   hasGaussianSplatChild,
   rasterizeGaussianSplatBuffers,
+  subsampleGaussianSplatBuffers,
 } from '../src/render/splatRasterizer';
 import { refineSplatPoseIComMa } from '../src/pose/splatPoseRefiner';
 import { alignRelativeDepthToMetricPlane } from '../src/scan/depthEstimator';
@@ -1228,7 +1229,24 @@ describe('Upgrade C: 3D terrain occlusion, FoundPose 2D-3D patch PnP, Render-and
     expect(loadedSh2).toBe(true);
     expect(parsed.sizeM[0]).toBeGreaterThan(0.045);
     expect(parsed.sizeM[2]).toBeGreaterThan(0.032);
+    expect(parsed.sizeM[2]).toBeLessThan(0.045); // Tight center bounds (not inflated by ±2*maxScale)
     expect(parsed.supportPlanes.length).toBeGreaterThanOrEqual(1);
+
+    // Verify extracted buffers stay grounded at z = 0 (no Z-float) and preserve unpacked SH1/SH2 across subsampling
+    const extractedSplat = extractGaussianSplatBuffersFromObject(parsed.object);
+    expect(extractedSplat).not.toBeNull();
+    let minExtractedZ = Infinity;
+    for (let i = 0; i < extractedSplat!.count; i++) {
+      minExtractedZ = Math.min(minExtractedZ, extractedSplat!.centers[i * 3 + 2]);
+    }
+    expect(Math.abs(minExtractedZ)).toBeLessThan(0.001);
+    expect(extractedSplat!.sh1?.length).toBe(count * 9);
+    expect(extractedSplat!.sh2?.length).toBe(count * 15);
+    expect(extractedSplat!.shBasisMatrix?.length).toBe(9);
+    expect(Math.abs(extractedSplat!.sh1![0] - 0.08)).toBeLessThan(0.015);
+    const subSampled = subsampleGaussianSplatBuffers(extractedSplat!, Math.max(8, Math.floor(count / 2)));
+    expect(subSampled.sh1?.length).toBe(subSampled.count * 9);
+    expect(subSampled.sh2?.length).toBe(subSampled.count * 15);
 
     const sig = extractObjectColorSignature(parsed.object);
     expect(sig).toBeDefined();
@@ -1473,9 +1491,38 @@ describe('Upgrade C: 3D terrain occlusion, FoundPose 2D-3D patch PnP, Render-and
 
     const posErrM = Math.hypot(refined.xM - trueX, refined.yM - trueY);
     const yawErr = Math.abs(Math.atan2(Math.sin(refined.yawRad - trueYaw), Math.cos(refined.yawRad - trueYaw)));
-    expect(posErrM).toBeLessThan(0.009);
-    expect(yawErr).toBeLessThan(0.35);
+    expect(posErrM).toBeLessThan(0.005);
+    expect(yawErr).toBeLessThan(0.18);
     expect(refined.photometricScore).toBeGreaterThan(0.6);
+
+    // 4. Verify exposure-shift invariance (0.6x dim room) + 180 deg flip recovery under tight DINOv2 prior
+    const darkSweepFrames = sweepFrames.map((sf) => {
+      const darkRgba = new Uint8ClampedArray(sf.rgba.length);
+      for (let i = 0; i < darkRgba.length; i += 4) {
+        darkRgba[i] = Math.round(sf.rgba[i] * 0.6);
+        darkRgba[i + 1] = Math.round(sf.rgba[i + 1] * 0.6);
+        darkRgba[i + 2] = Math.round(sf.rgba[i + 2] * 0.6);
+        darkRgba[i + 3] = 255;
+      }
+      return { ...sf, rgba: darkRgba };
+    });
+    const flipped = refineSplatPoseIComMa(splatBuf!, darkSweepFrames, {
+      initialX: trueX - 0.011,
+      initialY: trueY + 0.01,
+      zM: 0,
+      initialYawRad: trueYaw + Math.PI + 0.14,
+      widthM: res.meshData.sizeM[0],
+      depthM: res.meshData.sizeM[1],
+      heightM: res.meshData.sizeM[2],
+      maxShiftM: 0.028,
+      maxYawDeltaRad: 0.55,
+      checkFlip180: true,
+      iterations: 16,
+    });
+    const flipPosErrM = Math.hypot(flipped.xM - trueX, flipped.yM - trueY);
+    const flipYawErr = Math.abs(Math.atan2(Math.sin(flipped.yawRad - trueYaw), Math.cos(flipped.yawRad - trueYaw)));
+    expect(flipPosErrM).toBeLessThan(0.005);
+    expect(flipYawErr).toBeLessThan(0.2);
   });
 
   it('classifies GLB blobs (2DGS Splat vs Triangle Mesh), summarizes retained scan archives & isolates scanning zone', async () => {

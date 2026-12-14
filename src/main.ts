@@ -3,7 +3,6 @@ import {
   BOARD_PRESETS,
   getBoardPreset,
   getBoardTrackingTags,
-  getTagBoardCorners,
   normalizeSiteStateToBattlefieldOrigin,
 } from './board/boardConfig';
 import { buildBoardTrueScalePdf, buildScanCoasterTrueScalePdf } from './board/bannerPdf';
@@ -54,7 +53,6 @@ import { RawGaussianSplatBuffers } from './render/splatRasterizer';
 import { getSharedDepthEstimator, precomputeDepthMapsForViews } from './scan/depthEstimator';
 import { precomputeNeuralMattesForViews } from './scan/neuralMatting';
 import {
-  FULL_SHEET_COASTER_TAG_IDS,
   getNominalCoasterScanVolume,
   getScanCoasterTags,
   OrbitScanView,
@@ -62,7 +60,6 @@ import {
   ScanCoasterVariant,
   ScanTargetKind,
   ScanVolume,
-  STANDARD_COASTER_TAG_IDS,
 } from './scan/orbitScanner';
 import { BackgroundScanQueue, ScanQueueJobSummary } from './scan/scanQueue';
 import type { ScanWorkerSuccess } from './scan/scanWorker';
@@ -118,7 +115,7 @@ import {
   TerrainPiece,
   UnitAssetMeta,
 } from './types/game';
-import { detectAprilTags36h11, DetectedAprilTag } from './vision/apriltagDetector';
+import { DetectedAprilTag } from './vision/apriltagDetector';
 import {
   applyOptimalCameraConstraints,
   computeScaledSweepTarget,
@@ -126,15 +123,8 @@ import {
   triggerSingleShotAutofocus,
 } from './vision/cameraTuning';
 import {
-  calibrateFovFromMultiTagFrame,
-  calibrateIntrinsicsAndDistortionFromMultiTagFrames,
-  Correspondence2D3D,
-  DistortedCameraIntrinsics,
-  estimateCameraIntrinsics,
   getCameraCenterInBoard,
-  MultiTagCalibrationFrame,
   projectBoardPoint,
-  solveBoardPoseFromTags,
 } from './vision/pnpSolver';
 import { PoseTrackerFilter } from './vision/poseFilter';
 import {
@@ -144,7 +134,8 @@ import {
   LocalizationQualityResult,
   LOCKED_FRAME_CONFIDENCE_THRESHOLD,
 } from './vision/poseQuality';
-import { SlamFeatureViz, VisualFeatureSlam } from './vision/visualSlam';
+import { VisionWorkerClient } from './vision/visionClient';
+import { SlamFeatureViz } from './vision/visualSlam';
 
 type ActiveTool = 'none' | 'place-unit' | 'place-terrain';
 type OrbitScanPhase = 'ready' | 'capturing' | 'awaiting-swap';
@@ -373,7 +364,7 @@ class ArOfWarApp {
   private readonly activityLog = el<HTMLPreElement>('activity-log');
 
   private readonly trackerFilter = new PoseTrackerFilter();
-  private readonly visualSlam = new VisualFeatureSlam();
+  private readonly visionClient = new VisionWorkerClient();
   private readonly dinoMatcher = new DinoV2Matcher();
   private readonly instanceMatting = new InstanceMattingEngine();
   private readonly remoteStates = new Map<string, SiteState>();
@@ -427,7 +418,6 @@ class ArOfWarApp {
   private gyroActive = false;
   private lastSlamBundleAdjusted = false;
   private lastSlamKeyframes = 0;
-  private readonly calibrationRing: MultiTagCalibrationFrame[] = [];
   private cameraExposureBiasPct = -15;
   private showTagOverlay = true;
   private cameraStream: MediaStream | null = null;
@@ -448,16 +438,12 @@ class ArOfWarApp {
   private awaitingFreshLocalFrame = true;
   private localWellLocalizedFrame: LocalizedFrameSnapshot | null = null;
   private readonly remoteLocalizedFrames = new Map<string, LocalizedFrameSnapshot>();
-  private prevProcessLuma: Uint8Array | null = null;
-  private prevProcessAtMs = 0;
-  private lastVisionProcessMs = 0;
   private seekStartedAtMs = 0;
   private seekValidStreak = 0;
   private latestLocQuality: LocalizationQualityResult | null = null;
   private hasLocalBoardEdits = false;
   private lastLocFrameBroadcastMs = 0;
   private lastValidLivePose: { pose: BoardCameraPose; intrinsics: CameraIntrinsics; atMs: number } | null = null;
-  private lastAutoFovCalMs = 0;
 
   // Offscreen canvas for AprilTag detection + sweep keyframe capture.
   private readonly detCanvas = document.createElement('canvas');
@@ -490,7 +476,7 @@ class ArOfWarApp {
       getBoardPreset(initialPreset),
       this.siteId,
     );
-    this.visualSlam.setBoardPreset(getBoardPreset(initialPreset));
+    this.visionClient.setBoardPreset(getBoardPreset(initialPreset));
 
     this.p2p = new P2pBattleRoom({
       onPeersChanged: (peers) => {
@@ -571,7 +557,7 @@ class ArOfWarApp {
       if (buf) {
         try {
           this.knownGlbKinds.set(h, inspectGlbKind(buf));
-          await this.renderer.registerGlbBlob(h, buf);
+          await this.renderer.registerGlbBlob(h, buf, undefined, { deferSync: true });
           this.knownGlbHashes.add(h);
         } catch (err) {
           this.log(`Ignoring unreadable local GLB ${h}: ${err instanceof Error ? err.message : String(err)}`);
@@ -598,7 +584,7 @@ class ArOfWarApp {
       this.hasLocalBoardEdits = true;
       const restoredPreset = getBoardPreset(this.localState.boardPresetId);
       this.renderer.setBoardPreset(restoredPreset);
-      this.visualSlam.setBoardPreset(restoredPreset);
+      this.visionClient.setBoardPreset(restoredPreset);
       this.log(`Restored local site "${this.localState.siteName}" (${this.localState.units.length} units, ${this.localState.terrain.length} terrain).`);
     } else {
       // Seed an immediate sample skirmish on first visit so the 3D board is rich right away.
@@ -982,7 +968,7 @@ class ArOfWarApp {
       this.localState.boardPresetId = presetId;
       const preset = getBoardPreset(presetId);
       this.renderer.setBoardPreset(preset);
-      this.visualSlam.setBoardPreset(preset);
+      this.visionClient.setBoardPreset(preset);
       this.trackerFilter.reset();
       el<HTMLParagraphElement>('board-preset-desc').textContent = preset.description;
       void this.commitLocalState();
@@ -1042,7 +1028,7 @@ class ArOfWarApp {
       this.toast(ok ? 'Continuous gyroscope attitude prior enabled.' : 'Gyroscope permission unavailable on this device.');
     });
     el<HTMLButtonElement>('btn-reset-slam').addEventListener('click', () => {
-      this.visualSlam.reset();
+      this.visionClient.reset();
       this.trackerFilter.reset();
       this.clearTagOverlay();
       this.toast('SLAM map cleared — point briefly at anchor Tag to re-lock.');
@@ -1287,14 +1273,11 @@ class ArOfWarApp {
     this.awaitingFreshLocalFrame = true;
     this.seekValidStreak = 0;
     this.seekStartedAtMs = performance.now();
-    this.prevProcessLuma = null;
-    this.prevProcessAtMs = 0;
-    this.lastVisionProcessMs = 0;
     this.lastValidLivePose = null;
     this.latestInstantPose = null;
     this.latestRawPose = null;
     this.latestLocQuality = null;
-    this.visualSlam.reset();
+    this.visionClient.reset();
     this.trackerFilter.reset();
     void this.ensureLocalCameraForAr();
     this.updateArViewportDisplay();
@@ -1470,12 +1453,10 @@ class ArOfWarApp {
       this.restoreOrientationFov(this.videoEl.videoWidth, this.videoEl.videoHeight);
       this.syncCameraOpticsUi();
       this.cameraStartedAtMs = performance.now();
-      this.prevProcessLuma = null;
-      this.prevProcessAtMs = 0;
       this.seekValidStreak = 0;
       this.latestLocQuality = null;
       this.trackerFilter.reset();
-      this.visualSlam.reset();
+      this.visionClient.reset();
       this.startDetectionLoop();
       const optics = inspectCameraOptics(videoTrack);
       this.log(
@@ -1500,7 +1481,7 @@ class ArOfWarApp {
     this.videoEl.srcObject = null;
     this.latestRawPose = null;
     this.latestInstantPose = null;
-    this.lastVisionProcessMs = 0;
+    this.visionClient.reset();
     if (this.holdSyncSession) {
       this.holdSyncSession = null;
       el<HTMLButtonElement>('btn-sync-sweep').classList.remove('is-recording');
@@ -1539,12 +1520,15 @@ class ArOfWarApp {
 
   private startDetectionLoop(): void {
     if (this.detectTimer) window.clearInterval(this.detectTimer);
-    // Run AprilTag + KLT Visual SLAM at ~20 Hz on a 560px canvas while Three.js renders at 60 fps.
-    this.detectTimer = window.setInterval(() => this.processCameraFrame(), 50);
+    // Dispatch AprilTag + KLT Visual SLAM to the dedicated Vision Web Worker (~20 Hz)
+    // while Three.js / WebGPU renders uninterrupted on the main thread.
+    this.detectTimer = window.setInterval(() => void this.processCameraFrame(), 50);
   }
 
-  private processCameraFrame(): void {
-    if (this.processingFrame || this.viewMode !== 'ar' || this.videoEl.readyState < 2 || !this.detCtx) return;
+  private async processCameraFrame(): Promise<void> {
+    if (this.processingFrame || this.visionClient.isBusy || this.viewMode !== 'ar' || this.videoEl.readyState < 2) {
+      return;
+    }
     const needsLiveVision =
       this.scanSession !== null ||
       this.holdSyncSession !== null ||
@@ -1564,178 +1548,91 @@ class ArOfWarApp {
       const detScale = Math.min(1, maxLongEdge / Math.max(vw, vh));
       const targetW = Math.max(240, Math.round(vw * detScale));
       const targetH = Math.max(180, Math.round(vh * detScale));
-      if (this.detCanvas.width !== targetW || this.detCanvas.height !== targetH) {
-        this.detCanvas.width = targetW;
-        this.detCanvas.height = targetH;
-      }
-
-      this.detCtx.drawImage(this.videoEl, 0, 0, targetW, targetH);
-      const imgData = this.detCtx.getImageData(0, 0, targetW, targetH);
-
       const nowMs = performance.now();
-      if (this.lastVisionProcessMs > 0 && nowMs - this.lastVisionProcessMs > 450) {
-        // Vision paused (e.g. while displaying a Locked frame or remote view); reset KLT state before resuming.
-        this.visualSlam.reset();
+
+      const activelyRecordingBefore =
+        this.scanSession !== null || this.holdSyncSession !== null || this.baselineCapturing;
+      const seekingLockBefore =
+        !activelyRecordingBefore &&
+        this.activeArViewSource === 'local' &&
+        this.arDisplayMode === 'locked' &&
+        (this.awaitingFreshLocalFrame || !this.localWellLocalizedFrame);
+      const returnRgba =
+        this.scanSession !== null || Boolean(this.holdSyncSession?.recording) || seekingLockBefore;
+
+      const scanAtDispatch = this.scanSession;
+      const workerResult = await this.visionClient.processVideoFrame(
+        this.videoEl,
+        this.detCanvas,
+        this.detCtx,
+        {
+          width: targetW,
+          height: targetH,
+          nowMs,
+          boardPresetId: this.localState.boardPresetId,
+          verticalFovDeg: this.verticalFovDeg,
+          lensK1: this.lensK1,
+          lensK2: this.lensK2,
+          filterPriorPose: this.trackerFilter.getLatest(),
+          scanning: scanAtDispatch !== null,
+          scanKind: scanAtDispatch?.kind ?? 'mini',
+          usingCoaster: scanAtDispatch?.usingCoaster ?? false,
+          coasterVariant: scanAtDispatch?.coasterVariant ?? 'mini',
+          coasterTagSets: scanAtDispatch
+            ? {
+                standard: getScanCoasterTags(scanAtDispatch.kind),
+                fullSheet: getScanCoasterTags('full-sheet'),
+              }
+            : undefined,
+          returnRgba,
+        },
+      );
+      if (!workerResult || this.viewMode !== 'ar' || !this.cameraStream) return;
+
+      const out = workerResult.output;
+      const frameRgba = workerResult.rgba;
+
+      if (out.didAutoReset) {
         this.trackerFilter.reset();
         this.lastValidLivePose = null;
         this.seekValidStreak = 0;
-        this.prevProcessLuma = null;
-        this.prevProcessAtMs = 0;
-      }
-      this.lastVisionProcessMs = nowMs;
-
-      // Measure frame-to-frame luma change normalized by elapsed frame interval so slower mobile CPUs aren't penalized.
-      const sampleStride = 16;
-      const sampleLen = Math.floor((targetW * targetH) / sampleStride);
-      const curLuma = new Uint8Array(sampleLen);
-      for (let i = 0; i < sampleLen; i++) {
-        const p = i * sampleStride * 4;
-        curLuma[i] = (77 * imgData.data[p] + 150 * imgData.data[p + 1] + 29 * imgData.data[p + 2]) >> 8;
-      }
-      let motionDelta = 0;
-      if (this.prevProcessLuma && this.prevProcessLuma.length === sampleLen && this.prevProcessAtMs > 0) {
-        let diff = 0;
-        for (let i = 0; i < sampleLen; i++) diff += Math.abs(curLuma[i] - this.prevProcessLuma[i]);
-        const rawDelta = diff / sampleLen;
-        const dtMs = Math.max(30, nowMs - this.prevProcessAtMs);
-        motionDelta = rawDelta * Math.min(1.0, Math.sqrt(110 / dtMs));
-      }
-      this.prevProcessLuma = curLuma;
-      this.prevProcessAtMs = nowMs;
-
-      const tags = detectAprilTags36h11(imgData.data, targetW, targetH);
-
-      const preset = getBoardPreset(this.localState.boardPresetId);
-
-      // If scanning on a 360-degree Scan Coaster (#30..#33 standard or #36..#39 full-sheet),
-      // automatically switch anchor tags and scan volume to the detected coaster!
-      let activeTagSpecs = getBoardTrackingTags(preset);
-      if (this.scanSession) {
-        const seesFullSheet = tags.some((d) => FULL_SHEET_COASTER_TAG_IDS.has(d.id));
-        const seesStandardCoaster = !seesFullSheet && tags.some((d) => STANDARD_COASTER_TAG_IDS.has(d.id));
-        if (seesFullSheet || seesStandardCoaster) {
-          const detectedVariant: ScanCoasterVariant = seesFullSheet ? 'full-sheet' : this.scanSession.kind;
-          activeTagSpecs = getScanCoasterTags(detectedVariant);
-          if (!this.scanSession.usingCoaster || this.scanSession.coasterVariant !== detectedVariant) {
-            this.scanSession.usingCoaster = true;
-            this.scanSession.coasterVariant = detectedVariant;
-            this.scanSession.volume = getNominalCoasterScanVolume(detectedVariant, this.scanSession.kind);
-            this.renderer.setScanVolumeGuide(
-              this.scanSession.volume,
-              this.scanSession.sectors,
-              this.scanSession.currentRing,
-              this.scanSession.currentSector,
-              this.scanSession.phase,
-            );
-            this.visualSlam.reset();
-            this.trackerFilter.reset();
-            this.log(
-              seesFullSheet
-                ? 'Detected Full-Sheet 360° Scan Coaster (#36-#39) — auto-scaled scan volume to 190 mm Ø.'
-                : 'Detected 360° Scan Coaster (#30-#33) — auto-scaled scan volume to coaster.',
-            );
-          }
-        } else if (this.scanSession.usingCoaster) {
-          activeTagSpecs = getScanCoasterTags(this.scanSession.coasterVariant);
-        }
       }
 
-      // Opportunistically auto-calibrate FOV + Brown-Conrady radial distortion (k1, k2) from multi-tag views.
-      if (tags.length >= 2 && motionDelta <= 6.0 && nowMs - this.lastAutoFovCalMs >= 1400) {
-        const priorCalPose = this.visualSlam.getLatestPose() ?? this.trackerFilter.getLatest();
-        this.calibrationRing.push({
-          detections: tags.map((d) => ({
-            ...d,
-            corners: [
-              { ...d.corners[0] },
-              { ...d.corners[1] },
-              { ...d.corners[2] },
-              { ...d.corners[3] },
-            ],
-            center: { ...d.center },
-          })),
-          boardTags: activeTagSpecs,
-          priorPose: priorCalPose,
-        });
-        if (this.calibrationRing.length > 4) this.calibrationRing.shift();
-
-        const multiCal =
-          this.calibrationRing.length >= 2
-            ? calibrateIntrinsicsAndDistortionFromMultiTagFrames(
-                this.calibrationRing,
-                activeTagSpecs,
-                targetW,
-                targetH,
-                { initialFovDeg: this.verticalFovDeg, optimizeK2: true },
-              )
-            : null;
-        if (multiCal) {
-          this.lastAutoFovCalMs = nowMs;
-          const nextFov = 0.65 * this.verticalFovDeg + 0.35 * multiCal.fovDeg;
-          const nextK1 = 0.65 * this.lensK1 + 0.35 * multiCal.k1;
-          const nextK2 = 0.65 * this.lensK2 + 0.35 * multiCal.k2;
-          this.applyCalibratedFov(nextFov, vw, vh, nextK1, nextK2);
-        } else {
-          const fovCal = calibrateFovFromMultiTagFrame(tags, activeTagSpecs, targetW, targetH);
-          if (fovCal) {
-            this.lastAutoFovCalMs = nowMs;
-            const nextFov = 0.65 * this.verticalFovDeg + 0.35 * fovCal.fovDeg;
-            this.applyCalibratedFov(nextFov, vw, vh);
-          }
-        }
+      if (out.coasterSwitched && this.scanSession) {
+        this.scanSession.usingCoaster = out.usingCoaster;
+        this.scanSession.coasterVariant = out.coasterVariant;
+        this.scanSession.volume = getNominalCoasterScanVolume(out.coasterVariant, this.scanSession.kind);
+        this.renderer.setScanVolumeGuide(
+          this.scanSession.volume,
+          this.scanSession.sectors,
+          this.scanSession.currentRing,
+          this.scanSession.currentSector,
+          this.scanSession.phase,
+        );
+        this.trackerFilter.reset();
+        this.log(
+          out.coasterVariant === 'full-sheet'
+            ? 'Detected Full-Sheet 360° Scan Coaster (#36-#39) — auto-scaled scan volume to 190 mm Ø.'
+            : 'Detected 360° Scan Coaster (#30-#33) — auto-scaled scan volume to coaster.',
+        );
       }
 
-      const detK: DistortedCameraIntrinsics = {
-        ...estimateCameraIntrinsics(targetW, targetH, this.verticalFovDeg),
-        k1: this.lensK1,
-        k2: this.lensK2,
-      };
+      if (out.calibratedLens) {
+        this.applyCalibratedFov(
+          out.calibratedLens.fovDeg,
+          vw,
+          vh,
+          out.calibratedLens.k1,
+          out.calibratedLens.k2,
+        );
+      }
+
+      const { tags, detK, tagPose, instantPose, locQuality, motionDelta } = out;
       this.latestDetIntrinsics = detK;
 
-      // Waypoint AprilTag PnP initialized with continuous keypoint SLAM attitude so planar flips cannot jump.
-      const priorPose = this.visualSlam.getLatestPose() ?? this.trackerFilter.getLatest();
-      const tagPose = solveBoardPoseFromTags(tags, activeTagSpecs, detK, nowMs, priorPose);
-
-      const tagCorrs: Correspondence2D3D[] = [];
-      if (tagPose) {
-        const tagMap = new Map(activeTagSpecs.map((t) => [t.id, t]));
-        for (const det of tags) {
-          const spec = tagMap.get(det.id);
-          if (!spec) continue;
-          const worldCorners = getTagBoardCorners(spec);
-          for (let i = 0; i < 4; i++) {
-            tagCorrs.push({
-              X: worldCorners[i][0],
-              Y: worldCorners[i][1],
-              Z: worldCorners[i][2],
-              u: det.corners[i].x,
-              v: det.corners[i].y,
-            });
-          }
-        }
-      }
-
-      const slam = this.visualSlam.processFrame(
-        imgData.data,
-        targetW,
-        targetH,
-        detK,
-        tagPose,
-        tagCorrs,
-        nowMs,
-      );
-      const smoothed = this.trackerFilter.update(slam.pose, nowMs);
+      const smoothed = this.trackerFilter.update(out.slamPose, out.nowMs);
       this.latestRawPose = smoothed;
-      // Prefer frame-to-frame keypoint SLAM pose (never raw noisy single-tag PnP) for smooth unlagged localization.
-      const instantPose = slam.pose ?? tagPose;
       this.latestInstantPose = instantPose;
-
-      const locQuality = assessPoseLocalizationQuality(
-        instantPose,
-        slam.mode,
-        slam.inlierCount,
-        motionDelta,
-      );
       this.latestLocQuality = locQuality;
 
       const vp = el<HTMLDivElement>('viewport');
@@ -1746,30 +1643,31 @@ class ArOfWarApp {
       if (activelyRecordingOp) {
         this.renderer.setArCameraPose(locQuality.valid ? (smoothed ?? instantPose) : smoothed, mapped.intrinsics);
         if (this.showTagOverlay) {
-          this.drawTagOverlay(tags, slam.trackedFeatures, mapped.scale, mapped.offsetX, mapped.offsetY, locQuality);
+          this.drawTagOverlay(tags, out.trackedFeatures, mapped.scale, mapped.offsetX, mapped.offsetY, locQuality);
         }
       } else if (this.activeArViewSource === 'local') {
-        const seekingLock = this.arDisplayMode === 'locked' && (this.awaitingFreshLocalFrame || !this.localWellLocalizedFrame);
+        const seekingLock =
+          this.arDisplayMode === 'locked' && (this.awaitingFreshLocalFrame || !this.localWellLocalizedFrame);
         if (locQuality.valid && instantPose) {
           const validPose = smoothed ?? instantPose;
-          this.lastValidLivePose = { pose: validPose, intrinsics: mapped.intrinsics, atMs: nowMs };
+          this.lastValidLivePose = { pose: validPose, intrinsics: mapped.intrinsics, atMs: out.nowMs };
           this.renderer.setArCameraPose(validPose, mapped.intrinsics);
           if (this.showTagOverlay) {
-            this.drawTagOverlay(tags, slam.trackedFeatures, mapped.scale, mapped.offsetX, mapped.offsetY, locQuality);
+            this.drawTagOverlay(tags, out.trackedFeatures, mapped.scale, mapped.offsetX, mapped.offsetY, locQuality);
           }
 
           if (seekingLock) {
             this.seekValidStreak++;
             const warmReady =
-              nowMs - this.cameraStartedAtMs >= 320 &&
-              nowMs - this.seekStartedAtMs >= 260;
+              out.nowMs - this.cameraStartedAtMs >= 320 &&
+              out.nowMs - this.seekStartedAtMs >= 260;
             const steadyEnough = motionDelta <= 6.5 || locQuality.confidencePct >= 68;
             const autoLockReady =
               steadyEnough &&
               (locQuality.confidencePct >= LOCKED_FRAME_CONFIDENCE_THRESHOLD ||
                 (locQuality.confidencePct >= 42 && this.seekValidStreak >= 3));
             if (warmReady && autoLockReady) {
-              const snap = this.captureWellLocalizedSnapshot(instantPose, detK, locQuality);
+              const snap = this.captureWellLocalizedSnapshot(instantPose, detK, locQuality, frameRgba);
               this.localWellLocalizedFrame = snap;
               this.awaitingFreshLocalFrame = false;
               this.seekValidStreak = 0;
@@ -1779,7 +1677,7 @@ class ArOfWarApp {
           } else if (this.arDisplayMode === 'live') {
             if (
               locQuality.confidencePct >= LOCKED_FRAME_CONFIDENCE_THRESHOLD &&
-              nowMs - this.lastLocFrameBroadcastMs >= 2200
+              out.nowMs - this.lastLocFrameBroadcastMs >= 2200
             ) {
               const snap = this.captureWellLocalizedSnapshot(instantPose, detK, locQuality);
               this.localWellLocalizedFrame = snap;
@@ -1788,14 +1686,14 @@ class ArOfWarApp {
           }
         } else {
           this.seekValidStreak = 0;
-          if (this.lastValidLivePose && nowMs - this.lastValidLivePose.atMs < 650) {
+          if (this.lastValidLivePose && out.nowMs - this.lastValidLivePose.atMs < 650) {
             this.renderer.setArCameraPose(this.lastValidLivePose.pose, this.lastValidLivePose.intrinsics);
           } else {
             this.renderer.setArCameraPose(null, null);
           }
           // Always show detected AprilTags & SLAM features while hunting/live so player sees live confidence feedback.
           if (this.showTagOverlay) {
-            this.drawTagOverlay(tags, slam.trackedFeatures, mapped.scale, mapped.offsetX, mapped.offsetY, locQuality);
+            this.drawTagOverlay(tags, out.trackedFeatures, mapped.scale, mapped.offsetX, mapped.offsetY, locQuality);
           } else {
             this.clearTagOverlay();
           }
@@ -1803,21 +1701,21 @@ class ArOfWarApp {
         this.updateArLockHud(tags, locQuality, instantPose);
       }
 
-      if (this.holdSyncSession?.recording) {
-        this.updateHoldSyncSweepFrame(instantPose, detK, imgData.data, nowMs);
+      if (this.holdSyncSession?.recording && frameRgba) {
+        this.updateHoldSyncSweepFrame(instantPose, detK, frameRgba, out.nowMs);
       }
 
       // CRITICAL: Pass exact instantaneous unsmoothed pose (preferring tagPose, never lagged smoothed!) to the scanner!
       if (this.scanSession) {
-        if (instantPose) {
-          this.updateOrbitScanFromPose(instantPose, detK, imgData.data, tags, tagPose !== null, nowMs);
-        } else if (this.debugRecorder.enabled) {
+        if (instantPose && frameRgba) {
+          this.updateOrbitScanFromPose(instantPose, detK, frameRgba, tags, tagPose !== null, out.nowMs);
+        } else if (!instantPose && this.debugRecorder.enabled) {
           this.debugRecorder.recordFrameTelemetry({
-            targetW,
-            targetH,
+            targetW: out.width,
+            targetH: out.height,
             tagCount: tags.length,
             tagIds: tags.map((t) => t.id),
-            slamMode: slam.mode,
+            slamMode: out.slamMode,
             scanning: true,
             usingCoaster: this.scanSession.usingCoaster,
             capturedSectors: this.scanSession.sectors.size,
@@ -1826,14 +1724,14 @@ class ArOfWarApp {
         }
       } else if (this.debugRecorder.enabled) {
         this.debugRecorder.recordFrameTelemetry({
-          targetW,
-          targetH,
+          targetW: out.width,
+          targetH: out.height,
           tagCount: tags.length,
           tagIds: tags.map((t) => t.id),
           tagReprojPx: tagPose ? Math.round(tagPose.reprojErrorPx * 100) / 100 : null,
-          slamMode: slam.mode,
-          slamInliers: slam.inlierCount,
-          slamReprojPx: slam.pose ? Math.round(slam.pose.reprojErrorPx * 100) / 100 : null,
+          slamMode: out.slamMode,
+          slamInliers: out.slamInlierCount,
+          slamReprojPx: out.slamPose ? Math.round(out.slamPose.reprojErrorPx * 100) / 100 : null,
           locValid: locQuality.valid,
           locReason: locQuality.reason,
           locPct: locQuality.confidencePct,
@@ -1844,18 +1742,18 @@ class ArOfWarApp {
         });
       }
 
-      this.lastSlamBundleAdjusted = Boolean(slam.bundleAdjusted);
-      this.lastSlamKeyframes = slam.keyframeCount ?? 0;
-      const anchorId = activeTagSpecs[0]?.id ?? 0;
-      const baSuffix = slam.bundleAdjusted ? ' · BA' : '';
+      this.lastSlamBundleAdjusted = Boolean(out.bundleAdjusted);
+      this.lastSlamKeyframes = out.keyframeCount ?? 0;
+      const anchorId = out.anchorTagId;
+      const baSuffix = out.bundleAdjusted ? ' · BA' : '';
       const gyroSuffix = this.gyroActive && this.trackerFilter.getAttitudePrior() ? ' · Gyro' : '';
-      if (slam.mode === 'tag+slam') {
-        this.setTagBadge(`Tag+SLAM · ${slam.inlierCount} pts${baSuffix}`, 'pill-ok');
-      } else if (slam.mode === 'tag-lock') {
+      if (out.slamMode === 'tag+slam') {
+        this.setTagBadge(`Tag+SLAM · ${out.slamInlierCount} pts${baSuffix}`, 'pill-ok');
+      } else if (out.slamMode === 'tag-lock') {
         this.setTagBadge(`Tag #${tagPose?.visibleTagIds[0] ?? anchorId} Lock`, 'pill-ok');
-      } else if (slam.mode === 'slam' && slam.pose) {
+      } else if (out.slamMode === 'slam' && out.slamPose) {
         this.setTagBadge(
-          `SLAM · ${slam.inlierCount} pts${baSuffix} · ${slam.pose.reprojErrorPx.toFixed(1)}px`,
+          `SLAM · ${out.slamInlierCount} pts${baSuffix} · ${out.slamPose.reprojErrorPx.toFixed(1)}px`,
           'pill-ok',
         );
       } else if (smoothed) {
@@ -1873,26 +1771,58 @@ class ArOfWarApp {
     pose: BoardCameraPose,
     detK: CameraIntrinsics,
     qual: ReturnType<typeof assessPoseLocalizationQuality>,
+    exactRgba?: Uint8ClampedArray,
   ): LocalizedFrameSnapshot {
-    const scaled = computeScaledSweepTarget(
-      this.videoEl.videoWidth,
-      this.videoEl.videoHeight,
-      this.detCanvas.width,
-      this.detCanvas.height,
-      detK,
-      960,
-    );
+    let width = detK.width;
+    let height = detK.height;
+    let snapIntrinsics: CameraIntrinsics = { ...detK };
     let dataUrl: string;
-    if (this.sweepCtx && scaled.width > this.detCanvas.width && this.videoEl.readyState >= 2) {
-      if (this.sweepCanvas.width !== scaled.width || this.sweepCanvas.height !== scaled.height) {
-        this.sweepCanvas.width = scaled.width;
-        this.sweepCanvas.height = scaled.height;
+
+    if (exactRgba && this.detCtx && exactRgba.length === detK.width * detK.height * 4) {
+      // Pixel-exact pixels from the Vision Worker frame that produced `pose` (zero temporal skew).
+      if (this.detCanvas.width !== detK.width || this.detCanvas.height !== detK.height) {
+        this.detCanvas.width = detK.width;
+        this.detCanvas.height = detK.height;
       }
-      this.sweepCtx.drawImage(this.videoEl, 0, 0, scaled.width, scaled.height);
-      dataUrl = this.sweepCanvas.toDataURL('image/jpeg', 0.78);
-    } else {
+      const imgData = this.detCtx.createImageData(detK.width, detK.height);
+      imgData.data.set(exactRgba);
+      this.detCtx.putImageData(imgData, 0, 0);
       dataUrl = this.detCanvas.toDataURL('image/jpeg', 0.78);
+    } else {
+      const scaled = computeScaledSweepTarget(
+        this.videoEl.videoWidth,
+        this.videoEl.videoHeight,
+        detK.width,
+        detK.height,
+        detK,
+        960,
+      );
+      width = scaled.width;
+      height = scaled.height;
+      snapIntrinsics = {
+        ...scaled.intrinsics,
+        ...(detK.k1 !== undefined ? { k1: detK.k1 } : {}),
+        ...(detK.k2 !== undefined ? { k2: detK.k2 } : {}),
+      };
+      if (this.sweepCtx && this.videoEl.readyState >= 2) {
+        if (this.sweepCanvas.width !== width || this.sweepCanvas.height !== height) {
+          this.sweepCanvas.width = width;
+          this.sweepCanvas.height = height;
+        }
+        this.sweepCtx.drawImage(this.videoEl, 0, 0, width, height);
+        dataUrl = this.sweepCanvas.toDataURL('image/jpeg', 0.78);
+      } else if (this.detCtx && this.videoEl.readyState >= 2) {
+        if (this.detCanvas.width !== width || this.detCanvas.height !== height) {
+          this.detCanvas.width = width;
+          this.detCanvas.height = height;
+        }
+        this.detCtx.drawImage(this.videoEl, 0, 0, width, height);
+        dataUrl = this.detCanvas.toDataURL('image/jpeg', 0.78);
+      } else {
+        dataUrl = this.detCanvas.toDataURL('image/jpeg', 0.78);
+      }
     }
+
     const label =
       qual.tagCount > 0
         ? `${qual.tagCount} tag${qual.tagCount === 1 ? '' : 's'} · ${qual.reprojErrorPx.toFixed(1)}px`
@@ -1909,13 +1839,9 @@ class ArOfWarApp {
         visibleTagIds: pose.visibleTagIds.slice(),
         timestampMs: pose.timestampMs,
       },
-      intrinsics: {
-        ...scaled.intrinsics,
-        ...(detK.k1 !== undefined ? { k1: detK.k1 } : {}),
-        ...(detK.k2 !== undefined ? { k2: detK.k2 } : {}),
-      },
-      width: scaled.width,
-      height: scaled.height,
+      intrinsics: snapIntrinsics,
+      width,
+      height,
       jpegDataUrl: dataUrl,
       reprojErrorPx: qual.reprojErrorPx,
       tagCount: qual.tagCount,
@@ -2519,7 +2445,7 @@ class ArOfWarApp {
           14,
         )
       ) {
-        sess.frames.push(this.captureCurrentSweepKeyframe(sess.frames.length, activePose, detK));
+        sess.frames.push(this.captureCurrentSweepKeyframe(sess.frames.length, activePose, detK, rgba));
         sess.centers.push(camCenter);
         sess.lastCapturedMs = nowMs;
       }
@@ -2773,35 +2699,65 @@ class ArOfWarApp {
     frameIndex: number,
     pose: BoardCameraPose,
     detK: CameraIntrinsics,
+    exactRgba?: Uint8ClampedArray,
   ): SweepKeyframe {
     const scaled = computeScaledSweepTarget(
       this.videoEl.videoWidth,
       this.videoEl.videoHeight,
-      this.detCanvas.width,
-      this.detCanvas.height,
+      detK.width,
+      detK.height,
       detK,
       1280,
     );
+    let width = scaled.width;
+    let height = scaled.height;
+    let frameIntrinsics: CameraIntrinsics = {
+      ...scaled.intrinsics,
+      ...(detK.k1 !== undefined ? { k1: detK.k1 } : {}),
+      ...(detK.k2 !== undefined ? { k2: detK.k2 } : {}),
+    };
     let frameDataUrl: string;
-    if (this.sweepCtx && scaled.width > this.detCanvas.width && this.videoEl.readyState >= 2) {
+    if (this.sweepCtx && scaled.width > detK.width && this.videoEl.readyState >= 2) {
       if (this.sweepCanvas.width !== scaled.width || this.sweepCanvas.height !== scaled.height) {
         this.sweepCanvas.width = scaled.width;
         this.sweepCanvas.height = scaled.height;
       }
       this.sweepCtx.drawImage(this.videoEl, 0, 0, scaled.width, scaled.height);
       frameDataUrl = this.sweepCanvas.toDataURL('image/jpeg', 0.86);
+    } else if (exactRgba && this.detCtx && exactRgba.length === detK.width * detK.height * 4) {
+      width = detK.width;
+      height = detK.height;
+      frameIntrinsics = { ...detK };
+      if (this.detCanvas.width !== detK.width || this.detCanvas.height !== detK.height) {
+        this.detCanvas.width = detK.width;
+        this.detCanvas.height = detK.height;
+      }
+      const imgData = this.detCtx.createImageData(detK.width, detK.height);
+      imgData.data.set(exactRgba);
+      this.detCtx.putImageData(imgData, 0, 0);
+      frameDataUrl = this.detCanvas.toDataURL('image/jpeg', 0.86);
+    } else if (this.sweepCtx && this.videoEl.readyState >= 2) {
+      if (this.sweepCanvas.width !== scaled.width || this.sweepCanvas.height !== scaled.height) {
+        this.sweepCanvas.width = scaled.width;
+        this.sweepCanvas.height = scaled.height;
+      }
+      this.sweepCtx.drawImage(this.videoEl, 0, 0, scaled.width, scaled.height);
+      frameDataUrl = this.sweepCanvas.toDataURL('image/jpeg', 0.86);
+    } else if (this.detCtx && this.videoEl.readyState >= 2) {
+      if (this.detCanvas.width !== scaled.width || this.detCanvas.height !== scaled.height) {
+        this.detCanvas.width = scaled.width;
+        this.detCanvas.height = scaled.height;
+      }
+      this.detCtx.drawImage(this.videoEl, 0, 0, scaled.width, scaled.height);
+      frameDataUrl = this.detCanvas.toDataURL('image/jpeg', 0.86);
     } else {
       frameDataUrl = this.detCanvas.toDataURL('image/jpeg', 0.86);
     }
     return {
       frameIndex,
-      width: scaled.width,
-      height: scaled.height,
-      intrinsics: {
-        ...scaled.intrinsics,
-        ...(detK.k1 !== undefined ? { k1: detK.k1 } : {}),
-        ...(detK.k2 !== undefined ? { k2: detK.k2 } : {}),
-      },
+      width,
+      height,
+      intrinsics: frameIntrinsics,
       pose: {
         ...pose,
         R: pose.R.slice(),
@@ -2896,7 +2852,7 @@ class ArOfWarApp {
     while (frames.length < targetCount && performance.now() < deadlineMs) {
       const now = performance.now();
       const pose = this.latestInstantPose ?? this.latestRawPose;
-      if (pose && this.latestDetIntrinsics && this.detCanvas.width > 0 && now - lastCapturedMs >= minSpacingMs) {
+      if (pose && this.latestDetIntrinsics && this.latestDetIntrinsics.width > 0 && now - lastCapturedMs >= minSpacingMs) {
         lastCapturedMs = now;
         frames.push(this.captureCurrentSweepKeyframe(frames.length, pose, this.latestDetIntrinsics));
         if (label) {
@@ -3623,7 +3579,7 @@ class ArOfWarApp {
     this.renderer.setScanVolumeGuide(null);
     el<HTMLElement>('scan-hud').classList.add('hidden');
     document.querySelector<HTMLElement>('.bottom-right-fabs')?.classList.remove('hidden');
-    this.visualSlam.reset();
+    this.visionClient.reset();
     // Shut down camera hardware immediately whenever the user exits scanning!
     await this.setViewMode('orbit');
   }

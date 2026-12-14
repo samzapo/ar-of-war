@@ -308,6 +308,146 @@ function createLinearDepthNodeMaterial(maxDepthM: number): THREE_WEBGPU.MeshBasi
   return mat;
 }
 
+export interface ScenePieceEntry {
+  visualKey: string;
+  object: THREE.Group;
+  xM: number;
+  yM: number;
+  zM: number;
+  yawRad: number;
+}
+
+export interface SceneReconcileStats {
+  created: number;
+  updatedInPlace: number;
+  unchanged: number;
+  removed: number;
+}
+
+export interface DesiredScenePiece {
+  key: string;
+  visualKey: string;
+  xM: number;
+  yM: number;
+  zM: number;
+  yawRad: number;
+  create: () => THREE.Group;
+}
+
+/** Computes a visual-identity key for a terrain piece (excluding transform x/y/z/yaw). */
+export function computeTerrainVisualKey(
+  piece: TerrainPiece,
+  siteColorHex: string,
+  mode: OcclusionRenderMode,
+  glbVersion: number,
+): string {
+  return [
+    piece.siteId,
+    siteColorHex,
+    mode,
+    piece.glbHash ?? '',
+    glbVersion,
+    piece.kind,
+    piece.widthM,
+    piece.depthM,
+    piece.heightM,
+  ].join('|');
+}
+
+/** Computes a visual-identity key for a placed unit (excluding transform x/y/z/yaw). */
+export function computeUnitVisualKey(
+  unit: PlacedUnit,
+  mode: OcclusionRenderMode,
+  showEngagementRings: boolean,
+  showCoherencyRings: boolean,
+  glbVersion: number,
+): string {
+  return [
+    unit.siteId,
+    mode,
+    showEngagementRings ? 1 : 0,
+    showCoherencyRings ? 1 : 0,
+    unit.glbHash ?? '',
+    glbVersion,
+    unit.baseId,
+    unit.baseRotationDeg ?? 0,
+    unit.colorHex,
+    unit.silhouette,
+    unit.heightM,
+    unit.footprintWidthM ?? '',
+    unit.footprintDepthM ?? '',
+  ].join('|');
+}
+
+/**
+ * Incrementally reconciles a scene entity group (`unitsGroup` or `terrainGroup`) against desired items.
+ * - Preserves existing `THREE.Group` + `GaussianSplat` GPU buffers when `visualKey` matches,
+ *   updating only `position` and `rotation.z` in-place.
+ * - Creates/disposes only genuinely added, removed, or visually altered items.
+ */
+export function reconcileScenePieces(
+  group: THREE.Group,
+  entries: Map<string, ScenePieceEntry>,
+  desired: ReadonlyArray<DesiredScenePiece>,
+  onCreated?: (object: THREE.Group) => void,
+): SceneReconcileStats {
+  const stats: SceneReconcileStats = { created: 0, updatedInPlace: 0, unchanged: 0, removed: 0 };
+  const nextKeys = new Set<string>();
+
+  for (const item of desired) {
+    nextKeys.add(item.key);
+    const existing = entries.get(item.key);
+    if (existing && existing.visualKey === item.visualKey) {
+      if (
+        existing.xM !== item.xM ||
+        existing.yM !== item.yM ||
+        existing.zM !== item.zM ||
+        existing.yawRad !== item.yawRad
+      ) {
+        existing.object.position.set(item.xM, item.yM, item.zM);
+        existing.object.rotation.set(0, 0, item.yawRad);
+        existing.xM = item.xM;
+        existing.yM = item.yM;
+        existing.zM = item.zM;
+        existing.yawRad = item.yawRad;
+        stats.updatedInPlace++;
+      } else {
+        stats.unchanged++;
+      }
+      continue;
+    }
+
+    if (existing) {
+      group.remove(existing.object);
+      disposeSceneChild(existing.object, true);
+      stats.removed++;
+    }
+    const obj = item.create();
+    group.add(obj);
+    onCreated?.(obj);
+    entries.set(item.key, {
+      visualKey: item.visualKey,
+      object: obj,
+      xM: item.xM,
+      yM: item.yM,
+      zM: item.zM,
+      yawRad: item.yawRad,
+    });
+    stats.created++;
+  }
+
+  for (const [key, entry] of entries) {
+    if (!nextKeys.has(key)) {
+      group.remove(entry.object);
+      disposeSceneChild(entry.object, true);
+      entries.delete(key);
+      stats.removed++;
+    }
+  }
+
+  return stats;
+}
+
 export class ArTabletopRenderer {
   private readonly container: HTMLElement;
   private readonly renderer: THREE_WEBGPU.WebGPURenderer;
@@ -331,8 +471,18 @@ export class ArTabletopRenderer {
   private syncFocusKey = '';
 
   private readonly glbCache = new Map<string, THREE.Group>();
+  private readonly glbVersionByHash = new Map<string, number>();
+  private glbVersionCounter = 0;
   private readonly glbColorCache = new Map<string, ColorSignature>();
   private readonly splatBufferCache = new Map<string, RawGaussianSplatBuffers | null>();
+  private readonly terrainEntries = new Map<string, ScenePieceEntry>();
+  private readonly unitEntries = new Map<string, ScenePieceEntry>();
+  private lastReconcileStats: SceneReconcileStats = {
+    created: 0,
+    updatedInPlace: 0,
+    unchanged: 0,
+    removed: 0,
+  };
   private readonly raycaster = new THREE.Raycaster();
 
   private viewMode: ViewMode = 'orbit';
@@ -547,13 +697,13 @@ export class ArTabletopRenderer {
     this.viewMode = mode;
     this.controls.enabled = mode === 'orbit';
     this.updateVisibilityForMode();
-    this.rebuildSceneObjects();
+    this.syncSceneObjects();
     this.requestRender();
   }
 
   setLocalRenderStyle(style: LocalRenderStyle): void {
     this.localRenderStyle = style;
-    this.rebuildSceneObjects();
+    this.syncSceneObjects();
   }
 
   /** Sets which player's physical camera perspective is currently displayed in AR (renders their physical site as ghost/occlude and opponents as solid). */
@@ -561,13 +711,13 @@ export class ArTabletopRenderer {
     const next = siteId && siteId !== this.localSiteId ? siteId : null;
     if (this.arPerspectiveOwnerSiteId === next) return;
     this.arPerspectiveOwnerSiteId = next;
-    this.rebuildSceneObjects();
+    this.syncSceneObjects();
   }
 
   setRings(engagement: boolean, coherency: boolean): void {
     this.showEngagementRings = engagement;
     this.showCoherencyRings = coherency;
-    this.rebuildSceneObjects();
+    this.syncSceneObjects();
   }
 
   private updateVisibilityForMode(): void {
@@ -594,14 +744,23 @@ export class ArTabletopRenderer {
     this.guideGroup.visible = showTable;
   }
 
-  async registerGlbBlob(hash: string, buffer: ArrayBuffer, targetHeightM?: number): Promise<void> {
+  async registerGlbBlob(
+    hash: string,
+    buffer: ArrayBuffer,
+    targetHeightM?: number,
+    options?: { deferSync?: boolean },
+  ): Promise<void> {
     if (this.glbCache.has(hash)) return;
     const parsed = await parseGlbToBoardObject(buffer, targetHeightM);
     this.glbCache.set(hash, parsed.object);
+    this.glbVersionCounter++;
+    this.glbVersionByHash.set(hash, this.glbVersionCounter);
     this.splatBufferCache.set(hash, extractGaussianSplatBuffersFromObject(parsed.object));
     const sig = extractObjectColorSignature(parsed.object);
     if (sig) this.glbColorCache.set(hash, sig);
-    this.rebuildSceneObjects();
+    if (!options?.deferSync) {
+      this.syncSceneObjects();
+    }
   }
 
   getRegisteredGlb(hash: string): THREE.Group | null {
@@ -631,6 +790,12 @@ export class ArTabletopRenderer {
   unregisterGlbBlob(hash: string): void {
     const grp = this.glbCache.get(hash);
     if (!grp) return;
+    this.glbCache.delete(hash);
+    this.glbVersionByHash.delete(hash);
+    this.glbColorCache.delete(hash);
+    this.splatBufferCache.delete(hash);
+    // Remove scene instances referencing this GLB first so GPU wrappers detach before disposing shared geometry.
+    this.syncSceneObjects();
     grp.traverse((obj) => {
       const gObj = obj as unknown as { isGaussianSplat?: boolean; splatGeometry?: THREE.BufferGeometry };
       if (gObj.isGaussianSplat) {
@@ -639,52 +804,100 @@ export class ArTabletopRenderer {
       const m = obj as THREE.Mesh;
       if (m.isMesh) m.geometry?.dispose();
     });
-    this.glbCache.delete(hash);
-    this.glbColorCache.delete(hash);
-    this.splatBufferCache.delete(hash);
-    this.rebuildSceneObjects();
+  }
+
+  getLastReconcileStats(): SceneReconcileStats {
+    return { ...this.lastReconcileStats };
   }
 
   updateSites(sites: SiteState[]): void {
     this.latestSites = sites;
-    this.rebuildSceneObjects();
+    this.syncSceneObjects();
   }
 
-  private rebuildSceneObjects(): void {
-    clearGroup(this.terrainGroup, true);
-    clearGroup(this.unitsGroup, true);
-
+  private syncSceneObjects(): void {
     const activeOwnerId = this.arPerspectiveOwnerSiteId ?? this.localSiteId;
+    const desiredTerrain: DesiredScenePiece[] = [];
+    const desiredUnits: DesiredScenePiece[] = [];
+
     for (const site of this.latestSites) {
       const isActiveOwner = site.siteId === activeOwnerId;
       const mode: OcclusionRenderMode =
         this.viewMode === 'ar' && isActiveOwner ? this.localRenderStyle : 'solid';
 
       for (const piece of site.terrain) {
+        const glbVersion = piece.glbHash ? (this.glbVersionByHash.get(piece.glbHash) ?? 0) : 0;
         const glb = piece.glbHash ? this.glbCache.get(piece.glbHash) : null;
-        this.terrainGroup.add(createTerrainObject(piece, site.colorHex, mode, glb));
+        desiredTerrain.push({
+          key: `${site.siteId}:${piece.id}`,
+          visualKey: computeTerrainVisualKey(piece, site.colorHex, mode, glbVersion),
+          xM: piece.xM,
+          yM: piece.yM,
+          zM: piece.zM,
+          yawRad: piece.yawRad,
+          create: () => createTerrainObject(piece, site.colorHex, mode, glb),
+        });
       }
 
       for (const unit of site.units) {
+        const glbVersion = unit.glbHash ? (this.glbVersionByHash.get(unit.glbHash) ?? 0) : 0;
         const glb = unit.glbHash ? this.glbCache.get(unit.glbHash) : null;
-        this.unitsGroup.add(
-          createUnitObject(unit, mode, this.showEngagementRings, this.showCoherencyRings, glb),
-        );
+        desiredUnits.push({
+          key: `${site.siteId}:${unit.id}`,
+          visualKey: computeUnitVisualKey(
+            unit,
+            mode,
+            this.showEngagementRings,
+            this.showCoherencyRings,
+            glbVersion,
+          ),
+          xM: unit.xM,
+          yM: unit.yM,
+          zM: unit.zM,
+          yawRad: unit.yawRad,
+          create: () =>
+            createUnitObject(unit, mode, this.showEngagementRings, this.showCoherencyRings, glb),
+        });
       }
     }
-    this.installSceneSplatBudget(this.terrainGroup);
-    this.installSceneSplatBudget(this.unitsGroup);
-    this.updateSelectionHighlight();
-    if (this.dirLight) this.dirLight.shadow.needsUpdate = true;
-    this.requestRender();
+
+    const installBudget = (obj: THREE.Group) => this.installSceneSplatBudget(obj);
+    const terrainStats = reconcileScenePieces(
+      this.terrainGroup,
+      this.terrainEntries,
+      desiredTerrain,
+      installBudget,
+    );
+    const unitStats = reconcileScenePieces(
+      this.unitsGroup,
+      this.unitEntries,
+      desiredUnits,
+      installBudget,
+    );
+    this.lastReconcileStats = {
+      created: terrainStats.created + unitStats.created,
+      updatedInPlace: terrainStats.updatedInPlace + unitStats.updatedInPlace,
+      unchanged: terrainStats.unchanged + unitStats.unchanged,
+      removed: terrainStats.removed + unitStats.removed,
+    };
+
+    const sceneMutated =
+      this.lastReconcileStats.created > 0 ||
+      this.lastReconcileStats.updatedInPlace > 0 ||
+      this.lastReconcileStats.removed > 0;
+    if (sceneMutated) {
+      this.updateSelectionHighlight();
+      if (this.dirLight) this.dirLight.shadow.needsUpdate = true;
+      this.requestRender();
+    }
   }
 
-  private installSceneSplatBudget(group: THREE.Group): void {
+  private installSceneSplatBudget(root: THREE.Object3D): void {
     const budget = this.sortBudget;
     const mv = new THREE.Matrix4();
     const curDir = new THREE.Vector3();
 
-    group.traverse((obj) => {
+    root.traverse((obj) => {
       if (!isGaussianSplatNode(obj)) return;
       const splat = obj as unknown as THREE.Object3D & {
         autoSort: boolean;
@@ -1603,6 +1816,8 @@ export class ArTabletopRenderer {
       window.removeEventListener('pagehide', this.onPageHide);
       window.removeEventListener('pageshow', this.onPageShow);
     }
+    this.terrainEntries.clear();
+    this.unitEntries.clear();
     clearGroup(this.terrainGroup, true);
     clearGroup(this.unitsGroup, true);
     clearGroup(this.matGroup);
@@ -1626,28 +1841,32 @@ function disposeObjectMaterials(mat: THREE.Material | THREE.Material[] | undefin
   }
 }
 
+function disposeSceneChild(child: THREE.Object3D, preserveSharedCache = false): void {
+  child.traverse((obj) => {
+    if (isGaussianSplatNode(obj)) {
+      obj.geometry?.dispose();
+      disposeObjectMaterials(obj.material);
+      if (obj.userData?.__ownsSplatGeometry) {
+        obj.splatGeometry?.dispose();
+      }
+      return;
+    }
+    if (preserveSharedCache) return;
+    const renderable = obj as unknown as {
+      geometry?: THREE.BufferGeometry;
+      material?: THREE.Material | THREE.Material[];
+    };
+    renderable.geometry?.dispose();
+    disposeObjectMaterials(renderable.material);
+  });
+}
+
 function clearGroup(group: THREE.Group, preserveSharedCache = false): void {
   const isEntityGroup =
     preserveSharedCache || group.name === 'units' || group.name === 'terrain';
   while (group.children.length > 0) {
     const child = group.children[0];
     group.remove(child);
-    child.traverse((obj) => {
-      if (isGaussianSplatNode(obj)) {
-        obj.geometry?.dispose();
-        disposeObjectMaterials(obj.material);
-        if (obj.userData?.__ownsSplatGeometry) {
-          obj.splatGeometry?.dispose();
-        }
-        return;
-      }
-      if (isEntityGroup) return;
-      const renderable = obj as unknown as {
-        geometry?: THREE.BufferGeometry;
-        material?: THREE.Material | THREE.Material[];
-      };
-      renderable.geometry?.dispose();
-      disposeObjectMaterials(renderable.material);
-    });
+    disposeSceneChild(child, isEntityGroup);
   }
 }

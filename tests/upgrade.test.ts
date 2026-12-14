@@ -12,13 +12,19 @@ import {
   applyOpenCvPoseToThreeCamera,
   computeOpenCvExtrinsicsFromMatrixWorld,
   computePinholeIntrinsics,
+  computeTerrainVisualKey,
+  computeUnitVisualKey,
   flipWebGlRgbaRows,
+  reconcileScenePieces,
   samplePatch3dCentroids,
+  ScenePieceEntry,
   unpackDepthBufferToXyz,
   unpackDepthRenderTargetPixels,
 } from '../src/render/arScene';
 import {
   cloneBoardObjectHierarchy,
+  createTerrainObject,
+  createUnitObject,
   extractObjectColorSignature,
   extractSupportPlanesFromMesh,
   installFastSplatBoundsAndRaycast,
@@ -72,6 +78,7 @@ import {
   unprojectPixelToPlaneZ,
 } from '../src/vision/pnpSolver';
 import { PoseTrackerFilter } from '../src/vision/poseFilter';
+import { VisionWorkerClient } from '../src/vision/visionClient';
 import { VisualFeatureSlam } from '../src/vision/visualSlam';
 
 function norm3(v: [number, number, number]): [number, number, number] {
@@ -1618,6 +1625,320 @@ describe('Upgrade C: 3D terrain occlusion, FoundPose 2D-3D patch PnP, Render-and
     expect(hitRc.intersectObject(splatNode!, false).length).toBe(1);
     const missRc = new THREE.Raycaster(new THREE.Vector3(0.4, -0.25, 0.02), new THREE.Vector3(0, 1, 0));
     expect(missRc.intersectObject(splatNode!, false).length).toBe(0);
+  });
+
+  it('runs VisionWorkerClient off-main-thread pipeline with pose accuracy, coaster auto-switch, and returnRgba gating', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+
+    // Guardrail: Vision Worker must stay completely decoupled from Three.js and neural/orbit scanner bundles.
+    const workerSrc = readFileSync(resolve(process.cwd(), 'src/vision/visionWorker.ts'), 'utf8');
+    const pipelineSrc = readFileSync(resolve(process.cwd(), 'src/vision/visionPipeline.ts'), 'utf8');
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    expect(workerSrc).not.toContain('three');
+    expect(pipelineSrc).not.toContain('three');
+    expect(pipelineSrc).not.toContain('orbitScanner');
+    expect(mainSrc).toContain('new VisionWorkerClient()');
+    expect(mainSrc).toContain('{ deferSync: true }');
+
+    const renderSyntheticTagFrame = (
+      tagSpecs: ReturnType<typeof getBoardTrackingTags>,
+      pose: BoardCameraPose,
+      K: ReturnType<typeof estimateCameraIntrinsics>,
+    ): Uint8ClampedArray => {
+      const rgba = new Uint8ClampedArray(K.width * K.height * 4);
+      // Warm matte tabletop background
+      for (let i = 0; i < K.width * K.height; i++) {
+        rgba[i * 4] = 175;
+        rgba[i * 4 + 1] = 178;
+        rgba[i * 4 + 2] = 182;
+        rgba[i * 4 + 3] = 255;
+      }
+      const rendered = new Map<number, ReturnType<typeof renderTag36h11ToRgba>>();
+      for (const spec of tagSpecs) rendered.set(spec.id, renderTag36h11ToRgba(spec.id, 8));
+
+      for (let py = 0; py < K.height; py++) {
+        for (let px = 0; px < K.width; px++) {
+          const hit = unprojectPixelToPlaneZ(pose, K, px + 0.5, py + 0.5, 0);
+          if (!hit) continue;
+          for (const spec of tagSpecs) {
+            const halfOuter = spec.blackSizeM * 0.625; // includes 1-cell white quiet border around 8x8 black tag
+            const dx = hit[0] - spec.xM;
+            const dy = hit[1] - spec.yM;
+            const c = Math.cos(-spec.yawRad);
+            const sYaw = Math.sin(-spec.yawRad);
+            const lx = c * dx - sYaw * dy;
+            const ly = sYaw * dx + c * dy;
+            if (Math.abs(lx) > halfOuter || Math.abs(ly) > halfOuter) continue;
+            const tex = rendered.get(spec.id)!;
+            // Board corners: TL=(-h,+h), TR=(+h,+h), BR=(+h,-h), BL=(-h,-h) -> u in [0,1] left-to-right, v in [0,1] top-to-bottom.
+            const u = (lx + halfOuter) / (2 * halfOuter);
+            const v = (halfOuter - ly) / (2 * halfOuter);
+            const tx = Math.min(tex.width - 1, Math.max(0, Math.floor(u * tex.width)));
+            const ty = Math.min(tex.height - 1, Math.max(0, Math.floor(v * tex.height)));
+            const s = (ty * tex.width + tx) * 4;
+            const d = (py * K.width + px) * 4;
+            rgba[d] = tex.data[s];
+            rgba[d + 1] = tex.data[s + 1];
+            rgba[d + 2] = tex.data[s + 2];
+            rgba[d + 3] = 255;
+            break;
+          }
+        }
+      }
+      return rgba;
+    };
+
+    const preset = getBoardPreset('banner-24x48');
+    const boardTags = getBoardTrackingTags(preset);
+    const W = 400;
+    const H = 300;
+    const fovDeg = 58;
+    const K = estimateCameraIntrinsics(W, H, fovDeg);
+    const anchor = boardTags[0];
+    const gtEye: [number, number, number] = [anchor.xM + 0.04, anchor.yM - 0.28, 0.34];
+    const gtPose = makeLookAtPose(gtEye, [anchor.xM, anchor.yM, 0]);
+    const boardRgba = renderSyntheticTagFrame([anchor], gtPose, K);
+
+    const client = new VisionWorkerClient({ disableWorker: true });
+    client.setBoardPreset(preset);
+
+    const res1 = await client.processRgbaFrame(boardRgba, {
+      width: W,
+      height: H,
+      nowMs: 1000,
+      boardPresetId: preset.id,
+      verticalFovDeg: fovDeg,
+      lensK1: 0,
+      lensK2: 0,
+      filterPriorPose: null,
+      scanning: false,
+      scanKind: 'mini',
+      usingCoaster: false,
+      coasterVariant: 'mini',
+      returnRgba: false,
+    });
+    expect(res1).not.toBeNull();
+    expect(res1!.rgba).toBeUndefined();
+    expect(res1!.output.didAutoReset).toBe(false);
+    expect(res1!.output.tags.some((t) => t.id === anchor.id)).toBe(true);
+    expect(res1!.output.instantPose).not.toBeNull();
+    const solvedEye = getCameraCenterInBoard(res1!.output.instantPose!);
+    const posErrM = Math.hypot(solvedEye[0] - gtEye[0], solvedEye[1] - gtEye[1], solvedEye[2] - gtEye[2]);
+    expect(posErrM).toBeLessThan(0.012);
+
+    // Pause > 450 ms and switch to scanning on a 360-degree Scan Coaster (#30..#33) with returnRgba=true
+    const coasterTags = getScanCoasterTags('mini');
+    const coasterGtEye: [number, number, number] = [0.02, -0.22, 0.24];
+    const coasterGtPose = makeLookAtPose(coasterGtEye, [0, 0, 0]);
+    const coasterRgba = renderSyntheticTagFrame(coasterTags, coasterGtPose, K);
+
+    const res2 = await client.processRgbaFrame(coasterRgba, {
+      width: W,
+      height: H,
+      nowMs: 2000,
+      boardPresetId: preset.id,
+      verticalFovDeg: fovDeg,
+      lensK1: 0,
+      lensK2: 0,
+      filterPriorPose: null,
+      scanning: true,
+      scanKind: 'mini',
+      usingCoaster: false,
+      coasterVariant: 'mini',
+      coasterTagSets: {
+        standard: coasterTags,
+        fullSheet: getScanCoasterTags('full-sheet'),
+      },
+      returnRgba: true,
+    });
+    expect(res2).not.toBeNull();
+    expect(res2!.rgba).toBe(coasterRgba);
+    expect(res2!.output.didAutoReset).toBe(true);
+    expect(res2!.output.coasterSwitched).toBe(true);
+    expect(res2!.output.usingCoaster).toBe(true);
+    expect(res2!.output.coasterVariant).toBe('mini');
+    expect(res2!.output.instantPose).not.toBeNull();
+    const coasterSolvedEye = getCameraCenterInBoard(res2!.output.instantPose!);
+    const coasterErrM = Math.hypot(
+      coasterSolvedEye[0] - coasterGtEye[0],
+      coasterSolvedEye[1] - coasterGtEye[1],
+      coasterSolvedEye[2] - coasterGtEye[2],
+    );
+    expect(coasterErrM).toBeLessThan(0.012);
+    client.dispose();
+  });
+
+  it('incrementally reconciles scene units and terrain in-place while preserving unchanged GaussianSplat GPU resources', () => {
+    const unitsGroup = new THREE.Group();
+    unitsGroup.name = 'units';
+    const unitEntries = new Map<string, ScenePieceEntry>();
+
+    const makeUnit = (overrides: Partial<PlacedUnit>): PlacedUnit => ({
+      id: 'u1',
+      siteId: 'site-a',
+      assetId: 'asset-1',
+      label: 'Marine 1',
+      baseId: 'round-32mm',
+      baseRotationDeg: 0,
+      heightM: 0.04,
+      colorHex: '#3b82f6',
+      silhouette: 'marine',
+      xM: 0.1,
+      yM: -0.05,
+      zM: 0,
+      yawRad: 0.2,
+      confidence: 1,
+      updatedAt: 1,
+      ...overrides,
+    });
+
+    const u1 = makeUnit({ id: 'u1', xM: 0.1, yM: -0.05, yawRad: 0.2 });
+    const u2 = makeUnit({ id: 'u2', xM: -0.15, yM: 0.08, yawRad: -0.4 });
+
+    let wrapperGeoDisposed = 0;
+    let wrapperMatDisposed = 0;
+    let sharedSplatGeoDisposed = 0;
+    let ownedGhostSplatGeoDisposed = 0;
+    let createdHooks = 0;
+
+    const attachMockSplat = (grp: THREE.Group, ownsSplatGeo: boolean) => {
+      const mockSplat = new THREE.Object3D() as unknown as THREE.Object3D & {
+        isGaussianSplat: boolean;
+        geometry: { dispose: () => void };
+        material: { dispose: () => void };
+        splatGeometry: { dispose: () => void };
+      };
+      mockSplat.isGaussianSplat = true;
+      mockSplat.geometry = { dispose: () => { wrapperGeoDisposed++; } };
+      mockSplat.material = { dispose: () => { wrapperMatDisposed++; } };
+      mockSplat.splatGeometry = {
+        dispose: () => {
+          if (ownsSplatGeo) ownedGhostSplatGeoDisposed++;
+          else sharedSplatGeoDisposed++;
+        },
+      };
+      if (ownsSplatGeo) mockSplat.userData.__ownsSplatGeometry = true;
+      grp.add(mockSplat);
+      return grp;
+    };
+
+    const syncUnits = (
+      units: PlacedUnit[],
+      opts: { engagement?: boolean; glbVersions?: Record<string, number>; ghostIds?: Set<string> } = {},
+    ) =>
+      reconcileScenePieces(
+        unitsGroup,
+        unitEntries,
+        units.map((u) => {
+          const glbVer = u.glbHash ? (opts.glbVersions?.[u.glbHash] ?? 0) : 0;
+          return {
+            key: `${u.siteId}:${u.id}`,
+            visualKey: computeUnitVisualKey(u, 'solid', Boolean(opts.engagement), false, glbVer),
+            xM: u.xM,
+            yM: u.yM,
+            zM: u.zM,
+            yawRad: u.yawRad,
+            create: () =>
+              attachMockSplat(
+                createUnitObject(u, 'solid', Boolean(opts.engagement), false, null),
+                Boolean(opts.ghostIds?.has(u.id)),
+              ),
+          };
+        }),
+        () => {
+          createdHooks++;
+        },
+      );
+
+    // 1. Initial sync creates both units
+    const s1 = syncUnits([u1, u2], { ghostIds: new Set(['u2']) });
+    expect(s1).toEqual({ created: 2, updatedInPlace: 0, unchanged: 0, removed: 0 });
+    expect(createdHooks).toBe(2);
+    expect(unitsGroup.children.length).toBe(2);
+    const u1ObjBefore = unitEntries.get('site-a:u1')!.object;
+    const u2ObjBefore = unitEntries.get('site-a:u2')!.object;
+
+    // 2. Moving u1 updates its transform in-place with zero rebuilds or disposals
+    const u1Moved = makeUnit({ id: 'u1', xM: 0.28, yM: 0.14, zM: 0.05, yawRad: 1.1 });
+    const s2 = syncUnits([u1Moved, u2]);
+    expect(s2).toEqual({ created: 0, updatedInPlace: 1, unchanged: 1, removed: 0 });
+    expect(createdHooks).toBe(2);
+    expect(unitEntries.get('site-a:u1')!.object).toBe(u1ObjBefore);
+    expect(unitEntries.get('site-a:u2')!.object).toBe(u2ObjBefore);
+    expect(u1ObjBefore.position.x).toBeCloseTo(0.28, 6);
+    expect(u1ObjBefore.position.y).toBeCloseTo(0.14, 6);
+    expect(u1ObjBefore.position.z).toBeCloseTo(0.05, 6);
+    expect(u1ObjBefore.rotation.z).toBeCloseTo(1.1, 6);
+    expect(wrapperGeoDisposed).toBe(0);
+
+    // 3. Visual change on u1 (e.g. base rotation / GLB hydrated) replaces ONLY u1; u2 stays untouched
+    const u1RotatedBase = makeUnit({ ...u1Moved, baseRotationDeg: 45, glbHash: 'hash-abc' });
+    const s3 = syncUnits([u1RotatedBase, u2], { glbVersions: { 'hash-abc': 1 } });
+    expect(s3).toEqual({ created: 1, updatedInPlace: 0, unchanged: 1, removed: 1 });
+    expect(createdHooks).toBe(3);
+    expect(unitEntries.get('site-a:u1')!.object).not.toBe(u1ObjBefore);
+    expect(unitEntries.get('site-a:u2')!.object).toBe(u2ObjBefore);
+    expect(wrapperGeoDisposed).toBe(1);
+    expect(wrapperMatDisposed).toBe(1);
+    expect(sharedSplatGeoDisposed).toBe(0); // Shared glbCache splatGeometry must NOT be disposed
+
+    // 4. Removing u2 (which owned its ghost splatGeometry) disposes wrapper + owned splatGeometry only
+    const s4 = syncUnits([u1RotatedBase], { glbVersions: { 'hash-abc': 1 } });
+    expect(s4).toEqual({ created: 0, updatedInPlace: 0, unchanged: 1, removed: 1 });
+    expect(unitsGroup.children.length).toBe(1);
+    expect(ownedGhostSplatGeoDisposed).toBe(1);
+    expect(sharedSplatGeoDisposed).toBe(0);
+
+    // 5. Terrain visual key distinguishes transform-only moves from GLB/mode/size changes
+    const tGroup = new THREE.Group();
+    const tEntries = new Map<string, ScenePieceEntry>();
+    const tPiece: TerrainPiece = {
+      id: 't1',
+      siteId: 'site-a',
+      name: 'Ruin',
+      kind: 'ruin-2story',
+      widthM: 0.16,
+      depthM: 0.12,
+      heightM: 0.14,
+      xM: 0,
+      yM: 0,
+      zM: 0,
+      yawRad: 0,
+      supportPlanes: [],
+    };
+    const kBefore = computeTerrainVisualKey(tPiece, '#3b82f6', 'solid', 0);
+    const kMoved = computeTerrainVisualKey({ ...tPiece, xM: 0.25, yawRad: 0.9 }, '#3b82f6', 'solid', 0);
+    const kGhost = computeTerrainVisualKey(tPiece, '#3b82f6', 'ghost', 0);
+    expect(kMoved).toBe(kBefore);
+    expect(kGhost).not.toBe(kBefore);
+    const ts1 = reconcileScenePieces(tGroup, tEntries, [
+      {
+        key: 'site-a:t1',
+        visualKey: kBefore,
+        xM: tPiece.xM,
+        yM: tPiece.yM,
+        zM: tPiece.zM,
+        yawRad: tPiece.yawRad,
+        create: () => createTerrainObject(tPiece, '#3b82f6', 'solid', null),
+      },
+    ]);
+    expect(ts1).toEqual({ created: 1, updatedInPlace: 0, unchanged: 0, removed: 0 });
+    const tObj = tEntries.get('site-a:t1')!.object;
+    const ts2 = reconcileScenePieces(tGroup, tEntries, [
+      {
+        key: 'site-a:t1',
+        visualKey: kMoved,
+        xM: 0.25,
+        yM: -0.1,
+        zM: 0,
+        yawRad: 0.9,
+        create: () => createTerrainObject(tPiece, '#3b82f6', 'solid', null),
+      },
+    ]);
+    expect(ts2).toEqual({ created: 0, updatedInPlace: 1, unchanged: 0, removed: 0 });
+    expect(tEntries.get('site-a:t1')!.object).toBe(tObj);
+    expect(tObj.position.x).toBeCloseTo(0.25, 6);
   });
 });
 

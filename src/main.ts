@@ -2600,6 +2600,7 @@ class ArOfWarApp {
         return sig ? { ...u, colorSignature: sig } : { ...u };
       });
       const selectedUnitIds = this.selectedPieces.filter((p) => p.kind === 'unit').map((p) => p.id);
+      const collectDebug = this.debugRecorder.enabled;
       const req: TerrainAwareLocalizationRequest = {
         jobId: `job-${Date.now()}`,
         siteId: this.siteId,
@@ -2612,6 +2613,7 @@ class ArOfWarApp {
         existingUnits: existingSnapshot,
         selectedUnitIds: selectedUnitIds.length > 0 ? selectedUnitIds : undefined,
         useDinov2: el<HTMLInputElement>('chk-use-dinov2').checked,
+        ...(collectDebug ? { collectDebugTrace: true } : {}),
       };
 
       const targetPref = el<HTMLSelectElement>('select-compute-target').value;
@@ -2648,6 +2650,7 @@ class ArOfWarApp {
             splatBuffersByKey,
             refineMasksWithMatting: true,
             useRenderCompare: true,
+            collectDebugTrace: collectDebug,
           },
         );
       }
@@ -2696,6 +2699,30 @@ class ArOfWarApp {
           unitCount: this.localState.units.length,
         },
       );
+
+      if (this.debugRecorder.enabled) {
+        const glbBlobsByHash = await this.collectGlbBlobsByHash(candidateAssets, existingSnapshot, this.localState.terrain);
+        this.debugRecorder.recordLocalization({
+          jobId: req.jobId,
+          siteId: req.siteId,
+          boardPresetId: req.boardPresetId,
+          useDinov2: req.useDinov2,
+          computeBackend: result.computeBackend,
+          elapsedMs: result.elapsedMs,
+          supportPlanes,
+          terrainPieces: this.localState.terrain,
+          baselineFrames: req.baselineFrames,
+          sweepFrames: req.sweepFrames,
+          existingUnits: existingSnapshot,
+          selectedUnitIds,
+          candidateAssets,
+          resultUnits: result.units,
+          diagnostics: result.diagnostics,
+          debugTrace: result.debugTrace,
+          glbBlobsByHash,
+        });
+        this.syncDebugUi();
+      }
 
       if (reportedMatched === 0) {
         this.log(
@@ -2884,6 +2911,30 @@ class ArOfWarApp {
     return frames;
   }
 
+  private async collectGlbBlobsByHash(
+    ...groups: ReadonlyArray<ReadonlyArray<{ glbHash?: string }> | undefined>
+  ): Promise<Record<string, ArrayBuffer>> {
+    const hashes = new Set<string>();
+    for (const grp of groups) {
+      if (!grp) continue;
+      for (const item of grp) {
+        if (item.glbHash) hashes.add(item.glbHash);
+      }
+    }
+    const out: Record<string, ArrayBuffer> = {};
+    for (const hash of hashes) {
+      try {
+        const blob = await loadGlbBlob(hash);
+        if (blob && blob.byteLength > 0) {
+          out[hash] = blob;
+        }
+      } catch {
+        // Ignore missing/unreadable IndexedDB entry when exporting offline debug bundle.
+      }
+    }
+    return out;
+  }
+
   private collectSplatBuffersMap(
     candidateAssets: ReadonlyArray<{ id: string; glbHash?: string }>,
     existingUnits?: ReadonlyArray<{ assetId: string; glbHash?: string }>,
@@ -2941,6 +2992,7 @@ class ArOfWarApp {
         splatBuffersByKey,
         refineMasksWithMatting: true,
         useRenderCompare: true,
+        collectDebugTrace: Boolean(terrainReq.collectDebugTrace || this.debugRecorder.enabled),
       },
     );
     this.log(`Compute job ${req.jobId} finished in ${res.elapsedMs}ms (${res.units.length} units).`);
@@ -6202,6 +6254,8 @@ class ArOfWarApp {
     const on = this.debugRecorder.enabled;
     const hasData = this.debugRecorder.hasData;
     const scans = this.debugRecorder.scanCount;
+    const locs = this.debugRecorder.localizationCount;
+    const totalCaptured = scans + locs;
     const events = this.debugRecorder.eventCount;
 
     const topBtn = el<HTMLButtonElement>('btn-toggle-debug');
@@ -6210,7 +6264,7 @@ class ArOfWarApp {
 
     const topExport = el<HTMLButtonElement>('btn-export-debug');
     topExport.classList.toggle('hidden', !on && !hasData);
-    topExport.textContent = scans > 0 ? `Export (${scans})` : 'Export Log';
+    topExport.textContent = totalCaptured > 0 ? `Export (${totalCaptured})` : 'Export Log';
 
     const drawerToggle = el<HTMLButtonElement>('btn-drawer-debug');
     drawerToggle.textContent = on ? 'Disable Debug Mode' : 'Enable Debug Mode';
@@ -6222,14 +6276,15 @@ class ArOfWarApp {
     const drawerClear = el<HTMLButtonElement>('btn-drawer-clear-debug');
     drawerClear.classList.toggle('hidden', !hasData);
 
+    const countsLabel = `${scans} scan${scans === 1 ? '' : 's'} · ${locs} sync${locs === 1 ? '' : 's'} · ${events} event${events === 1 ? '' : 's'}`;
     const summary = el<HTMLParagraphElement>('debug-summary');
     if (on) {
-      summary.textContent = `Recording ON · ${scans} scan${scans === 1 ? '' : 's'} · ${events} event${events === 1 ? '' : 's'}. Run a scan then tap Download Debug Log to upload for analysis.`;
+      summary.textContent = `Recording ON · ${countsLabel}. Run a scan or Locate/Sync then tap Download Debug Log for offline diagnosis.`;
     } else if (hasData) {
-      summary.textContent = `Recording paused · ${scans} scan${scans === 1 ? '' : 's'} · ${events} event${events === 1 ? '' : 's'} ready to download.`;
+      summary.textContent = `Recording paused · ${countsLabel} ready to download.`;
     } else {
       summary.textContent =
-        'Debug Mode OFF. Enable before scanning to capture camera views, AprilTag corners, foreground masks, poses, and generated .GLB for diagnosis.';
+        'Debug Mode OFF. Enable before scanning or Locate/Sync to capture camera views, AprilTag corners, foreground masks, poses, localization traces, and .GLB models for offline diagnosis.';
     }
   }
 
@@ -6272,7 +6327,7 @@ class ArOfWarApp {
         ? `${(exported.byteLength / (1024 * 1024)).toFixed(2)} MB`
         : `${Math.max(1, Math.round(exported.byteLength / 1024))} KB`;
     this.toast(
-      `Downloaded ${exported.filename} (${sizeLabel} · ${exported.scanCount} scan${exported.scanCount === 1 ? '' : 's'}, ${exported.viewCount} views, ${exported.eventCount} events).`,
+      `Downloaded ${exported.filename} (${sizeLabel} · ${exported.scanCount} scan${exported.scanCount === 1 ? '' : 's'}, ${exported.localizationCount} sync${exported.localizationCount === 1 ? '' : 's'}, ${exported.viewCount} views, ${exported.eventCount} events).`,
     );
   }
 

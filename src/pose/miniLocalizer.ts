@@ -20,6 +20,12 @@ import {
   UnitAssetMeta,
 } from '../types/game';
 import { RawGaussianSplatBuffers } from '../render/splatRasterizer';
+import {
+  encodeBinaryMaskRle,
+  type LocalizationDebugTrace,
+  type LocalizationFrameDebugTrace,
+  type LocalizationUnitDebugTrace,
+} from '../debug/debugRecorder';
 import { getCameraCenterInBoard, projectBoardPoint, unprojectPixelToPlaneZ } from '../vision/pnpSolver';
 import { DinoV2Matcher } from './dinov2Matcher';
 import { estimateFoundPose, FoundPoseAssetMeta, FoundPoseCropObservation } from './foundPose';
@@ -105,6 +111,9 @@ export interface ExecuteLocalizationOptions {
   splatBuffersByKey?: ReadonlyMap<string, RawGaussianSplatBuffers>;
   useRenderCompare?: boolean;
   refineMasksWithMatting?: boolean;
+  collectDebugTrace?: boolean;
+  /** Optional custom image decoder (used in headless Node tests/replay scripts without browser DOM). */
+  decodeDataUrl?: (dataUrl: string, width: number, height: number) => Promise<Uint8ClampedArray>;
 }
 
 /**
@@ -1253,10 +1262,12 @@ export async function executeLocalizationJob(
   options: ExecuteLocalizationOptions = {},
 ): Promise<LocalizationResult> {
   const t0 = performance.now();
+  const collectTrace = Boolean(options.collectDebugTrace || req.collectDebugTrace);
   const preset = getBoardPreset(req.boardPresetId);
 
   onProgress?.(`Decoding ${req.sweepFrames.length} calibrated sweep frames...`);
   const decodedSweeps: BinaryMaskFrame[] = [];
+  const frameTraces: LocalizationFrameDebugTrace[] = [];
   let fgSum = 0;
 
   const terrainPieces = options.terrainPieces ?? req.terrainPieces;
@@ -1267,6 +1278,8 @@ export async function executeLocalizationJob(
         ? extractTerrainBoxesFromPieces([], req.supportPlanes)
         : [];
 
+  const decodeFrame = options.decodeDataUrl ?? decodeDataUrlToRgba;
+
   // Decode baseline frames if provided.
   const baselineImages = await Promise.all(
     req.baselineFrames.map(async (bf) => ({
@@ -1275,14 +1288,14 @@ export async function executeLocalizationJob(
       width: bf.width,
       height: bf.height,
       camCenter: getCameraCenterInBoard(bf.pose),
-      img: await decodeDataUrlToRgba(bf.jpegDataUrl, bf.width, bf.height),
+      img: await decodeFrame(bf.jpegDataUrl, bf.width, bf.height),
     })),
   );
 
   let baselineMatchedFrames = 0;
   for (let sIdx = 0; sIdx < req.sweepFrames.length; sIdx++) {
     const sf = req.sweepFrames[sIdx];
-    const rgba = await decodeDataUrlToRgba(sf.jpegDataUrl, sf.width, sf.height);
+    const rgba = await decodeFrame(sf.jpegDataUrl, sf.width, sf.height);
     const camC = getCameraCenterInBoard(sf.pose);
 
     const terrainDepthM =
@@ -1297,8 +1310,10 @@ export async function executeLocalizationJob(
 
     // Pick closest calibrated baseline view within 0.45 m.
     let bestBase: (typeof baselineImages)[number] | null = null;
+    let bestBaseIdx: number | null = null;
     let bestDist = 0.45;
-    for (const b of baselineImages) {
+    for (let bi = 0; bi < baselineImages.length; bi++) {
+      const b = baselineImages[bi];
       const d = Math.hypot(
         camC[0] - b.camCenter[0],
         camC[1] - b.camCenter[1],
@@ -1307,6 +1322,7 @@ export async function executeLocalizationJob(
       if (d < bestDist) {
         bestDist = d;
         bestBase = b;
+        bestBaseIdx = bi;
       }
     }
 
@@ -1328,18 +1344,52 @@ export async function executeLocalizationJob(
       baselineMatchedFrames++;
     }
 
+    const countMask = (m: Uint8Array) => {
+      let s = 0;
+      for (let i = 0; i < m.length; i++) s += m[i];
+      return s;
+    };
+    const fgPixelsBeforeMatting = collectTrace ? countMask(mask) : 0;
+
     if (options.refineMasksWithMatting && !alphaMask) {
       const refined = refineInstanceMatteFallback(rgba, mask, sf.width, sf.height);
       alphaMask = refined.alphaMask;
       mask = refined.mask;
     }
 
+    const fgPixelsAfterMatting = collectTrace ? countMask(mask) : 0;
+
     // Remove projected AprilTags + white border paper from foreground mask before 3D carving.
     clearTagQuadsFromMask(mask, sf.width, sf.height, sf.pose, sf.intrinsics, getBoardTrackingTags(preset));
 
-    let count = 0;
-    for (let i = 0; i < mask.length; i++) count += mask[i];
+    const count = countMask(mask);
     fgSum += count;
+
+    if (collectTrace) {
+      frameTraces.push({
+        frameIndex: sf.frameIndex,
+        width: sf.width,
+        height: sf.height,
+        pose: {
+          R: sf.pose.R.slice(),
+          t: [...sf.pose.t] as [number, number, number],
+          reprojErrorPx: sf.pose.reprojErrorPx,
+          visibleTagIds: sf.pose.visibleTagIds.slice(),
+          timestampMs: sf.pose.timestampMs,
+        },
+        intrinsics: { ...sf.intrinsics },
+        matchedBaselineIndex: bestBaseIdx,
+        matchedBaselineDistM: bestBase ? Math.round(bestDist * 10000) / 10000 : null,
+        hadTerrainDepth: Boolean(terrainDepthM),
+        hadTerrainRgb: Boolean(terrainRgb),
+        hadDepthMap: Boolean(depthMap),
+        hadAlphaMask: Boolean(alphaMask),
+        fgPixelsBeforeMatting,
+        fgPixelsAfterMatting,
+        fgPixelsFinal: count,
+        maskRle: encodeBinaryMaskRle(mask, sf.width, sf.height),
+      });
+    }
 
     decodedSweeps.push({
       width: sf.width,
@@ -1433,6 +1483,29 @@ export async function executeLocalizationJob(
           camSpreadM: Math.round(camSpreadM * 1000) / 1000,
           clusters: clusterSummary,
         },
+        ...(collectTrace
+          ? {
+              debugTrace: {
+                frames: frameTraces,
+                clustersAll: detected,
+                unitTraces: req.existingUnits.map((u) => ({
+                  unitId: u.id,
+                  label: u.label,
+                  assetId: u.assetId,
+                  glbHash: u.glbHash,
+                  wasSelected: !req.selectedUnitIds?.length || req.selectedUnitIds.includes(u.id),
+                  hadSplatBuffer: Boolean(
+                    (u.glbHash ? options.splatBuffersByKey?.get(u.glbHash) : undefined) ??
+                      options.splatBuffersByKey?.get(u.assetId),
+                  ),
+                  hadAssetTemplates: false,
+                  beforePose: { xM: u.xM, yM: u.yM, zM: u.zM, yawRad: u.yawRad, confidence: u.confidence },
+                  matchedDetIndex: null,
+                  afterPose: { xM: u.xM, yM: u.yM, zM: u.zM, yawRad: u.yawRad, confidence: u.confidence },
+                })),
+              },
+            }
+          : {}),
       };
     }
 
@@ -1475,7 +1548,7 @@ export async function executeLocalizationJob(
       }
     }
 
-    const { units, matchedCount, matchedIndices, visualMatchedIndices } = relocatePlacedUnitsCore(
+    const { units, matchedCount, matchedIndices, visualMatchedIndices, unitMatchDetails } = relocatePlacedUnitsCore(
       req.existingUnits,
       detected,
       assetById,
@@ -1487,10 +1560,65 @@ export async function executeLocalizationJob(
         : undefined,
     );
 
+    const refineOptions: ExecuteLocalizationOptions = collectTrace
+      ? { ...options, collectDebugTrace: true }
+      : options;
+    const refineTraceByUnit = new Map<
+      number,
+      {
+        splatRefinement?: LocalizationUnitDebugTrace['splatRefinement'];
+        renderCompareRefinement?: LocalizationUnitDebugTrace['renderCompareRefinement'];
+      }
+    >();
     if (options.useRenderCompare !== false && decodedSweeps.length > 0 && matchedIndices.length > 0) {
       for (const ui of matchedIndices) {
-        refineLocalizedUnitPose(units[ui], decodedSweeps, visualMatchedIndices.has(ui), options);
+        const rTrace = refineLocalizedUnitPose(units[ui], decodedSweeps, visualMatchedIndices.has(ui), refineOptions);
+        if (collectTrace && rTrace) {
+          refineTraceByUnit.set(ui, rTrace);
+        }
       }
+    }
+
+    let debugTrace: LocalizationDebugTrace | undefined;
+    if (collectTrace) {
+      const unitTraces: LocalizationUnitDebugTrace[] = req.existingUnits.map((before, ui) => {
+        const after = units[ui];
+        const matchMeta = unitMatchDetails.get(ui);
+        const rTrace = refineTraceByUnit.get(ui);
+        const splatBuf =
+          (before.glbHash ? options.splatBuffersByKey?.get(before.glbHash) : undefined) ??
+          options.splatBuffersByKey?.get(before.assetId);
+        return {
+          unitId: before.id,
+          label: before.label,
+          assetId: before.assetId,
+          glbHash: before.glbHash,
+          wasSelected: !targetFilter || targetFilter.has(before.id),
+          hadSplatBuffer: Boolean(splatBuf && splatBuf.count > 0),
+          hadAssetTemplates: (assetById.get(before.assetId)?.templates?.length ?? 0) > 0,
+          beforePose: {
+            xM: before.xM,
+            yM: before.yM,
+            zM: before.zM,
+            yawRad: before.yawRad,
+            confidence: before.confidence,
+          },
+          matchedDetIndex: matchMeta ? matchMeta.detIndex : null,
+          ...(matchMeta ? { matchedCluster: detected[matchMeta.detIndex] } : {}),
+          ...(matchMeta?.visualMatch ? { visualMatch: matchMeta.visualMatch } : {}),
+          ...(matchMeta?.splatPairMatch ? { splatPairMatch: matchMeta.splatPairMatch } : {}),
+          ...(rTrace?.splatRefinement ? { splatRefinement: rTrace.splatRefinement } : {}),
+          ...(rTrace?.renderCompareRefinement ? { renderCompareRefinement: rTrace.renderCompareRefinement } : {}),
+          afterPose: {
+            xM: after.xM,
+            yM: after.yM,
+            zM: after.zM,
+            yawRad: after.yawRad,
+            confidence: after.confidence,
+          },
+        };
+      });
+      debugTrace = { frames: frameTraces, clustersAll: detected, unitTraces };
     }
 
     return {
@@ -1510,6 +1638,7 @@ export async function executeLocalizationJob(
         camSpreadM: Math.round(camSpreadM * 1000) / 1000,
         clusters: clusterSummary,
       },
+      ...(debugTrace ? { debugTrace } : {}),
     };
   }
 
@@ -1524,6 +1653,7 @@ export async function executeLocalizationJob(
   }
 
   const units: PlacedUnit[] = [];
+  const discoveryUnitTraces: LocalizationUnitDebugTrace[] = [];
   for (let i = 0; i < detected.length; i++) {
     const det = detected[i];
     let matchedAsset: UnitAssetMeta | undefined;
@@ -1532,9 +1662,11 @@ export async function executeLocalizationJob(
     let yM = det.yM;
     let confidence = det.occupancyScore;
     let usedVisualForDet = false;
+    let visualTrace: LocalizationUnitDebugTrace['visualMatch'];
 
     if (dinov2Used && req.candidateAssets.length > 0) {
       const obs = await buildObservationsForDet(det);
+      const cropRects = obs.map((o) => o.cropRect).filter((r): r is NonNullable<typeof r> => Boolean(r));
       const fpMatch = wantsPatches
         ? estimateFoundPose(obs, req.candidateAssets, det.estimatedDiameterM, det.estimatedHeightM, {
             supportZM: det.zM,
@@ -1550,6 +1682,18 @@ export async function executeLocalizationJob(
         }
         confidence = Math.min(0.99, 0.5 * det.occupancyScore + 0.5 * fpMatch.confidence);
         usedVisualForDet = (matchedAsset.templates?.length ?? 0) > 0;
+        visualTrace = {
+          attempted: true,
+          matched: usedVisualForDet,
+          method: fpMatch.usedPatchPnp ? 'foundpose-pnp' : 'dinov2-global',
+          yawRad: fpMatch.yawRad,
+          xM: fpMatch.xM,
+          yM: fpMatch.yM,
+          confidence: fpMatch.confidence,
+          inliers: fpMatch.inliers,
+          cropCount: obs.length,
+          cropRects,
+        };
       } else {
         const match = matcher.matchMultiViewCrops(obs, req.candidateAssets, det.estimatedDiameterM, det.estimatedHeightM);
         if (match) {
@@ -1557,6 +1701,15 @@ export async function executeLocalizationJob(
           yawRad = match.yawRad;
           confidence = Math.min(0.99, 0.5 * det.occupancyScore + 0.5 * match.confidence);
           usedVisualForDet = (matchedAsset.templates?.length ?? 0) > 0;
+          visualTrace = {
+            attempted: true,
+            matched: usedVisualForDet,
+            method: 'dinov2-global',
+            yawRad: match.yawRad,
+            confidence: match.confidence,
+            cropCount: obs.length,
+            cropRects,
+          };
         }
       }
     }
@@ -1586,8 +1739,49 @@ export async function executeLocalizationJob(
       confidence,
     };
 
-    if (options.useRenderCompare !== false && decodedSweeps.length > 0) {
-      refineLocalizedUnitPose(candidateUnit, decodedSweeps, usedVisualForDet, options);
+    const beforePose = {
+      xM: candidateUnit.xM,
+      yM: candidateUnit.yM,
+      zM: candidateUnit.zM,
+      yawRad: candidateUnit.yawRad,
+      confidence: candidateUnit.confidence,
+    };
+    const rTrace =
+      options.useRenderCompare !== false && decodedSweeps.length > 0
+        ? refineLocalizedUnitPose(
+            candidateUnit,
+            decodedSweeps,
+            usedVisualForDet,
+            collectTrace ? { ...options, collectDebugTrace: true } : options,
+          )
+        : undefined;
+
+    if (collectTrace) {
+      const splatBuf =
+        (candidateUnit.glbHash ? options.splatBuffersByKey?.get(candidateUnit.glbHash) : undefined) ??
+        options.splatBuffersByKey?.get(candidateUnit.assetId);
+      discoveryUnitTraces.push({
+        unitId: candidateUnit.id,
+        label: candidateUnit.label,
+        assetId: candidateUnit.assetId,
+        glbHash: candidateUnit.glbHash,
+        wasSelected: true,
+        hadSplatBuffer: Boolean(splatBuf && splatBuf.count > 0),
+        hadAssetTemplates: (matchedAsset?.templates?.length ?? 0) > 0,
+        beforePose,
+        matchedDetIndex: i,
+        matchedCluster: det,
+        ...(visualTrace ? { visualMatch: visualTrace } : {}),
+        ...(rTrace?.splatRefinement ? { splatRefinement: rTrace.splatRefinement } : {}),
+        ...(rTrace?.renderCompareRefinement ? { renderCompareRefinement: rTrace.renderCompareRefinement } : {}),
+        afterPose: {
+          xM: candidateUnit.xM,
+          yM: candidateUnit.yM,
+          zM: candidateUnit.zM,
+          yawRad: candidateUnit.yawRad,
+          confidence: candidateUnit.confidence,
+        },
+      });
     }
 
     units.push(candidateUnit);
@@ -1608,7 +1802,17 @@ export async function executeLocalizationJob(
       searchBoundsM,
       baselineMatchedFrames,
       camSpreadM: Math.round(camSpreadM * 1000) / 1000,
+      clusters: clusterSummary,
     },
+    ...(collectTrace
+      ? {
+          debugTrace: {
+            frames: frameTraces,
+            clustersAll: detected,
+            unitTraces: discoveryUnitTraces,
+          },
+        }
+      : {}),
   };
 }
 
@@ -1642,6 +1846,12 @@ export function relocatePlacedUnits(
   return { units, matchedCount };
 }
 
+export interface RelocatePairDebugDetail {
+  detIndex: number;
+  visualMatch?: LocalizationUnitDebugTrace['visualMatch'];
+  splatPairMatch?: LocalizationUnitDebugTrace['splatPairMatch'];
+}
+
 export function relocatePlacedUnitsCore(
   existingUnits: PlacedUnit[],
   detections: DetectedMiniCandidate[],
@@ -1657,10 +1867,22 @@ export function relocatePlacedUnitsCore(
     frames: BinaryMaskFrame[];
     splatBuffersByKey: ReadonlyMap<string, RawGaussianSplatBuffers>;
   },
-): { units: PlacedUnit[]; matchedCount: number; matchedIndices: number[]; visualMatchedIndices: Set<number> } {
+): {
+  units: PlacedUnit[];
+  matchedCount: number;
+  matchedIndices: number[];
+  visualMatchedIndices: Set<number>;
+  unitMatchDetails: Map<number, RelocatePairDebugDetail>;
+} {
   const out = existingUnits.map((u) => ({ ...u }));
   if (out.length === 0 || detections.length === 0) {
-    return { units: out, matchedCount: 0, matchedIndices: [], visualMatchedIndices: new Set() };
+    return {
+      units: out,
+      matchedCount: 0,
+      matchedIndices: [],
+      visualMatchedIndices: new Set(),
+      unitMatchDetails: new Map(),
+    };
   }
 
   const targetFilter = selectedUnitIds && selectedUnitIds.length > 0 ? new Set(selectedUnitIds) : null;
@@ -1703,7 +1925,13 @@ export function relocatePlacedUnitsCore(
   }
 
   if (movableUnitIndices.length === 0 || availableDetIndices.length === 0) {
-    return { units: out, matchedCount: 0, matchedIndices: [], visualMatchedIndices: new Set() };
+    return {
+      units: out,
+      matchedCount: 0,
+      matchedIndices: [],
+      visualMatchedIndices: new Set(),
+      unitMatchDetails: new Map(),
+    };
   }
 
   interface PairMeta {
@@ -1712,6 +1940,8 @@ export function relocatePlacedUnitsCore(
     foundY?: number;
     confidence: number;
     usedVisualMatch: boolean;
+    visualMatch?: LocalizationUnitDebugTrace['visualMatch'];
+    splatPairMatch?: LocalizationUnitDebugTrace['splatPairMatch'];
   }
 
   const scoreMatrix: number[][] = [];
@@ -1767,8 +1997,11 @@ export function relocatePlacedUnitsCore(
       let foundY: number | undefined;
       let confidence = det.occupancyScore;
       let usedVisualMatch = false;
+      let visualMatch: LocalizationUnitDebugTrace['visualMatch'];
+      let splatPairMatch: LocalizationUnitDebugTrace['splatPairMatch'];
       const obs = visual?.detObsByUnitId?.get(unit.id)?.[di] ?? visual?.detObs[di];
       if (visual && obs && asset?.templates?.length) {
+        const cropRects = obs.map((o) => o.cropRect).filter((cr): cr is NonNullable<typeof cr> => Boolean(cr));
         const hasPatches = asset.templates.some((t) => Boolean(t.patchTokens && t.patchTokens.length > 0));
         const fpMatch = hasPatches
           ? estimateFoundPose(obs, [asset], det.estimatedDiameterM, det.estimatedHeightM, {
@@ -1785,6 +2018,18 @@ export function relocatePlacedUnitsCore(
           score += (fpMatch.confidence - 0.5) * 1.2;
           confidence = Math.min(0.99, 0.5 * det.occupancyScore + 0.5 * fpMatch.confidence);
           usedVisualMatch = true;
+          visualMatch = {
+            attempted: true,
+            matched: true,
+            method: fpMatch.usedPatchPnp ? 'foundpose-pnp' : 'dinov2-global',
+            yawRad: fpMatch.yawRad,
+            xM: fpMatch.xM,
+            yM: fpMatch.yM,
+            confidence: fpMatch.confidence,
+            inliers: fpMatch.inliers,
+            cropCount: obs.length,
+            cropRects,
+          };
         } else {
           const match = visual.matcher.matchMultiViewCrops(obs, [asset], det.estimatedDiameterM, det.estimatedHeightM);
           if (match) {
@@ -1792,6 +2037,23 @@ export function relocatePlacedUnitsCore(
             score += (match.confidence - 0.5) * 1.2;
             confidence = Math.min(0.99, 0.5 * det.occupancyScore + 0.5 * match.confidence);
             usedVisualMatch = true;
+            visualMatch = {
+              attempted: true,
+              matched: true,
+              method: 'dinov2-global',
+              yawRad: match.yawRad,
+              confidence: match.confidence,
+              cropCount: obs.length,
+              cropRects,
+            };
+          } else {
+            visualMatch = {
+              attempted: true,
+              matched: false,
+              method: 'none',
+              cropCount: obs.length,
+              cropRects,
+            };
           }
         }
       }
@@ -1826,6 +2088,12 @@ export function relocatePlacedUnitsCore(
             maxSplats: 1200,
           });
           score += (sr.combinedScore - 0.55) * 1.8;
+          splatPairMatch = {
+            combinedScore: sr.combinedScore,
+            photometricScore: sr.photometricScore,
+            iouScore: sr.iouScore,
+            yawRad: sr.yawRad,
+          };
           if (sr.combinedScore > 0.45) {
             yawRad = sr.yawRad;
             foundX = sr.xM;
@@ -1838,7 +2106,7 @@ export function relocatePlacedUnitsCore(
       scoreRow.push(score);
       // Refuse severely mismatched achromatic noise (e.g., flat paper/furniture shadows) when genuine color fails.
       forbRow.push(score < 0.1 && colorScore < -0.25);
-      metaRow.push({ yawRad, foundX, foundY, confidence, usedVisualMatch });
+      metaRow.push({ yawRad, foundX, foundY, confidence, usedVisualMatch, visualMatch, splatPairMatch });
     }
 
     scoreMatrix.push(scoreRow);
@@ -1850,6 +2118,7 @@ export function relocatePlacedUnitsCore(
   let matchedCount = 0;
   const matchedIndices: number[] = [];
   const visualMatchedIndices = new Set<number>();
+  const unitMatchDetails = new Map<number, RelocatePairDebugDetail>();
 
   for (const a of assignment) {
     const ui = movableUnitIndices[a.row];
@@ -1870,9 +2139,14 @@ export function relocatePlacedUnitsCore(
     if (meta.usedVisualMatch) {
       visualMatchedIndices.add(ui);
     }
+    unitMatchDetails.set(ui, {
+      detIndex: di,
+      ...(meta.visualMatch ? { visualMatch: meta.visualMatch } : {}),
+      ...(meta.splatPairMatch ? { splatPairMatch: meta.splatPairMatch } : {}),
+    });
   }
 
-  return { units: out, matchedCount, matchedIndices, visualMatchedIndices };
+  return { units: out, matchedCount, matchedIndices, visualMatchedIndices, unitMatchDetails };
 }
 
 export function refineLocalizedUnitPose(
@@ -1880,7 +2154,10 @@ export function refineLocalizedUnitPose(
   decodedSweeps: BinaryMaskFrame[],
   unitHadVisualMatch: boolean,
   options: ExecuteLocalizationOptions,
-): void {
+): {
+  splatRefinement?: LocalizationUnitDebugTrace['splatRefinement'];
+  renderCompareRefinement?: LocalizationUnitDebugTrace['renderCompareRefinement'];
+} | void {
   const fp = getEffectiveFootprintM(unit);
   const widthM = Math.max(fp.widthM, unit.footprintWidthM ?? 0);
   const depthM = Math.max(fp.depthM, unit.footprintDepthM ?? 0);
@@ -1888,11 +2165,14 @@ export function refineLocalizedUnitPose(
     (unit.glbHash ? options.splatBuffersByKey?.get(unit.glbHash) : undefined) ??
     options.splatBuffersByKey?.get(unit.assetId);
   if (splatBuf && splatBuf.count > 0) {
+    const initialX = unit.xM;
+    const initialY = unit.yM;
+    const initialYawRad = unit.yawRad;
     const sr = refineSplatPoseIComMa(splatBuf, decodedSweeps, {
-      initialX: unit.xM,
-      initialY: unit.yM,
+      initialX,
+      initialY,
       zM: unit.zM,
-      initialYawRad: unit.yawRad,
+      initialYawRad,
       widthM,
       depthM,
       heightM: unit.heightM,
@@ -1902,33 +2182,69 @@ export function refineLocalizedUnitPose(
       maxYawDeltaRad: Math.PI,
       checkFlip180: true,
       maxFrames: 6,
+      collectDebugTrace: options.collectDebugTrace,
     });
+    const splatRefinement: LocalizationUnitDebugTrace['splatRefinement'] = options.collectDebugTrace
+      ? {
+          initialX,
+          initialY,
+          initialYawRad,
+          widthM,
+          depthM,
+          heightM: unit.heightM,
+          maxYawDeltaRad: Math.PI,
+          photometricScore: sr.photometricScore,
+          iouScore: sr.iouScore,
+          combinedScore: sr.combinedScore,
+          iterations: sr.iterations,
+          trace: sr.debugTrace,
+        }
+      : undefined;
     if (sr.combinedScore > 0.12) {
       unit.xM = sr.xM;
       unit.yM = sr.yM;
       unit.yawRad = sr.yawRad;
-      return;
+      return splatRefinement ? { splatRefinement } : undefined;
     }
   }
 
+  const rcInitialX = unit.xM;
+  const rcInitialY = unit.yM;
+  const rcInitialYaw = unit.yawRad;
+  const rcMaxYaw = unitHadVisualMatch ? 0.35 : Math.PI;
   const rc = refinePoseRenderAndCompare(decodedSweeps, {
-    initialX: unit.xM,
-    initialY: unit.yM,
+    initialX: rcInitialX,
+    initialY: rcInitialY,
     zM: unit.zM,
-    initialYawRad: unit.yawRad,
+    initialYawRad: rcInitialYaw,
     widthM,
     depthM,
     heightM: unit.heightM,
     silhouetteKind: unit.silhouette,
     renderSilhouette: options.renderSilhouette,
     maxShiftM: 0.018,
-    maxYawDeltaRad: unitHadVisualMatch ? 0.35 : Math.PI,
+    maxYawDeltaRad: rcMaxYaw,
   });
+  const renderCompareRefinement: LocalizationUnitDebugTrace['renderCompareRefinement'] = options.collectDebugTrace
+    ? {
+        initialX: rcInitialX,
+        initialY: rcInitialY,
+        initialYawRad: rcInitialYaw,
+        maxYawDeltaRad: rcMaxYaw,
+        xM: rc.xM,
+        yM: rc.yM,
+        yawRad: rc.yawRad,
+        iouScore: rc.iouScore,
+        chamferScore: rc.chamferScore,
+        combinedScore: rc.combinedScore,
+      }
+    : undefined;
   if (rc.combinedScore > 0.05) {
     unit.xM = rc.xM;
     unit.yM = rc.yM;
     unit.yawRad = rc.yawRad;
   }
+  return renderCompareRefinement ? { renderCompareRefinement } : undefined;
 }
 
 function compareColorSignatures(a: ColorSignature, b: ColorSignature): number {

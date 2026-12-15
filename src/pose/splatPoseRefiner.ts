@@ -1,3 +1,4 @@
+import type { SplatPoseRefinementDebugTrace } from '../debug/debugRecorder';
 import {
   RawGaussianSplatBuffers,
   SH_C1,
@@ -38,6 +39,7 @@ export interface SplatPoseRefinementOptions {
   maxFrames?: number;
   iterations?: number;
   maxSplats?: number;
+  collectDebugTrace?: boolean;
 }
 
 export interface SplatPoseRefinementResult {
@@ -48,6 +50,7 @@ export interface SplatPoseRefinementResult {
   iouScore: number;
   combinedScore: number;
   iterations: number;
+  debugTrace?: SplatPoseRefinementDebugTrace;
 }
 
 const SRGB_TO_LIN = (() => {
@@ -900,7 +903,7 @@ export function refineSplatPoseIComMa(
     }
   }
 
-  const scoredYaws: Array<{ yaw: number; loss: number }> = [];
+  const scoredYaws: Array<{ yaw: number; loss: number; iou: number; rgbScore: number }> = [];
   for (const candYaw of yawCandidates) {
     const ev = evaluateAndGradPose(
       coarseSplats,
@@ -913,7 +916,7 @@ export function refineSplatPoseIComMa(
       false,
       true,
     );
-    scoredYaws.push({ yaw: candYaw, loss: ev.loss });
+    scoredYaws.push({ yaw: candYaw, loss: ev.loss, iou: ev.iou, rgbScore: ev.rgbScore });
   }
   scoredYaws.sort((a, b) => a.loss - b.loss);
 
@@ -1018,6 +1021,7 @@ export function refineSplatPoseIComMa(
   );
 
   const combinedScore = 0.58 * polished.evalRes.rgbScore + 0.42 * polished.evalRes.iou;
+  const r4 = (v: number) => Math.round(v * 10000) / 10000;
   return {
     xM: polished.xM,
     yM: polished.yM,
@@ -1026,5 +1030,27 @@ export function refineSplatPoseIComMa(
     iouScore: polished.evalRes.iou,
     combinedScore,
     iterations: fineSteps,
+    ...(options.collectDebugTrace
+      ? {
+          debugTrace: {
+            framesUsed: specs.length,
+            maxShiftM: r4(maxShiftM),
+            maxYawDeltaRad: r4(maxYawDeltaRad),
+            coarseCandidates: scoredYaws.map((s) => ({
+              yawRad: r4(s.yaw),
+              loss: r4(s.loss),
+              iou: r4(s.iou),
+              rgbScore: r4(s.rgbScore),
+            })),
+            topHypothesesRad: topHypotheses.map(r4),
+            winnerPreRefine: {
+              xM: r4(winner.xM),
+              yM: r4(winner.yM),
+              yawRad: r4(winner.yawRad),
+              loss: r4(winner.loss),
+            },
+          },
+        }
+      : {}),
   };
 }

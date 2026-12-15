@@ -3,6 +3,11 @@ import { describe, expect, it } from 'vitest';
 import { renderTag36h11ToRgba } from '../src/board/apriltag36h11';
 import { getBoardPreset, getBoardTrackingTags, getTagBoardCorners } from '../src/board/boardConfig';
 import { DinoV2Matcher } from '../src/pose/dinov2Matcher';
+import {
+  DebugExportBundle,
+  DebugSessionRecorder,
+  decodeBinaryMaskRle,
+} from '../src/debug/debugRecorder';
 import { estimateFoundPose, FoundPoseAssetMeta, FoundPoseCropObservation } from '../src/pose/foundPose';
 import { solveLinearSumAssignment } from '../src/pose/hungarian';
 import {
@@ -2482,6 +2487,224 @@ describe('Upgrade C: 3D terrain occlusion, FoundPose 2D-3D patch PnP, Render-and
     );
     expect(resPerUnit.visualMatchedIndices.has(0)).toBe(true);
     expect(resPerUnit.visualMatchedIndices.has(1)).toBe(false);
+  });
+
+  it('records full replayable localization sessions (frames, masks, before/after units, .glb splats, coarse yaw trace) in DebugSessionRecorder for offline debugging', async () => {
+    // Build a binary KHR_gaussian_splatting .glb and place it at a moved/rotated ground-truth pose.
+    const pts: Array<{ x: number; y: number; z: number; r: number; g: number; b: number }> = [];
+    for (let iz = 0; iz < 5; iz++) {
+      const z = 0.005 + iz * 0.009;
+      for (let ix = -3; ix <= 3; ix++) {
+        const lx = ix * 0.007;
+        for (let iy = -2; iy <= 2; iy++) {
+          const ly = iy * 0.0065;
+          if (ix > 1 && iy > 0 && z > 0.025) continue;
+          pts.push({
+            x: lx,
+            y: ly,
+            z,
+            r: lx > 0.005 ? 0.9 : 0.25,
+            g: lx > 0.005 ? 0.35 : 0.15,
+            b: lx > 0.005 ? 0.1 : 0.72,
+          });
+        }
+      }
+    }
+    const glbBuf = encodeGaussianSplatGlb({
+      count: pts.length,
+      centers: new Float32Array(pts.flatMap((p) => [p.x, p.y, p.z])),
+      scales: new Float32Array(pts.flatMap(() => [0.005, 0.005, 0.005])),
+      rotations: new Float32Array(pts.flatMap(() => [0, 0, 0, 1])),
+      opacities: new Float32Array(pts.length).fill(0.92),
+      colorsLinear: new Float32Array(pts.flatMap((p) => [p.r, p.g, p.b])),
+      sizeM: [0.048, 0.032, 0.048],
+    });
+    const parsedGlb = await parseGlbToBoardObject(glbBuf);
+    const splatBuf = extractGaussianSplatBuffersFromObject(parsedGlb.object)!;
+    expect(splatBuf.count).toBeGreaterThan(20);
+
+    const W = 128;
+    const H = 128;
+    const K = estimateCameraIntrinsics(W, H, 52);
+    const preset = getBoardPreset('banner-24x36');
+    const trueX = 0.06;
+    const trueY = -0.02;
+    const trueYaw = 1.25;
+
+    // Encode raw RGBA frames into synthetic JSON data URLs decoded cleanly in Node via a Map decoder.
+    const rawFrameMap = new Map<string, Uint8ClampedArray>();
+    const baselineFrames = [0, 120, 240].map((deg, idx) => {
+      const a = (deg * Math.PI) / 180;
+      const pose = makeLookAtPose([Math.cos(a) * 0.28, Math.sin(a) * 0.28, 0.22], [trueX, trueY, 0]);
+      const bg = new Uint8ClampedArray(W * H * 4);
+      for (let i = 0; i < bg.length; i += 4) {
+        bg[i] = 232;
+        bg[i + 1] = 232;
+        bg[i + 2] = 230;
+        bg[i + 3] = 255;
+      }
+      const key = `data:image/raw;base64,base-${idx}`;
+      rawFrameMap.set(key, bg);
+      return { frameIndex: idx, width: W, height: H, intrinsics: K, pose, jpegDataUrl: key };
+    });
+    const sweepFrames = [20, 110, 200, 290].map((deg, idx) => {
+      const a = (deg * Math.PI) / 180;
+      const pose = makeLookAtPose(
+        [trueX + Math.cos(a) * 0.24, trueY + Math.sin(a) * 0.24, 0.19],
+        [trueX, trueY, 0.02],
+      );
+      const rendered = rasterizeGaussianSplatBuffers(splatBuf, {
+        width: W,
+        height: H,
+        pose,
+        intrinsics: K,
+        objectPose: { xM: trueX, yM: trueY, zM: 0, yawRad: trueYaw },
+        backgroundRgba: [232, 232, 230, 255],
+        outputSrgb: true,
+      });
+      const key = `data:image/raw;base64,sweep-${idx}`;
+      rawFrameMap.set(key, rendered.rgba);
+      return { frameIndex: idx, width: W, height: H, intrinsics: K, pose, jpegDataUrl: key };
+    });
+
+    const glbHash = 'hash-offline-cav';
+    const asset: FoundPoseAssetMeta = {
+      id: 'asset-cav-1',
+      name: 'Offline Cavalry',
+      faction: 'Custom Scan',
+      baseId: 'oval-60x35',
+      heightM: 0.048,
+      footprintWidthM: 0.048,
+      footprintDepthM: 0.032,
+      colorHex: '#ef4444',
+      silhouette: 'custom-glb',
+      glbHash,
+    };
+    const placedBefore: PlacedUnit = {
+      id: 'u-cav-1',
+      siteId: 's1',
+      assetId: asset.id,
+      label: asset.name,
+      xM: trueX + 0.015,
+      yM: trueY - 0.012,
+      zM: 0,
+      yawRad: trueYaw - 2.3, // 132 deg wrong!
+      baseId: asset.baseId,
+      heightM: asset.heightM,
+      footprintWidthM: asset.footprintWidthM,
+      footprintDepthM: asset.footprintDepthM,
+      colorHex: asset.colorHex,
+      silhouette: 'custom-glb',
+      glbHash,
+      confidence: 0.9,
+    };
+
+    const decodeRaw = async (url: string) => rawFrameMap.get(url)!;
+    const req = {
+      jobId: 'job-offline-debug',
+      siteId: 's1',
+      boardPresetId: preset.id,
+      supportPlanes: [],
+      baselineFrames,
+      sweepFrames,
+      candidateAssets: [asset],
+      existingUnits: [placedBefore],
+      selectedUnitIds: [placedBefore.id],
+      useDinov2: false,
+      collectDebugTrace: true,
+    };
+
+    const liveRes = await executeLocalizationJob(req, new DinoV2Matcher(), 'local-cpu', undefined, {
+      splatBuffersByKey: new Map([[glbHash, splatBuf], [asset.id, splatBuf]]),
+      collectDebugTrace: true,
+      decodeDataUrl: decodeRaw,
+    });
+    expect(liveRes.debugTrace).toBeDefined();
+    expect(liveRes.debugTrace!.frames.length).toBe(4);
+    expect(liveRes.debugTrace!.unitTraces.length).toBe(1);
+    expect(liveRes.debugTrace!.unitTraces[0].splatRefinement?.trace?.coarseCandidates.length).toBe(12);
+
+    const recorder = new DebugSessionRecorder();
+    recorder.setEnabled(true);
+    recorder.recordLocalization({
+      jobId: req.jobId,
+      siteId: req.siteId,
+      boardPresetId: req.boardPresetId,
+      useDinov2: req.useDinov2,
+      computeBackend: liveRes.computeBackend,
+      elapsedMs: liveRes.elapsedMs,
+      supportPlanes: req.supportPlanes,
+      terrainPieces: [],
+      baselineFrames: req.baselineFrames,
+      sweepFrames: req.sweepFrames,
+      existingUnits: [placedBefore],
+      selectedUnitIds: [placedBefore.id],
+      candidateAssets: [asset],
+      resultUnits: liveRes.units,
+      diagnostics: liveRes.diagnostics,
+      debugTrace: liveRes.debugTrace,
+      glbBlobsByHash: { [glbHash]: glbBuf },
+    });
+
+    const exported = recorder.exportJson({
+      userAgent: 'Vitest',
+      viewportW: 390,
+      viewportH: 844,
+      devicePixelRatio: 3,
+      viewMode: 'ar',
+      boardPresetId: preset.id,
+      verticalFovDeg: 52,
+      webGpuSupported: true,
+      cameraVideoW: 128,
+      cameraVideoH: 128,
+      assetCount: 1,
+      terrainCount: 0,
+      unitCount: 1,
+    });
+    expect(exported.localizationCount).toBe(1);
+
+    // Offline JSON round-trip: rehydrate GLB splats + replay executeLocalizationJob strictly from exported JSON!
+    const bundle = JSON.parse(exported.json) as DebugExportBundle;
+    expect(bundle.localizations?.length).toBe(1);
+    const savedLoc = bundle.localizations![0];
+    expect(savedLoc.debugTrace!.frames[0].maskRle.fgPixels).toBeGreaterThan(20);
+    expect(decodeBinaryMaskRle(savedLoc.debugTrace!.frames[0].maskRle).length).toBe(W * H);
+
+    const glbB64 = bundle.assetsGlbBase64![glbHash];
+    expect(glbB64).toBeDefined();
+    const rehydratedBytes = Uint8Array.from(atob(glbB64), (c) => c.charCodeAt(0));
+    const rehydratedGlb = await parseGlbToBoardObject(rehydratedBytes.buffer);
+    const rehydratedSplat = extractGaussianSplatBuffersFromObject(rehydratedGlb.object)!;
+
+    const replayRes = await executeLocalizationJob(
+      {
+        jobId: `${savedLoc.jobId}-replay`,
+        siteId: savedLoc.siteId,
+        boardPresetId: savedLoc.boardPresetId,
+        supportPlanes: savedLoc.supportPlanes,
+        terrainPieces: savedLoc.terrainPieces,
+        baselineFrames: savedLoc.baselineFrames,
+        sweepFrames: savedLoc.sweepFrames,
+        candidateAssets: savedLoc.candidateAssets,
+        existingUnits: savedLoc.existingUnits,
+        selectedUnitIds: savedLoc.selectedUnitIds,
+        useDinov2: savedLoc.useDinov2,
+        collectDebugTrace: true,
+      },
+      new DinoV2Matcher(),
+      'local-cpu',
+      undefined,
+      {
+        splatBuffersByKey: new Map([[glbHash, rehydratedSplat], [asset.id, rehydratedSplat]]),
+        collectDebugTrace: true,
+        decodeDataUrl: decodeRaw,
+      },
+    );
+    expect(replayRes.units.length).toBe(1);
+    expect(Math.hypot(replayRes.units[0].xM - trueX, replayRes.units[0].yM - trueY)).toBeLessThan(0.008);
+    expect(
+      Math.abs(Math.atan2(Math.sin(replayRes.units[0].yawRad - trueYaw), Math.cos(replayRes.units[0].yawRad - trueYaw))),
+    ).toBeLessThan(0.22);
   });
 });
 

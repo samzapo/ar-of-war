@@ -1,3 +1,5 @@
+import type { LocalizationDebugTrace } from '../debug/debugRecorder';
+
 export const INCH_TO_M = 0.0254;
 export const MM_TO_M = 0.001;
 
@@ -490,6 +492,8 @@ export interface LocalizationRequest {
   selectedUnitIds?: string[];
   /** Whether to run DINOv2-ViT-S WebGPU feature matching on detected crops. */
   useDinov2: boolean;
+  /** Collect full per-frame masks and per-unit solver diagnostics when Debug Mode is active. */
+  collectDebugTrace?: boolean;
 }
 
 export interface RemoteScanViewPayload {
@@ -609,4 +613,6 @@ export interface LocalizationResult {
     camSpreadM?: number;
     clusters?: Array<{ xM: number; yM: number; zM: number; diameterM: number; heightM: number; occ: number }>;
   };
+  /** Populated only when `collectDebugTrace` is enabled for offline replay diagnosis. */
+  debugTrace?: LocalizationDebugTrace;
 }

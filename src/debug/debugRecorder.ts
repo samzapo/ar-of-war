@@ -1,4 +1,16 @@
-import { BoardCameraPose, BoardTagSpec, CameraIntrinsics, SupportPlane } from '../types/game';
+import {
+  BoardCameraPose,
+  BoardPresetId,
+  BoardTagSpec,
+  CameraIntrinsics,
+  ColorSignature,
+  LocalizationResult,
+  PlacedUnit,
+  SupportPlane,
+  SweepKeyframe,
+  TerrainPiece,
+  UnitAssetMeta,
+} from '../types/game';
 import { DetectedAprilTag } from '../vision/apriltagDetector';
 import type { OrbitScanView, ScanTargetKind, ScanVolume } from '../scan/orbitScanner';
 
@@ -95,6 +107,158 @@ export interface DebugRuntimeMeta {
   unitCount: number;
 }
 
+export interface SplatPoseRefinementDebugTrace {
+  framesUsed: number;
+  maxShiftM: number;
+  maxYawDeltaRad: number;
+  coarseCandidates: Array<{ yawRad: number; loss: number; iou: number; rgbScore: number }>;
+  topHypothesesRad: number[];
+  winnerPreRefine: { xM: number; yM: number; yawRad: number; loss: number };
+}
+
+export interface LocalizationFrameDebugTrace {
+  frameIndex: number;
+  width: number;
+  height: number;
+  pose: BoardCameraPose;
+  intrinsics: CameraIntrinsics;
+  matchedBaselineIndex: number | null;
+  matchedBaselineDistM: number | null;
+  hadTerrainDepth: boolean;
+  hadTerrainRgb: boolean;
+  hadDepthMap: boolean;
+  hadAlphaMask: boolean;
+  fgPixelsBeforeMatting: number;
+  fgPixelsAfterMatting: number;
+  fgPixelsFinal: number;
+  maskRle: MaskRleData;
+}
+
+export interface LocalizationClusterTrace {
+  xM: number;
+  yM: number;
+  zM: number;
+  estimatedDiameterM: number;
+  estimatedHeightM: number;
+  occupancyScore: number;
+  supportPlaneId: string;
+  colorSignature?: ColorSignature;
+}
+
+export interface LocalizationUnitDebugTrace {
+  unitId: string;
+  label: string;
+  assetId: string;
+  glbHash?: string;
+  wasSelected: boolean;
+  hadSplatBuffer: boolean;
+  hadAssetTemplates: boolean;
+  beforePose: { xM: number; yM: number; zM: number; yawRad: number; confidence: number };
+  matchedDetIndex: number | null;
+  matchedCluster?: LocalizationClusterTrace;
+  visualMatch?: {
+    attempted: boolean;
+    matched: boolean;
+    method: 'foundpose-pnp' | 'dinov2-global' | 'none';
+    yawRad?: number;
+    xM?: number;
+    yM?: number;
+    confidence?: number;
+    inliers?: number;
+    cropCount?: number;
+    cropRects?: Array<{ x0: number; y0: number; width: number; height: number }>;
+  };
+  splatPairMatch?: {
+    combinedScore: number;
+    photometricScore: number;
+    iouScore: number;
+    yawRad: number;
+  };
+  splatRefinement?: {
+    initialX: number;
+    initialY: number;
+    initialYawRad: number;
+    widthM: number;
+    depthM: number;
+    heightM: number;
+    maxYawDeltaRad: number;
+    photometricScore: number;
+    iouScore: number;
+    combinedScore: number;
+    iterations: number;
+    trace?: SplatPoseRefinementDebugTrace;
+  };
+  renderCompareRefinement?: {
+    initialX: number;
+    initialY: number;
+    initialYawRad: number;
+    maxYawDeltaRad: number;
+    xM: number;
+    yM: number;
+    yawRad: number;
+    iouScore: number;
+    chamferScore: number;
+    combinedScore: number;
+  };
+  afterPose: { xM: number; yM: number; zM: number; yawRad: number; confidence: number };
+}
+
+export interface LocalizationDebugTrace {
+  frames: LocalizationFrameDebugTrace[];
+  clustersAll: LocalizationClusterTrace[];
+  unitTraces: LocalizationUnitDebugTrace[];
+}
+
+export interface RecordedLocalizationAssetMeta {
+  id: string;
+  name: string;
+  faction: string;
+  baseId: string;
+  baseRotationDeg?: number;
+  heightM: number;
+  footprintWidthM?: number;
+  footprintDepthM?: number;
+  colorHex: string;
+  silhouette: UnitAssetMeta['silhouette'];
+  glbHash?: string;
+  scanArchiveId?: string;
+  reconstructionMode?: UnitAssetMeta['reconstructionMode'];
+  colorSignature?: ColorSignature;
+  templateCount: number;
+  hasPatchTemplates: boolean;
+  templates?: Array<{ elevationDeg: number; yawRad: number; embedding: number[] }>;
+}
+
+export interface RecordedLocalizationFrame {
+  frameIndex: number;
+  width: number;
+  height: number;
+  intrinsics: CameraIntrinsics;
+  pose: BoardCameraPose;
+  jpegDataUrl: string;
+}
+
+export interface RecordedLocalizationSession {
+  jobId: string;
+  recordedAtIso: string;
+  siteId: string;
+  boardPresetId: BoardPresetId;
+  useDinov2: boolean;
+  computeBackend: LocalizationResult['computeBackend'];
+  elapsedMs: number;
+  supportPlanes: SupportPlane[];
+  terrainPieces: TerrainPiece[];
+  baselineFrames: RecordedLocalizationFrame[];
+  sweepFrames: RecordedLocalizationFrame[];
+  existingUnits: PlacedUnit[];
+  selectedUnitIds: string[];
+  candidateAssets: RecordedLocalizationAssetMeta[];
+  resultUnits: PlacedUnit[];
+  diagnostics: LocalizationResult['diagnostics'];
+  debugTrace?: LocalizationDebugTrace;
+  error?: string;
+}
+
 export interface DebugExportBundle {
   schemaVersion: 'ar-of-war-debug-v1';
   exportedAtIso: string;
@@ -103,6 +267,9 @@ export interface DebugExportBundle {
   meta: DebugRuntimeMeta;
   events: DebugEventEntry[];
   scans: RecordedScanSession[];
+  localizations?: RecordedLocalizationSession[];
+  /** Shared binary .glb assets (base64) keyed by `glbHash`, referenced by recorded localization sessions. */
+  assetsGlbBase64?: Record<string, string>;
 }
 
 /** Losslessly run-length encodes a binary 0/1 mask (alternating 0-runs and 1-runs, starting with 0). */
@@ -215,13 +382,17 @@ export class DebugSessionRecorder {
   private startedAtIso = new Date().toISOString();
   private readonly events: DebugEventEntry[] = [];
   private readonly scans: RecordedScanSession[] = [];
+  private readonly localizations: RecordedLocalizationSession[] = [];
+  private readonly glbBlobsByHash = new Map<string, string>();
   private lastTelemetryMs = 0;
   private readonly maxEvents: number;
   private readonly maxScans: number;
+  private readonly maxLocalizations: number;
 
-  constructor(options: { maxEvents?: number; maxScans?: number } = {}) {
+  constructor(options: { maxEvents?: number; maxScans?: number; maxLocalizations?: number } = {}) {
     this.maxEvents = options.maxEvents ?? 500;
     this.maxScans = options.maxScans ?? 3;
+    this.maxLocalizations = options.maxLocalizations ?? 3;
   }
 
   get enabled(): boolean {
@@ -236,8 +407,12 @@ export class DebugSessionRecorder {
     return this.scans.length;
   }
 
+  get localizationCount(): number {
+    return this.localizations.length;
+  }
+
   get hasData(): boolean {
-    return this.events.length > 0 || this.scans.length > 0;
+    return this.events.length > 0 || this.scans.length > 0 || this.localizations.length > 0;
   }
 
   setEnabled(on: boolean): void {
@@ -248,13 +423,15 @@ export class DebugSessionRecorder {
         this.startedAtMs = Date.now();
         this.startedAtIso = new Date().toISOString();
       }
-      this.recordEvent('debug', 'Debug mode enabled — recording scans, frames, masks, and pose telemetry.');
+      this.recordEvent('debug', 'Debug mode enabled — recording scans, localizations, frames, masks, and pose telemetry.');
     }
   }
 
   clear(): void {
     this.events.length = 0;
     this.scans.length = 0;
+    this.localizations.length = 0;
+    this.glbBlobsByHash.clear();
     this.lastTelemetryMs = 0;
     this.startedAtMs = Date.now();
     this.startedAtIso = new Date().toISOString();
@@ -405,7 +582,144 @@ export class DebugSessionRecorder {
     this.recordEvent('scan_error', `Scan ${jobId} failed: ${message}`, { jobId });
   }
 
+  recordLocalization(params: {
+    jobId: string;
+    siteId: string;
+    boardPresetId: BoardPresetId;
+    useDinov2: boolean;
+    computeBackend: LocalizationResult['computeBackend'];
+    elapsedMs: number;
+    supportPlanes: SupportPlane[];
+    terrainPieces: TerrainPiece[];
+    baselineFrames: SweepKeyframe[];
+    sweepFrames: SweepKeyframe[];
+    existingUnits: PlacedUnit[];
+    selectedUnitIds: string[];
+    candidateAssets: UnitAssetMeta[];
+    resultUnits: PlacedUnit[];
+    diagnostics: LocalizationResult['diagnostics'];
+    debugTrace?: LocalizationDebugTrace;
+    glbBlobsByHash?: Record<string, ArrayBuffer | string>;
+    error?: string;
+  }): void {
+    if (!this._enabled) return;
+
+    const cloneFrame = (f: SweepKeyframe): RecordedLocalizationFrame => ({
+      frameIndex: f.frameIndex,
+      width: f.width,
+      height: f.height,
+      intrinsics: { ...f.intrinsics },
+      pose: {
+        R: f.pose.R.slice(),
+        t: [...f.pose.t] as [number, number, number],
+        reprojErrorPx: f.pose.reprojErrorPx,
+        visibleTagIds: f.pose.visibleTagIds.slice(),
+        timestampMs: f.pose.timestampMs,
+      },
+      jpegDataUrl: f.jpegDataUrl,
+    });
+
+    const cloneUnit = (u: PlacedUnit): PlacedUnit => ({
+      ...u,
+      ...(u.colorSignature
+        ? {
+            colorSignature: {
+              meanRgb: [...u.colorSignature.meanRgb] as [number, number, number],
+              ...(u.colorSignature.accentRgb
+                ? { accentRgb: [...u.colorSignature.accentRgb] as [number, number, number] }
+                : {}),
+              saturatedFrac: u.colorSignature.saturatedFrac,
+            },
+          }
+        : {}),
+    });
+
+    const session: RecordedLocalizationSession = {
+      jobId: params.jobId,
+      recordedAtIso: new Date().toISOString(),
+      siteId: params.siteId,
+      boardPresetId: params.boardPresetId,
+      useDinov2: params.useDinov2,
+      computeBackend: params.computeBackend,
+      elapsedMs: params.elapsedMs,
+      supportPlanes: params.supportPlanes.map((p) => ({ ...p })),
+      terrainPieces: params.terrainPieces.map((t) => ({
+        ...t,
+        supportPlanes: t.supportPlanes.map((p) => ({ ...p })),
+      })),
+      baselineFrames: params.baselineFrames.map(cloneFrame),
+      sweepFrames: params.sweepFrames.map(cloneFrame),
+      existingUnits: params.existingUnits.map(cloneUnit),
+      selectedUnitIds: params.selectedUnitIds.slice(),
+      candidateAssets: params.candidateAssets.map((a) => ({
+        id: a.id,
+        name: a.name,
+        faction: a.faction,
+        baseId: a.baseId,
+        baseRotationDeg: a.baseRotationDeg,
+        heightM: a.heightM,
+        footprintWidthM: a.footprintWidthM,
+        footprintDepthM: a.footprintDepthM,
+        colorHex: a.colorHex,
+        silhouette: a.silhouette,
+        glbHash: a.glbHash,
+        scanArchiveId: a.scanArchiveId,
+        reconstructionMode: a.reconstructionMode,
+        colorSignature: a.colorSignature,
+        templateCount: a.templates?.length ?? 0,
+        hasPatchTemplates: Boolean(a.templates?.some((t) => Boolean(t.patchTokens && t.patchTokens.length > 0))),
+        templates: a.templates?.map((t) => ({
+          elevationDeg: t.elevationDeg,
+          yawRad: t.yawRad,
+          embedding: t.embedding.slice(),
+        })),
+      })),
+      resultUnits: params.resultUnits.map(cloneUnit),
+      diagnostics: params.diagnostics,
+      debugTrace: params.debugTrace,
+      ...(params.error ? { error: params.error } : {}),
+    };
+
+    if (params.glbBlobsByHash) {
+      for (const [hash, raw] of Object.entries(params.glbBlobsByHash)) {
+        if (!hash || this.glbBlobsByHash.has(hash)) continue;
+        this.glbBlobsByHash.set(hash, typeof raw === 'string' ? raw : arrayBufferToBase64(raw));
+      }
+    }
+
+    this.localizations.push(session);
+    if (this.localizations.length > this.maxLocalizations) {
+      this.localizations.splice(0, this.localizations.length - this.maxLocalizations);
+      this.pruneUnreferencedGlbBlobs();
+    }
+
+    this.recordEvent('localization_recorded', `Recorded offline localization replay bundle for job ${params.jobId}`, {
+      jobId: params.jobId,
+      sweepFrameCount: session.sweepFrames.length,
+      baselineFrameCount: session.baselineFrames.length,
+      unitCount: session.existingUnits.length,
+      assetCount: session.candidateAssets.length,
+      glbCount: this.glbBlobsByHash.size,
+    });
+  }
+
+  private pruneUnreferencedGlbBlobs(): void {
+    const referenced = new Set<string>();
+    for (const loc of this.localizations) {
+      for (const u of loc.existingUnits) if (u.glbHash) referenced.add(u.glbHash);
+      for (const a of loc.candidateAssets) if (a.glbHash) referenced.add(a.glbHash);
+      for (const t of loc.terrainPieces) if (t.glbHash) referenced.add(t.glbHash);
+    }
+    for (const key of Array.from(this.glbBlobsByHash.keys())) {
+      if (!referenced.has(key)) this.glbBlobsByHash.delete(key);
+    }
+  }
+
   buildBundle(meta: DebugRuntimeMeta): DebugExportBundle {
+    const assetsGlbBase64: Record<string, string> = {};
+    for (const [k, v] of this.glbBlobsByHash) {
+      assetsGlbBase64[k] = v;
+    }
     return {
       schemaVersion: 'ar-of-war-debug-v1',
       exportedAtIso: new Date().toISOString(),
@@ -414,6 +728,8 @@ export class DebugSessionRecorder {
       meta,
       events: this.events.slice(),
       scans: this.scans.slice(),
+      ...(this.localizations.length > 0 ? { localizations: this.localizations.slice() } : {}),
+      ...(Object.keys(assetsGlbBase64).length > 0 ? { assetsGlbBase64 } : {}),
     };
   }
 
@@ -422,19 +738,22 @@ export class DebugSessionRecorder {
     json: string;
     byteLength: number;
     scanCount: number;
+    localizationCount: number;
     viewCount: number;
     eventCount: number;
   } {
     const bundle = this.buildBundle(meta);
     const json = JSON.stringify(bundle);
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-    const viewCount = bundle.scans.reduce((acc, s) => acc + s.rawViews.length, 0);
+    const scanViewCount = bundle.scans.reduce((acc, s) => acc + s.rawViews.length, 0);
+    const locFrameCount = (bundle.localizations ?? []).reduce((acc, l) => acc + l.sweepFrames.length, 0);
     return {
       filename: `ar-of-war-debug-${stamp}.json`,
       json,
       byteLength: new TextEncoder().encode(json).byteLength,
       scanCount: bundle.scans.length,
-      viewCount,
+      localizationCount: bundle.localizations?.length ?? 0,
+      viewCount: scanViewCount + locFrameCount,
       eventCount: bundle.events.length,
     };
   }

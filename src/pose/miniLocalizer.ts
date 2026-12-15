@@ -26,7 +26,12 @@ import {
   type LocalizationFrameDebugTrace,
   type LocalizationUnitDebugTrace,
 } from '../debug/debugRecorder';
-import { getCameraCenterInBoard, projectBoardPoint, unprojectPixelToPlaneZ } from '../vision/pnpSolver';
+import {
+  getCameraCenterInBoard,
+  projectBoardPoint,
+  sanitizeCameraIntrinsicsDistortion,
+  unprojectPixelToPlaneZ,
+} from '../vision/pnpSolver';
 import { DinoV2Matcher } from './dinov2Matcher';
 import { estimateFoundPose, FoundPoseAssetMeta, FoundPoseCropObservation } from './foundPose';
 import { solveMaxWeightBipartiteAssignment } from './hungarian';
@@ -1249,6 +1254,79 @@ function toUint8ClampedOpt(v: Uint8ClampedArray | Uint8Array | number[] | undefi
   return v instanceof Uint8ClampedArray ? v : new Uint8ClampedArray(v);
 }
 
+const LOCALIZATION_MAX_WORK_DIM = 640;
+
+function computeWorkDims(w: number, h: number, maxDim = LOCALIZATION_MAX_WORK_DIM): { w: number; h: number; scaled: boolean } {
+  const maxSide = Math.max(w, h);
+  if (maxSide <= maxDim || w <= 0 || h <= 0) return { w, h, scaled: false };
+  const ratio = maxDim / maxSide;
+  return {
+    w: Math.max(16, Math.round(w * ratio)),
+    h: Math.max(16, Math.round(h * ratio)),
+    scaled: true,
+  };
+}
+
+function scaleCameraIntrinsics(K: CameraIntrinsics, nw: number, nh: number): CameraIntrinsics {
+  const sx = nw / Math.max(1, K.width);
+  const sy = nh / Math.max(1, K.height);
+  return {
+    ...K,
+    fx: K.fx * sx,
+    fy: K.fy * sy,
+    cx: K.cx * sx,
+    cy: K.cy * sy,
+    width: nw,
+    height: nh,
+  };
+}
+
+function downscaleRgbaNearest(src: Uint8ClampedArray, sw: number, sh: number, dw: number, dh: number): Uint8ClampedArray {
+  if (sw === dw && sh === dh) return src;
+  const out = new Uint8ClampedArray(dw * dh * 4);
+  const xScale = sw / dw;
+  const yScale = sh / dh;
+  for (let y = 0; y < dh; y++) {
+    const sy = Math.min(sh - 1, Math.floor((y + 0.5) * yScale));
+    const sRow = sy * sw;
+    const dRow = y * dw;
+    for (let x = 0; x < dw; x++) {
+      const sx = Math.min(sw - 1, Math.floor((x + 0.5) * xScale));
+      const sp = (sRow + sx) * 4;
+      const dp = (dRow + x) * 4;
+      out[dp] = src[sp];
+      out[dp + 1] = src[sp + 1];
+      out[dp + 2] = src[sp + 2];
+      out[dp + 3] = src[sp + 3];
+    }
+  }
+  return out;
+}
+
+function downscaleFloat32Nearest(
+  src: Float32Array | undefined,
+  sw: number,
+  sh: number,
+  dw: number,
+  dh: number,
+): Float32Array | undefined {
+  if (!src || (sw === dw && sh === dh)) return src;
+  if (src.length < sw * sh) return undefined;
+  const out = new Float32Array(dw * dh);
+  const xScale = sw / dw;
+  const yScale = sh / dh;
+  for (let y = 0; y < dh; y++) {
+    const sy = Math.min(sh - 1, Math.floor((y + 0.5) * yScale));
+    const sRow = sy * sw;
+    const dRow = y * dw;
+    for (let x = 0; x < dw; x++) {
+      const sx = Math.min(sw - 1, Math.floor((x + 0.5) * xScale));
+      out[dRow + x] = src[sRow + sx];
+    }
+  }
+  return out;
+}
+
 /**
  * End-to-end localization runner executed identically on either:
  *   - Local Phone WebGPU/CPU, OR
@@ -1280,33 +1358,52 @@ export async function executeLocalizationJob(
 
   const decodeFrame = options.decodeDataUrl ?? decodeDataUrlToRgba;
 
-  // Decode baseline frames if provided.
+  // Decode baseline frames if provided, sanitizing runaway distortion & capping working dims to 640 px.
   const baselineImages = await Promise.all(
-    req.baselineFrames.map(async (bf) => ({
-      pose: bf.pose,
-      intrinsics: bf.intrinsics,
-      width: bf.width,
-      height: bf.height,
-      camCenter: getCameraCenterInBoard(bf.pose),
-      img: await decodeFrame(bf.jpegDataUrl, bf.width, bf.height),
-    })),
+    req.baselineFrames.map(async (bf) => {
+      const rawImg = await decodeFrame(bf.jpegDataUrl, bf.width, bf.height);
+      const safeK = sanitizeCameraIntrinsicsDistortion(bf.intrinsics);
+      const dims = computeWorkDims(bf.width, bf.height);
+      const img = dims.scaled ? downscaleRgbaNearest(rawImg, bf.width, bf.height, dims.w, dims.h) : rawImg;
+      const intrinsics = dims.scaled ? scaleCameraIntrinsics(safeK, dims.w, dims.h) : safeK;
+      return {
+        pose: bf.pose,
+        intrinsics,
+        width: dims.w,
+        height: dims.h,
+        camCenter: getCameraCenterInBoard(bf.pose),
+        img,
+      };
+    }),
   );
 
   let baselineMatchedFrames = 0;
   for (let sIdx = 0; sIdx < req.sweepFrames.length; sIdx++) {
     const sf = req.sweepFrames[sIdx];
-    const rgba = await decodeFrame(sf.jpegDataUrl, sf.width, sf.height);
+    const rawRgba = await decodeFrame(sf.jpegDataUrl, sf.width, sf.height);
+    const safeK = sanitizeCameraIntrinsicsDistortion(sf.intrinsics);
+    const dims = computeWorkDims(sf.width, sf.height);
+    const workW = dims.w;
+    const workH = dims.h;
+    const workK = dims.scaled ? scaleCameraIntrinsics(safeK, workW, workH) : safeK;
+    const rgba = dims.scaled ? downscaleRgbaNearest(rawRgba, sf.width, sf.height, workW, workH) : rawRgba;
     const camC = getCameraCenterInBoard(sf.pose);
 
+    const rawTerrainDepthM = options.terrainDepthByFrame?.[sIdx] ?? toFloat32ArrayOpt(sf.terrainDepthM);
     const terrainDepthM =
-      options.terrainDepthByFrame?.[sIdx] ??
-      toFloat32ArrayOpt(sf.terrainDepthM) ??
+      (dims.scaled ? downscaleFloat32Nearest(rawTerrainDepthM, sf.width, sf.height, workW, workH) : rawTerrainDepthM) ??
       (fallbackBoxes.length > 0
-        ? rasterizePureTsTerrainDepthMap(sf.width, sf.height, sf.pose, sf.intrinsics, fallbackBoxes)
+        ? rasterizePureTsTerrainDepthMap(workW, workH, sf.pose, workK, fallbackBoxes)
         : undefined);
-    const terrainRgb = options.terrainRgbByFrame?.[sIdx] ?? toUint8ClampedOpt(sf.terrainRgb);
-    const depthMap = options.depthMapByFrame?.[sIdx] ?? toFloat32ArrayOpt(sf.depthMap);
-    let alphaMask = options.alphaMaskByFrame?.[sIdx] ?? toFloat32ArrayOpt(sf.alphaMask);
+    const rawTerrainRgb = options.terrainRgbByFrame?.[sIdx] ?? toUint8ClampedOpt(sf.terrainRgb);
+    const terrainRgb =
+      rawTerrainRgb && dims.scaled
+        ? downscaleRgbaNearest(rawTerrainRgb, sf.width, sf.height, workW, workH)
+        : rawTerrainRgb;
+    const rawDepthMap = options.depthMapByFrame?.[sIdx] ?? toFloat32ArrayOpt(sf.depthMap);
+    const depthMap = dims.scaled ? downscaleFloat32Nearest(rawDepthMap, sf.width, sf.height, workW, workH) : rawDepthMap;
+    const rawAlphaMask = options.alphaMaskByFrame?.[sIdx] ?? toFloat32ArrayOpt(sf.alphaMask);
+    let alphaMask = dims.scaled ? downscaleFloat32Nearest(rawAlphaMask, sf.width, sf.height, workW, workH) : rawAlphaMask;
 
     // Pick closest calibrated baseline view within 0.45 m.
     let bestBase: (typeof baselineImages)[number] | null = null;
@@ -1329,9 +1426,9 @@ export async function executeLocalizationJob(
     let mask = computeTerrainAwareForegroundMask({
       currRgba: rgba,
       currPose: sf.pose,
-      currK: sf.intrinsics,
-      width: sf.width,
-      height: sf.height,
+      currK: workK,
+      width: workW,
+      height: workH,
       terrainDepthM,
       terrainRgb,
       baselineRgba: bestBase?.img ?? null,
@@ -1352,7 +1449,7 @@ export async function executeLocalizationJob(
     const fgPixelsBeforeMatting = collectTrace ? countMask(mask) : 0;
 
     if (options.refineMasksWithMatting && !alphaMask) {
-      const refined = refineInstanceMatteFallback(rgba, mask, sf.width, sf.height);
+      const refined = refineInstanceMatteFallback(rgba, mask, workW, workH);
       alphaMask = refined.alphaMask;
       mask = refined.mask;
     }
@@ -1360,7 +1457,7 @@ export async function executeLocalizationJob(
     const fgPixelsAfterMatting = collectTrace ? countMask(mask) : 0;
 
     // Remove projected AprilTags + white border paper from foreground mask before 3D carving.
-    clearTagQuadsFromMask(mask, sf.width, sf.height, sf.pose, sf.intrinsics, getBoardTrackingTags(preset));
+    clearTagQuadsFromMask(mask, workW, workH, sf.pose, workK, getBoardTrackingTags(preset));
 
     const count = countMask(mask);
     fgSum += count;
@@ -1368,8 +1465,8 @@ export async function executeLocalizationJob(
     if (collectTrace) {
       frameTraces.push({
         frameIndex: sf.frameIndex,
-        width: sf.width,
-        height: sf.height,
+        width: workW,
+        height: workH,
         pose: {
           R: sf.pose.R.slice(),
           t: [...sf.pose.t] as [number, number, number],
@@ -1377,7 +1474,7 @@ export async function executeLocalizationJob(
           visibleTagIds: sf.pose.visibleTagIds.slice(),
           timestampMs: sf.pose.timestampMs,
         },
-        intrinsics: { ...sf.intrinsics },
+        intrinsics: { ...workK },
         matchedBaselineIndex: bestBaseIdx,
         matchedBaselineDistM: bestBase ? Math.round(bestDist * 10000) / 10000 : null,
         hadTerrainDepth: Boolean(terrainDepthM),
@@ -1387,15 +1484,15 @@ export async function executeLocalizationJob(
         fgPixelsBeforeMatting,
         fgPixelsAfterMatting,
         fgPixelsFinal: count,
-        maskRle: encodeBinaryMaskRle(mask, sf.width, sf.height),
+        maskRle: encodeBinaryMaskRle(mask, workW, workH),
       });
     }
 
     decodedSweeps.push({
-      width: sf.width,
-      height: sf.height,
+      width: workW,
+      height: workH,
       mask,
-      intrinsics: sf.intrinsics,
+      intrinsics: workK,
       pose: sf.pose,
       rgba,
       terrainDepthM,
@@ -1512,11 +1609,25 @@ export async function executeLocalizationJob(
     let dinov2Used = false;
     const assetById = new Map<string, FoundPoseAssetMeta>(req.candidateAssets.map((a) => [a.id, a]));
     const targetFilter = req.selectedUnitIds && req.selectedUnitIds.length > 0 ? new Set(req.selectedUnitIds) : null;
-    const movableTemplateUnits = req.existingUnits.filter(
-      (u) => (!targetFilter || targetFilter.has(u.id)) && (assetById.get(u.assetId)?.templates?.length ?? 0) > 0,
+    const movableUnits = req.existingUnits.filter((u) => !targetFilter || targetFilter.has(u.id));
+    const movableTemplateUnits = movableUnits.filter(
+      (u) => (assetById.get(u.assetId)?.templates?.length ?? 0) > 0,
     );
     const hasUnitTemplates = movableTemplateUnits.length > 0;
-    if (req.useDinov2 && hasUnitTemplates) {
+    const allMovableHaveSplats =
+      Boolean(options.splatBuffersByKey && options.splatBuffersByKey.size > 0) &&
+      movableUnits.length > 0 &&
+      movableUnits.every((u) => {
+        const sb =
+          (u.glbHash ? options.splatBuffersByKey!.get(u.glbHash) : undefined) ??
+          options.splatBuffersByKey!.get(u.assetId);
+        return Boolean(sb && sb.count > 0);
+      });
+    // Single-unit 3DGS fast-path: direct 3DGS cluster scoring + 360-deg iComMa refinement
+    // removes multi-model ambiguity without loading/running ViT-S DINOv2 on every cluster crop.
+    const skipDinov2ForSingleSplat =
+      allMovableHaveSplats && (movableUnits.length === 1 || detected.length === 1);
+    if (req.useDinov2 && hasUnitTemplates && !skipDinov2ForSingleSplat) {
       try {
         await matcher.ensureLoaded(onProgress);
         dinov2Used = true;
@@ -2058,16 +2169,17 @@ export function relocatePlacedUnitsCore(
         }
       }
 
-      // When multiple units/detections compete and DINOv2 templates are absent, score pairs directly
-      // with a fast coarse 3DGS photometric alignment so scanned splat models disambiguate cleanly.
+      // Score competing pairs directly with a fast coarse 3DGS photometric alignment whenever a
+      // splat buffer is available (even alongside DINOv2!) so off-board clutter or wrong-class
+      // clusters cannot outscore a true photometric 3DGS match.
       const pairCount = movableUnitIndices.length * availableDetIndices.length;
+      let splatInvisible = false;
       if (
-        !usedVisualMatch &&
         splatMatch &&
         splatMatch.frames.length > 0 &&
         (movableUnitIndices.length > 1 || availableDetIndices.length > 1) &&
         pairCount <= 16 &&
-        sizeErr < 0.09
+        sizeErr < 0.3
       ) {
         const splatBuf =
           (unit.glbHash ? splatMatch.splatBuffersByKey.get(unit.glbHash) : undefined) ??
@@ -2077,17 +2189,22 @@ export function relocatePlacedUnitsCore(
             initialX: det.xM,
             initialY: det.yM,
             zM: det.zM,
-            initialYawRad: unit.yawRad,
+            initialYawRad: yawRad ?? unit.yawRad,
             widthM: Math.max(footprint.widthM, unit.footprintWidthM ?? 0),
             depthM: Math.max(footprint.depthM, unit.footprintDepthM ?? 0),
             heightM: unit.heightM,
-            maxShiftM: 0.02,
+            maxShiftM: 0.022,
             maxYawDeltaRad: Math.PI,
-            maxFrames: 2,
-            iterations: 6,
-            maxSplats: 1200,
+            maxFrames: 3,
+            iterations: 4,
+            maxSplats: 800,
           });
-          score += (sr.combinedScore - 0.55) * 1.8;
+          if (sr.combinedScore < 0.12) {
+            score -= 1.2;
+            splatInvisible = sr.combinedScore < 0.08;
+          } else {
+            score += (sr.combinedScore - 0.45) * 2.4;
+          }
           splatPairMatch = {
             combinedScore: sr.combinedScore,
             photometricScore: sr.photometricScore,
@@ -2104,8 +2221,8 @@ export function relocatePlacedUnitsCore(
       }
 
       scoreRow.push(score);
-      // Refuse severely mismatched achromatic noise (e.g., flat paper/furniture shadows) when genuine color fails.
-      forbRow.push(score < 0.1 && colorScore < -0.25);
+      // Refuse severely mismatched achromatic noise or off-screen invisible splat placements.
+      forbRow.push(splatInvisible || (score < 0.1 && colorScore < -0.25));
       metaRow.push({ yawRad, foundX, foundY, confidence, usedVisualMatch, visualMatch, splatPairMatch });
     }
 
@@ -2259,8 +2376,9 @@ function compareColorSignatures(a: ColorSignature, b: ColorSignature): number {
   // Compare dominant saturated paint accents when model is chromatic (e.g., orange/blue/red miniatures).
   if (a.saturatedFrac > 0.08) {
     if (b.saturatedFrac < 0.025) {
-      // Painted mini vs flat black/grey paper or shadow: strong mismatch penalty.
-      score -= 0.65;
+      // Strong penalty only for clearly chromatic painted models; metallic/silver models with
+      // slight ambient tint (0.08..0.22) receive only a mild nudge so cool lighting doesn't reject them.
+      score -= a.saturatedFrac > 0.22 ? 0.55 : 0.12;
     } else if (a.accentRgb && b.accentRgb) {
       const accentSim = cos(a.accentRgb, b.accentRgb);
       // Compare chromatic ratio deviations (hue invariance across room exposure).
@@ -2367,7 +2485,15 @@ export function extractMaskedMiniCropBuffers(
       det.zM + cropHeightM * 0.5,
     ]);
     if (
-      centerProj.zCam > 0.05 &&
+      centerProj.zCam <= 0.05 ||
+      centerProj.u < -f.width * 0.25 ||
+      centerProj.u > f.width * 1.25 ||
+      centerProj.v < -f.height * 0.25 ||
+      centerProj.v > f.height * 1.25
+    ) {
+      continue;
+    }
+    if (
       isPixelOccludedByTerrain(
         f.terrainDepthM,
         f.width,
@@ -2399,7 +2525,7 @@ export function extractMaskedMiniCropBuffers(
     const y1 = Math.min(f.height, Math.ceil(maxV + pad));
     const cw = x1 - x0;
     const ch = y1 - y0;
-    if (cw < 16 || ch < 16) continue;
+    if (cw < 16 || ch < 16 || cw * ch > f.width * f.height * 0.75) continue;
 
     const outRgba = new Uint8ClampedArray(CROP_SZ * CROP_SZ * 4);
     const patchFgSum = new Float32Array(PATCH_GRID * PATCH_GRID);

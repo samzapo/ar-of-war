@@ -211,7 +211,9 @@ export class VisionFrameProcessor {
               activeTagSpecs,
               targetW,
               targetH,
-              { initialFovDeg: verticalFovDeg, optimizeK2: true },
+              // Planar AprilTag rings over 2-4 frames constrain FOV + quadratic k1 cleanly,
+              // whereas quartic k2 is ill-conditioned and can run away to non-monotonic foldback.
+              { initialFovDeg: verticalFovDeg, optimizeK2: false },
             )
           : null;
       if (multiCal) {
@@ -231,8 +233,8 @@ export class VisionFrameProcessor {
     }
 
     const clampedFov = Math.max(35, Math.min(95, Math.round(verticalFovDeg)));
-    const clampedK1 = Math.max(-0.5, Math.min(0.5, lensK1));
-    const clampedK2 = Math.max(-0.5, Math.min(0.5, lensK2));
+    const clampedK1 = Math.max(-0.25, Math.min(0.25, lensK1));
+    const clampedK2 = Math.max(-0.1, Math.min(0.1, lensK2));
 
     const detK: DistortedCameraIntrinsics = {
       ...estimateCameraIntrinsics(targetW, targetH, clampedFov),

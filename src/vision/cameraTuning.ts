@@ -219,7 +219,7 @@ export async function triggerSingleShotAutofocus(
 
 /**
  * Computes crisp capture dimensions & scaled intrinsics for calibrated sync/baseline keyframes so
- * localization sees up to `maxSweepW` (default 1280 px) video detail even when live tracking runs faster.
+ * localization caps the longest edge to `maxSweepDim` (works cleanly for both landscape and portrait phones).
  */
 export function computeScaledSweepTarget(
   videoW: number,
@@ -227,13 +227,20 @@ export function computeScaledSweepTarget(
   detW: number,
   detH: number,
   detK: CameraIntrinsics,
-  maxSweepW = 1280,
+  maxSweepDim = 1280,
 ): { width: number; height: number; intrinsics: CameraIntrinsics } {
-  if (videoW <= 0 || videoH <= 0 || videoW <= detW) {
+  const maxVideoDim = Math.max(videoW, videoH);
+  const maxDetDim = Math.max(detW, detH);
+  if (videoW <= 0 || videoH <= 0 || maxVideoDim <= maxDetDim) {
     return { width: detW, height: detH, intrinsics: { ...detK } };
   }
-  const width = Math.min(maxSweepW, videoW);
-  const height = Math.max(1, Math.round((videoH * width) / videoW));
+  const targetMax = Math.min(maxSweepDim, maxVideoDim);
+  if (targetMax <= maxDetDim) {
+    return { width: detW, height: detH, intrinsics: { ...detK } };
+  }
+  const ratio = targetMax / maxVideoDim;
+  const width = Math.max(1, Math.round(videoW * ratio));
+  const height = Math.max(1, Math.round(videoH * ratio));
   const scale = width / detW;
   return {
     width,

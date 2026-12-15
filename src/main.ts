@@ -2765,7 +2765,7 @@ class ArOfWarApp {
       detK.width,
       detK.height,
       detK,
-      1280,
+      720,
     );
     let width = scaled.width;
     let height = scaled.height;
@@ -2832,6 +2832,26 @@ class ArOfWarApp {
     if (!this.renderer.isWebGpuSupported || !el<HTMLInputElement>('chk-use-neural-scan').checked) {
       return null;
     }
+    // Multi-view sweeps with >= 8 cm camera baseline already triangulate 3D geometry accurately
+    // via space carving + 3DGS refinement; running per-frame monocular Depth Anything V2 on
+    // mobile WebGPU adds 30-50s of latency and timeouts with no benefit.
+    if (sweepFrames.length >= 3) {
+      let maxSpreadM = 0;
+      const centers = sweepFrames.map((sf) => getCameraCenterInBoard(sf.pose));
+      for (let i = 0; i < centers.length; i++) {
+        for (let j = i + 1; j < centers.length; j++) {
+          const d = Math.hypot(
+            centers[i][0] - centers[j][0],
+            centers[i][1] - centers[j][1],
+            centers[i][2] - centers[j][2],
+          );
+          if (d > maxSpreadM) maxSpreadM = d;
+        }
+      }
+      if (maxSpreadM >= 0.08) {
+        return null;
+      }
+    }
     const estimator = getSharedDepthEstimator();
     if (typeof navigator !== 'undefined' && navigator.onLine === false && !estimator.isReady) {
       return null;
@@ -2840,7 +2860,7 @@ class ArOfWarApp {
       // Single-view RMBG-1.4 background removal on full uncropped sweep frames latches onto AprilTags
       // or single objects and zeroes out tabletop miniatures; skip RMBG here and use multi-view
       // terrain-aware subtraction + local GrabCut matting in miniLocalizer instead.
-      const depthBackend = await withTimeout(estimator.ensureLoaded(), 7000);
+      const depthBackend = await withTimeout(estimator.ensureLoaded(), 5000);
       if (depthBackend !== 'webgpu') {
         return null;
       }
@@ -2855,10 +2875,14 @@ class ArOfWarApp {
         heightM: 0.25,
       };
 
-      const depthMaps: Array<Float32Array | undefined> = [];
-      for (const sf of sweepFrames) {
+      // For stationary / low-parallax sweeps, estimate depth on at most 2 key frames and bail out
+      // on the first timeout so zombie WebGPU jobs never pile up and throttle DINOv2.
+      const depthMaps: Array<Float32Array | undefined> = new Array(sweepFrames.length).fill(undefined);
+      const targetIdxs =
+        sweepFrames.length <= 2 ? sweepFrames.map((_, i) => i) : [0, sweepFrames.length - 1];
+      for (const idx of targetIdxs) {
+        const sf = sweepFrames[idx];
         const rgba = await decodeJpegDataUrlToRgba(sf.jpegDataUrl, sf.width, sf.height);
-        let alignedDepth: Float32Array | undefined;
         const viewRes = await withTimeout(
           estimator.estimateViewDepth(
             {
@@ -2873,14 +2897,14 @@ class ArOfWarApp {
             boardVolume,
             boardTags,
           ),
-          4000,
+          3500,
         );
-        if (viewRes?.metricDepth) {
-          alignedDepth = viewRes.metricDepth;
+        if (!viewRes?.metricDepth) {
+          break;
         }
-        depthMaps.push(alignedDepth);
+        depthMaps[idx] = viewRes.metricDepth;
       }
-      return { depthMaps };
+      return depthMaps.some(Boolean) ? { depthMaps } : null;
     } catch {
       return null;
     }

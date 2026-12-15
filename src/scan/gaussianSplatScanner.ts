@@ -16,6 +16,7 @@ import {
 } from './orbitScanner';
 import {
   buildFastViewProjectors,
+  carvePhotometricConcavities,
   computeVisualHullField,
   FastViewProjector,
   fuseDepthMapsToTsdf,
@@ -47,6 +48,31 @@ const SH_EXTRA = 8; // 3 coeffs for SH1 + 5 coeffs for SH2
 const KERNEL_EPS = 0.3;
 const POWER_CUTOFF = -3.0;
 const MAX_ALPHA = 0.96;
+
+// Fast precomputed LUTs eliminating millions of Math.exp / Math.pow calls inside 3DGS training loops.
+const EXP_LUT_SIZE = 2048;
+const EXP_LUT_SCALE = (EXP_LUT_SIZE - 1) / -POWER_CUTOFF;
+const EXP_LUT = new Float32Array(EXP_LUT_SIZE);
+for (let i = 0; i < EXP_LUT_SIZE; i++) {
+  EXP_LUT[i] = Math.exp(-i / EXP_LUT_SCALE);
+}
+function fastExpNeg(power: number): number {
+  if (power >= 0) return 1;
+  if (power <= POWER_CUTOFF) return 0;
+  return EXP_LUT[(-power * EXP_LUT_SCALE + 0.5) | 0];
+}
+
+const GAMMA_LUT_SIZE = 4096;
+const GAMMA_LUT_SCALE = GAMMA_LUT_SIZE - 1;
+const GAMMA_LUT = new Float32Array(GAMMA_LUT_SIZE);
+for (let i = 0; i < GAMMA_LUT_SIZE; i++) {
+  GAMMA_LUT[i] = Math.pow(Math.max(1e-4, i / GAMMA_LUT_SCALE), 1 / 2.2);
+}
+function fastGamma22(c: number): number {
+  if (c <= 1e-4) return GAMMA_LUT[0];
+  if (c >= 1) return 1;
+  return GAMMA_LUT[(c * GAMMA_LUT_SCALE + 0.5) | 0];
+}
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -146,6 +172,8 @@ interface SceneBackgroundContext {
   viewBgSrgb: Float32Array[];
   viewDefBg: Uint8Array[];
   viewDefFg: Uint8Array[];
+  /** Per-view mask: 1 if pixel has a static floor or turntable camera background model, 0 for hand-orbit room pixels. */
+  viewHasBgModel: Uint8Array[];
   paperSrgb: [number, number, number] | null;
   emptyFloor: Uint8Array | null;
   mapSize: number;
@@ -215,6 +243,7 @@ function buildSceneBackgroundContext(
       viewBgSrgb,
       viewDefBg,
       viewDefFg,
+      viewHasBgModel: views.map((v) => new Uint8Array(v.width * v.height).fill(1)),
       paperSrgb: null,
       emptyFloor: null,
       mapSize: 0,
@@ -475,6 +504,7 @@ function buildSceneBackgroundContext(
   const viewBgSrgb: Float32Array[] = [];
   const viewDefBg: Uint8Array[] = [];
   const viewDefFg: Uint8Array[] = [];
+  const viewHasBgModel: Uint8Array[] = [];
   const fallbackPaper: [number, number, number] = paper ?? [180, 175, 170];
   const fallbackLum = paper ? paperLum : 176;
 
@@ -490,6 +520,7 @@ function buildSceneBackgroundContext(
     const mask = new Uint8Array(w * h);
     const defBg = new Uint8Array(w * h);
     const defFg = new Uint8Array(w * h);
+    const hasBgModel = new Uint8Array(w * h);
 
     const rCyl = volume.radiusM + 0.008;
     const hCyl = volume.heightM + 0.01;
@@ -559,6 +590,7 @@ function buildSceneBackgroundContext(
         const diff = colorChromaDiff(cr, cg, cb, br, bg, bb);
 
         if (hasFloorBg && !useCamBg) {
+          hasBgModel[idx] = 1;
           const scale = lum / Math.max(1, bLum);
           const relErr = Math.hypot(cr - br * scale, cg - bg * scale, cb - bb * scale);
           const bSat = Math.max(br, bg, bb) - Math.min(br, bg, bb);
@@ -573,6 +605,7 @@ function buildSceneBackgroundContext(
             mask[idx] = diff > 28 ? 1 : 0;
           }
         } else if (useCamBg) {
+          hasBgModel[idx] = 1;
           if (diff < 20 && bLum > 75) {
             defBg[idx] = 1;
           } else if (diff < 15 && bLum <= 75) {
@@ -588,15 +621,11 @@ function buildSceneBackgroundContext(
             mask[idx] = 1;
           }
         } else {
-          // Hand-orbit or single-view band fallback: lean on precomputed plane-parallax mask
+          // Hand-orbit off-coaster pixel (no static floor or camera background model):
+          // Trust the precomputed plane-parallax silhouette for seeding; NEVER mark arbitrary
+          // non-paper room clutter (wood desk, walls, cables, boxes) as foreground!
           const pm = precomputedMasks[k][idx] > 0;
-          const dPaper = paper ? colorChromaDiff(cr, cg, cb, paper[0], paper[1], paper[2]) : 999;
-          if (!pm && dPaper < 32) {
-            defBg[idx] = 1;
-          } else if (pm) {
-            mask[idx] = 1;
-            defFg[idx] = 1;
-          } else if (dPaper > 42) {
+          if (pm) {
             mask[idx] = 1;
           } else {
             defBg[idx] = 1;
@@ -609,6 +638,7 @@ function buildSceneBackgroundContext(
     viewBgSrgb.push(bgSrgb);
     viewDefBg.push(defBg);
     viewDefFg.push(defFg);
+    viewHasBgModel.push(hasBgModel);
   }
 
   return {
@@ -617,6 +647,7 @@ function buildSceneBackgroundContext(
     viewBgSrgb,
     viewDefBg,
     viewDefFg,
+    viewHasBgModel,
     paperSrgb: paper,
     emptyFloor,
     mapSize,
@@ -656,6 +687,7 @@ function makeTrainingCrop(
   defFgFull: Uint8Array,
   bbox: { minX: number; maxX: number; minY: number; maxY: number; minZ: number; maxZ: number },
   scale: number,
+  maxDim?: number,
 ): TrainingCrop {
   const W = v.width, H = v.height;
   let u0 = W, u1 = 0, v0 = H, v1 = 0;
@@ -675,8 +707,13 @@ function makeTrainingCrop(
   const y0 = Math.max(0, Math.floor(v0 - pad));
   const x1 = Math.min(W, Math.ceil(u1 + pad));
   const y1 = Math.min(H, Math.ceil(v1 + pad));
-  const cw = Math.max(12, Math.round((x1 - x0) * scale));
-  const ch = Math.max(12, Math.round((y1 - y0) * scale));
+  const rawW = Math.max(12, x1 - x0);
+  const rawH = Math.max(12, y1 - y0);
+  const effScale = maxDim && Math.max(rawW, rawH) * scale > maxDim
+    ? maxDim / Math.max(rawW, rawH)
+    : scale;
+  const cw = Math.max(12, Math.round(rawW * effScale));
+  const ch = Math.max(12, Math.round(rawH * effScale));
 
   const targetSrgb = new Float32Array(cw * ch * 3);
   const bgLin = new Float32Array(cw * ch * 3);
@@ -684,9 +721,9 @@ function makeTrainingCrop(
   const defFg = new Uint8Array(cw * ch);
 
   for (let py = 0; py < ch; py++) {
-    const sy = clamp(Math.floor(y0 + (py + 0.5) / scale), 0, H - 1);
+    const sy = clamp(Math.floor(y0 + (py + 0.5) / effScale), 0, H - 1);
     for (let px = 0; px < cw; px++) {
-      const sx = clamp(Math.floor(x0 + (px + 0.5) / scale), 0, W - 1);
+      const sx = clamp(Math.floor(x0 + (px + 0.5) / effScale), 0, W - 1);
       const si = sy * W + sx;
       const di = py * cw + px;
       const d3 = di * 3;
@@ -709,10 +746,10 @@ function makeTrainingCrop(
     viewIdx,
     w: cw,
     h: ch,
-    fx: v.intrinsics.fx * scale,
-    fy: v.intrinsics.fy * scale,
-    cx: (v.intrinsics.cx - x0) * scale,
-    cy: (v.intrinsics.cy - y0) * scale,
+    fx: v.intrinsics.fx * effScale,
+    fy: v.intrinsics.fy * effScale,
+    cx: (v.intrinsics.cx - x0) * effScale,
+    cy: (v.intrinsics.cy - y0) * effScale,
     R,
     t,
     R0: new Float64Array(R),
@@ -783,6 +820,61 @@ interface VisScratch {
   inRange: Uint8Array;
   shB: Float32Array;
   order: Int32Array;
+  orderTmp: Int32Array;
+  sortKey: Uint16Array;
+  sortCnt: Int32Array;
+}
+
+interface PixelScratch {
+  cap: number;
+  accR: Float32Array;
+  accG: Float32Array;
+  accB: Float32Array;
+  trans: Float32Array;
+  lastOi: Int32Array;
+  pSR: Float32Array;
+  pSG: Float32Array;
+  pSB: Float32Array;
+  tSR: Float32Array;
+  tSG: Float32Array;
+  tSB: Float32Array;
+  dSR: Float32Array;
+  dSG: Float32Array;
+  dSB: Float32Array;
+  bgCurR: Float32Array;
+  bgCurG: Float32Array;
+  bgCurB: Float32Array;
+  dOutR: Float32Array;
+  dOutG: Float32Array;
+  dOutB: Float32Array;
+  dTExtra: Float32Array;
+}
+
+function allocPixelScratch(cap: number): PixelScratch {
+  return {
+    cap,
+    accR: new Float32Array(cap),
+    accG: new Float32Array(cap),
+    accB: new Float32Array(cap),
+    trans: new Float32Array(cap),
+    lastOi: new Int32Array(cap),
+    pSR: new Float32Array(cap),
+    pSG: new Float32Array(cap),
+    pSB: new Float32Array(cap),
+    tSR: new Float32Array(cap),
+    tSG: new Float32Array(cap),
+    tSB: new Float32Array(cap),
+    dSR: new Float32Array(cap),
+    dSG: new Float32Array(cap),
+    dSB: new Float32Array(cap),
+    bgCurR: new Float32Array(cap),
+    bgCurG: new Float32Array(cap),
+    bgCurB: new Float32Array(cap),
+    dOutR: new Float32Array(cap),
+    dOutG: new Float32Array(cap),
+    dOutB: new Float32Array(cap),
+    dTExtra: new Float32Array(cap),
+  };
 }
 
 function allocVisScratch(cap: number): VisScratch {
@@ -811,7 +903,65 @@ function allocVisScratch(cap: number): VisScratch {
     inRange: new Uint8Array(cap * 3),
     shB: new Float32Array(cap * SH_EXTRA),
     order: new Int32Array(cap),
+    orderTmp: new Int32Array(cap),
+    sortKey: new Uint16Array(cap),
+    sortCnt: new Int32Array(256),
   };
+}
+
+/** O(N) 2-pass 16-bit radix sort by depth (zero JS comparator callbacks). */
+function radixSortVisByDepth(vis: VisScratch, visCount: number): void {
+  let minD = Infinity;
+  let maxD = -Infinity;
+  const depth = vis.depth;
+  for (let i = 0; i < visCount; i++) {
+    const d = depth[i];
+    if (d < minD) minD = d;
+    if (d > maxD) maxD = d;
+  }
+  const span = maxD - minD;
+  if (span <= 1e-9) {
+    for (let i = 0; i < visCount; i++) vis.order[i] = i;
+    return;
+  }
+  const scale = 65535 / span;
+  const key = vis.sortKey;
+  const cnt = vis.sortCnt;
+  const tmp = vis.orderTmp;
+  const ord = vis.order;
+
+  // Pass 1: low 8 bits
+  cnt.fill(0);
+  for (let i = 0; i < visCount; i++) {
+    const k = ((depth[i] - minD) * scale) | 0;
+    key[i] = k;
+    cnt[k & 0xff]++;
+  }
+  let sum = 0;
+  for (let b = 0; b < 256; b++) {
+    const c = cnt[b];
+    cnt[b] = sum;
+    sum += c;
+  }
+  for (let i = 0; i < visCount; i++) {
+    tmp[cnt[key[i] & 0xff]++] = i;
+  }
+
+  // Pass 2: high 8 bits
+  cnt.fill(0);
+  for (let i = 0; i < visCount; i++) {
+    cnt[key[tmp[i]] >>> 8]++;
+  }
+  sum = 0;
+  for (let b = 0; b < 256; b++) {
+    const c = cnt[b];
+    cnt[b] = sum;
+    sum += c;
+  }
+  for (let i = 0; i < visCount; i++) {
+    const idx = tmp[i];
+    ord[cnt[key[idx] >>> 8]++] = idx;
+  }
 }
 
 function addSsimGrad3x3(
@@ -875,6 +1025,7 @@ function forwardBackward3DGS(
   crop: TrainingCrop,
   grads: GradBuffers,
   vis: VisScratch,
+  pxScratch: PixelScratch,
   randBg: [number, number, number],
   bgAlphaWeight: number,
   fgAlphaWeight: number,
@@ -1000,16 +1151,20 @@ function forwardBackward3DGS(
 
   if (visCount === 0) return;
 
-  for (let i = 0; i < visCount; i++) vis.order[i] = i;
-  const orderSub = vis.order.subarray(0, visCount);
-  orderSub.sort((a, b) => vis.depth[a] - vis.depth[b]);
+  radixSortVisByDepth(vis, visCount);
+  const orderSub = vis.order;
 
   const totalPx = w * h;
-  const accR = new Float32Array(totalPx);
-  const accG = new Float32Array(totalPx);
-  const accB = new Float32Array(totalPx);
-  const trans = new Float32Array(totalPx).fill(1);
-  const lastOi = new Int32Array(totalPx).fill(-1);
+  const accR = pxScratch.accR;
+  const accG = pxScratch.accG;
+  const accB = pxScratch.accB;
+  const trans = pxScratch.trans;
+  const lastOi = pxScratch.lastOi;
+  accR.fill(0, 0, totalPx);
+  accG.fill(0, 0, totalPx);
+  accB.fill(0, 0, totalPx);
+  trans.fill(1, 0, totalPx);
+  lastOi.fill(-1, 0, totalPx);
 
   for (let oi = 0; oi < visCount; oi++) {
     const k = orderSub[oi];
@@ -1026,15 +1181,18 @@ function forwardBackward3DGS(
 
     for (let py = py0; py <= py1; py++) {
       const dy = py + 0.5 - v;
+      const invC_dy2 = invC * dy * dy;
+      const twoInvB_dy = 2 * invB * dy;
       const row = py * w;
       for (let px = px0; px <= px1; px++) {
         const p = row + px;
         const T = trans[p];
         if (T < 0.002) continue;
         const dx = px + 0.5 - u;
-        const power = -0.5 * (invA * dx * dx + 2 * invB * dx * dy + invC * dy * dy);
+        const power = -0.5 * (dx * (invA * dx + twoInvB_dy) + invC_dy2);
         if (power < POWER_CUTOFF) continue;
-        const alpha = Math.min(MAX_ALPHA, baseA * Math.exp(power));
+        const rawA = baseA * fastExpNeg(power);
+        const alpha = rawA < MAX_ALPHA ? rawA : MAX_ALPHA;
         if (alpha < 0.004) continue;
         const wgt = T * alpha;
         accR[p] += wgt * cr; accG[p] += wgt * cg; accB[p] += wgt * cb;
@@ -1044,17 +1202,19 @@ function forwardBackward3DGS(
     }
   }
 
-  const pSRBuf = new Float32Array(totalPx), pSGBuf = new Float32Array(totalPx), pSBBuf = new Float32Array(totalPx);
-  const tSRBuf = new Float32Array(totalPx), tSGBuf = new Float32Array(totalPx), tSBBuf = new Float32Array(totalPx);
-  const dSRBuf = new Float32Array(totalPx), dSGBuf = new Float32Array(totalPx), dSBBuf = new Float32Array(totalPx);
-  const bgCurR = new Float32Array(totalPx), bgCurG = new Float32Array(totalPx), bgCurB = new Float32Array(totalPx);
+  const pSRBuf = pxScratch.pSR, pSGBuf = pxScratch.pSG, pSBBuf = pxScratch.pSB;
+  const tSRBuf = pxScratch.tSR, tSGBuf = pxScratch.tSG, tSBBuf = pxScratch.tSB;
+  const dSRBuf = pxScratch.dSR, dSGBuf = pxScratch.dSG, dSBBuf = pxScratch.dSB;
+  const bgCurR = pxScratch.bgCurR, bgCurG = pxScratch.bgCurG, bgCurB = pxScratch.bgCurB;
 
   const invN = 1 / totalPx;
   const wL1 = 1 - lambdaSsim;
   const epsHub = 0.004;
-  const rBgS = Math.pow(clamp(randBg[0], 1e-4, 1), 1 / 2.2);
-  const gBgS = Math.pow(clamp(randBg[1], 1e-4, 1), 1 / 2.2);
-  const bBgS = Math.pow(clamp(randBg[2], 1e-4, 1), 1 / 2.2);
+  const epsHub2 = epsHub * epsHub;
+  const rBgS = fastGamma22(clamp(randBg[0], 1e-4, 1));
+  const gBgS = fastGamma22(clamp(randBg[1], 1e-4, 1));
+  const bBgS = fastGamma22(clamp(randBg[2], 1e-4, 1));
+  const sL1 = (wL1 * invN) / 3;
 
   for (let p = 0; p < totalPx; p++) {
     const p3 = p * 3;
@@ -1068,9 +1228,9 @@ function forwardBackward3DGS(
     const cR = clamp(accR[p] + T * bR, 1e-4, 1);
     const cG = clamp(accG[p] + T * bG, 1e-4, 1);
     const cB = clamp(accB[p] + T * bB, 1e-4, 1);
-    const pSR = Math.pow(cR, 1 / 2.2);
-    const pSG = Math.pow(cG, 1 / 2.2);
-    const pSB = Math.pow(cB, 1 / 2.2);
+    const pSR = fastGamma22(cR);
+    const pSG = fastGamma22(cG);
+    const pSB = fastGamma22(cB);
     pSRBuf[p] = pSR; pSGBuf[p] = pSG; pSBBuf[p] = pSB;
 
     const tSR = isDefBg ? rBgS : crop.targetSrgb[p3];
@@ -1079,18 +1239,17 @@ function forwardBackward3DGS(
     tSRBuf[p] = tSR; tSGBuf[p] = tSG; tSBBuf[p] = tSB;
 
     const eR = pSR - tSR, eG = pSG - tSG, eB = pSB - tSB;
-    const s = (wL1 * invN) / 3;
-    dSRBuf[p] = (s * eR) / Math.sqrt(eR * eR + epsHub * epsHub);
-    dSGBuf[p] = (s * eG) / Math.sqrt(eG * eG + epsHub * epsHub);
-    dSBBuf[p] = (s * eB) / Math.sqrt(eB * eB + epsHub * epsHub);
+    dSRBuf[p] = (sL1 * eR) / Math.sqrt(eR * eR + epsHub2);
+    dSGBuf[p] = (sL1 * eG) / Math.sqrt(eG * eG + epsHub2);
+    dSBBuf[p] = (sL1 * eB) / Math.sqrt(eB * eB + epsHub2);
   }
 
   if (lambdaSsim > 0 && w >= 4 && h >= 4) {
     addSsimGrad3x3(pSRBuf, pSGBuf, pSBBuf, tSRBuf, tSGBuf, tSBBuf, w, h, lambdaSsim, dSRBuf, dSGBuf, dSBBuf);
   }
 
-  const dOutR = new Float32Array(totalPx), dOutG = new Float32Array(totalPx), dOutB = new Float32Array(totalPx);
-  const dTExtra = new Float32Array(totalPx);
+  const dOutR = pxScratch.dOutR, dOutG = pxScratch.dOutG, dOutB = pxScratch.dOutB;
+  const dTExtra = pxScratch.dTExtra;
   for (let p = 0; p < totalPx; p++) {
     const T = trans[p];
     const lR = accR[p] + T * bgCurR[p];
@@ -1102,6 +1261,7 @@ function forwardBackward3DGS(
     dOutB[p] = dSBBuf[p] * (lB > 1e-4 && lB < 1 ? Math.min(7, (pSBBuf[p] / cB) / 2.2) : 0);
     if (crop.defBg[p] === 1 && bgAlphaWeight > 0) dTExtra[p] = -bgAlphaWeight * invN;
     else if (crop.defFg[p] === 1 && fgAlphaWeight > 0) dTExtra[p] = fgAlphaWeight * invN;
+    else dTExtra[p] = 0;
   }
 
   const gradNormScale = totalPx / Math.max(w, h);
@@ -1124,14 +1284,16 @@ function forwardBackward3DGS(
 
     for (let py = py0; py <= py1; py++) {
       const dy = py + 0.5 - v;
+      const invC_dy2 = invC * dy * dy;
+      const twoInvB_dy = 2 * invB * dy;
       const row = py * w;
       for (let px = px0; px <= px1; px++) {
         const p = row + px;
         if (oi > lastOi[p]) continue;
         const dx = px + 0.5 - u;
-        const power = -0.5 * (invA * dx * dx + 2 * invB * dx * dy + invC * dy * dy);
+        const power = -0.5 * (dx * (invA * dx + twoInvB_dy) + invC_dy2);
         if (power < POWER_CUTOFF) continue;
-        const gVal = Math.exp(power);
+        const gVal = fastExpNeg(power);
         const rawA = baseA * gVal;
         const alpha = rawA < MAX_ALPHA ? rawA : MAX_ALPHA;
         if (alpha < 0.004) continue;
@@ -1732,11 +1894,11 @@ export function reconstructGaussianSplatFromOrbitViews(
       : views.map((v) => v.rgba);
 
   const hasDepth = views.filter((v) => v.depthMap && v.depthMap.length === v.width * v.height).length >= 3;
-  const maxSplats = options.maxSplats ?? (kind === 'terrain' ? 36000 : 32000);
-  const defaultEpochs = views.length >= 12 ? 36 : 16;
+  const maxSplats = options.maxSplats ?? (kind === 'terrain' ? 30000 : 22000);
+  const defaultEpochs = views.length >= 12 ? 26 : 16;
   const optimizeEpochs = Math.max(0, options.optimizeEpochs ?? defaultEpochs);
   const shDegree: 0 | 1 | 2 =
-    options.shDegree ?? (views.length >= 16 && optimizeEpochs >= 26 ? 2 : views.length >= 10 && optimizeEpochs >= 16 ? 1 : 0);
+    options.shDegree ?? (views.length >= 16 && optimizeEpochs >= 20 ? 2 : views.length >= 10 && optimizeEpochs >= 14 ? 1 : 0);
   const refinePoses = options.refineCameraPoses ?? (views.length >= 8 && optimizeEpochs >= 10);
 
   options.onProgress?.('Building multi-view background & base-footprint model...');
@@ -1763,13 +1925,26 @@ export function reconstructGaussianSplatFromOrbitViews(
   options.onProgress?.('Seeding tight 3D geometry shell...');
   // Always honor `scene.seedMasks` (multi-view floor+turntable or explicit external masks) rather
   // than letting single-view neural `view.alphaMask` silently override and shred the hull.
-  const carved = hasDepth
+  let carved = hasDepth
     ? fuseDepthMapsToTsdf(views, projectors, scene.seedMasks, volume, grid, seedConsensus, false)
     : computeVisualHullField(views, projectors, scene.seedMasks, volume, grid, seedConsensus, false);
 
   if (carved.occupiedVoxels < 10) {
     throw new Error(
       'Could not isolate the model inside the fiducial ring. Keep the coaster flat, avoid overlapping the tags, and ensure good lighting.',
+    );
+  }
+
+  if (!hasDepth && options.usePhotometricCarving === true && views.length >= 8) {
+    carved = carvePhotometricConcavities(
+      carved,
+      views,
+      projectors,
+      scene.seedMasks,
+      normRgbas,
+      grid,
+      4,
+      false,
     );
   }
 
@@ -1794,6 +1969,95 @@ export function reconstructGaussianSplatFromOrbitViews(
           ) {
             carved.field[(iz + 1) * slice + (iy + 1) * px + (ix + 1)] = 0;
           }
+        }
+      }
+    }
+  }
+
+  // Refine hand-orbit off-coaster trimaps using the multi-view 3D carved hull projection so
+  // single-view background clutter touching the silhouette gets random-BG suppression (defBg=1),
+  // while interior specular highlights on chrome/white surfaces stay supervised (defBg=0).
+  const hasAnyHandOrbitPixels = scene.viewHasBgModel.some((m) => {
+    for (let i = 0; i < m.length; i += 17) {
+      if (m[i] === 0) return true;
+    }
+    return false;
+  });
+  if (hasAnyHandOrbitPixels && optimizeEpochs > 0) {
+    const slice = px * py;
+    const thr = carved.effectiveThreshold;
+    const hullPts: number[] = [];
+    for (let iz = 0; iz < nz; iz++) {
+      const wz = zStart + (iz + 0.5) * dz;
+      const zOff = (iz + 1) * slice;
+      for (let iy = 0; iy < ny; iy++) {
+        const wy = yStart + (iy + 0.5) * dy;
+        const yOff = zOff + (iy + 1) * px;
+        for (let ix = 0; ix < nx; ix++) {
+          const idx = yOff + ix + 1;
+          if (carved.field[idx] < thr) continue;
+          if (
+            carved.field[idx - 1] < thr ||
+            carved.field[idx + 1] < thr ||
+            carved.field[idx - px] < thr ||
+            carved.field[idx + px] < thr ||
+            carved.field[idx - slice] < thr ||
+            carved.field[idx + slice] < thr
+          ) {
+            hullPts.push(xStart + (ix + 0.5) * dx, wy, wz);
+          }
+        }
+      }
+    }
+    for (let k = 0; k < views.length; k++) {
+      const v = views[k];
+      const w = v.width, h = v.height;
+      const hasBg = scene.viewHasBgModel[k];
+      const defBg = scene.viewDefBg[k];
+      const defFg = scene.viewDefFg[k];
+      const hullProj = new Uint8Array(w * h);
+      const R = v.pose.R, t = v.pose.t;
+      const { fx, fy, cx, cy } = v.intrinsics;
+      for (let p = 0; p < hullPts.length; p += 3) {
+        const wx = hullPts[p], wy = hullPts[p + 1], wz = hullPts[p + 2];
+        const zc = R[6] * wx + R[7] * wy + R[8] * wz + t[2];
+        if (zc <= 0.03) continue;
+        const xc = R[0] * wx + R[1] * wy + R[2] * wz + t[0];
+        const yc = R[3] * wx + R[4] * wy + R[5] * wz + t[1];
+        const u = Math.round((fx * xc) / zc + cx);
+        const vp = Math.round((fy * yc) / zc + cy);
+        if (u < 0 || u >= w || vp < 0 || vp >= h) continue;
+        // Dilate projected hull point by 3px so sub-voxel edges & thin details are preserved
+        const y0 = Math.max(0, vp - 3), y1 = Math.min(h - 1, vp + 3);
+        const x0 = Math.max(0, u - 3), x1 = Math.min(w - 1, u + 3);
+        for (let yy = y0; yy <= y1; yy++) {
+          const row = yy * w;
+          for (let xx = x0; xx <= x1; xx++) hullProj[row + xx] = 1;
+        }
+      }
+      // Also fill horizontal spans inside hullProj so the interior of the projected 3D shell is solid
+      for (let yy = 0; yy < h; yy++) {
+        const row = yy * w;
+        let xMin = -1, xMax = -1;
+        for (let xx = 0; xx < w; xx++) {
+          if (hullProj[row + xx]) {
+            if (xMin < 0) xMin = xx;
+            xMax = xx;
+          }
+        }
+        if (xMin >= 0 && xMax > xMin) {
+          for (let xx = xMin; xx <= xMax; xx++) {
+            if (!hasBg[row + xx]) {
+              // Inside the 3D shell span on an off-coaster pixel: never falsely mark bright chrome as defBg
+              if (hullProj[row + xx]) defBg[row + xx] = 0;
+            }
+          }
+        }
+      }
+      for (let i = 0; i < w * h; i++) {
+        if (!hasBg[i] && !hullProj[i]) {
+          defBg[i] = 1;
+          defFg[i] = 0;
         }
       }
     }
@@ -1857,7 +2121,7 @@ export function reconstructGaussianSplatFromOrbitViews(
   };
 
   const voxelPitch = Math.cbrt(dx * dy * dz);
-  const initBudget = optimizeEpochs >= 10 ? Math.min(Math.floor(maxSplats * 0.65), 20000) : maxSplats;
+  const initBudget = optimizeEpochs >= 10 ? Math.min(Math.floor(maxSplats * 0.65), 14000) : maxSplats;
   const initCount = Math.min(vCount, Math.max(8, initBudget));
   const stride = vCount > initCount ? vCount / initCount : 1;
   const minScaleM = Math.max(0.00014, voxelPitch * 0.16);
@@ -1927,15 +2191,19 @@ export function reconstructGaussianSplatFromOrbitViews(
     };
 
     const useMultiScale = optimizeEpochs >= 12 && Math.max(views[0].width, views[0].height) >= 240;
+    const hiMaxDim = kind === 'terrain' ? 288 : 256;
     const cropsLo = useMultiScale
-      ? views.map((v, i) => makeTrainingCrop(i, v, normRgbas[i], scene.viewBgSrgb[i], scene.viewDefBg[i], scene.viewDefFg[i], bbox, 0.48))
+      ? views.map((v, i) => makeTrainingCrop(i, v, normRgbas[i], scene.viewBgSrgb[i], scene.viewDefBg[i], scene.viewDefFg[i], bbox, 0.48, 128))
       : null;
     const cropsMid = useMultiScale
-      ? views.map((v, i) => makeTrainingCrop(i, v, normRgbas[i], scene.viewBgSrgb[i], scene.viewDefBg[i], scene.viewDefFg[i], bbox, 0.72))
+      ? views.map((v, i) => makeTrainingCrop(i, v, normRgbas[i], scene.viewBgSrgb[i], scene.viewDefBg[i], scene.viewDefFg[i], bbox, 0.72, 192))
       : null;
     const cropsHi = views.map((v, i) =>
-      makeTrainingCrop(i, v, normRgbas[i], scene.viewBgSrgb[i], scene.viewDefBg[i], scene.viewDefFg[i], bbox, 1.0),
+      makeTrainingCrop(i, v, normRgbas[i], scene.viewBgSrgb[i], scene.viewDefBg[i], scene.viewDefFg[i], bbox, 1.0, hiMaxDim),
     );
+    let maxCropPx = 1;
+    for (const c of cropsHi) maxCropPx = Math.max(maxCropPx, c.w * c.h);
+    const pxScratch = allocPixelScratch(maxCropPx);
 
     const grads: GradBuffers = {
       gPos: new Float32Array(cap * 3),
@@ -2013,6 +2281,7 @@ export function reconstructGaussianSplatFromOrbitViews(
           crops[vi],
           grads,
           vis,
+          pxScratch,
           randBg,
           0.14,
           0.04,
@@ -2071,7 +2340,7 @@ export function reconstructGaussianSplatFromOrbitViews(
   const opacities = new Float32Array(outCount);
   const colorsLinear = new Float32Array(outCount * 3);
   const exportSh1 = shDegree >= 1 && optimizeEpochs >= 12 ? new Float32Array(outCount * 9) : undefined;
-  const exportSh2 = shDegree >= 2 && optimizeEpochs >= 26 ? new Float32Array(outCount * 15) : undefined;
+  const exportSh2 = shDegree >= 2 && optimizeEpochs >= 20 ? new Float32Array(outCount * 15) : undefined;
 
   let outMinX = Infinity, outMaxX = -Infinity;
   let outMinY = Infinity, outMaxY = -Infinity;

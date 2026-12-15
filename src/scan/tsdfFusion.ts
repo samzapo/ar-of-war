@@ -435,6 +435,7 @@ export function carvePhotometricConcavities(
   normRgbas: readonly Uint8ClampedArray[],
   grid: GridSpec,
   maxPeelPasses = 4,
+  useViewAlphaMasks = true,
 ): VolumetricCarveResult {
   if (views.length < 4 || vh.occupiedVoxels < 28) {
     return { ...vh, mode: 'visual-hull', carvedConcavityVoxels: 0 };
@@ -461,7 +462,7 @@ export function carvePhotometricConcavities(
   });
 
   const alphas = views.map((v) =>
-    v.alphaMask && v.alphaMask.length === v.width * v.height ? v.alphaMask : null,
+    useViewAlphaMasks && v.alphaMask && v.alphaMask.length === v.width * v.height ? v.alphaMask : null,
   );
 
   const stepDist = Math.min(dx, dy, dz) * 1.3;

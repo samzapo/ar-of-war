@@ -80,6 +80,7 @@ import {
   TerrainPiece,
 } from '../src/types/game';
 import { detectAprilTags36h11, DetectedAprilTag } from '../src/vision/apriltagDetector';
+import { computeScaledSweepTarget } from '../src/vision/cameraTuning';
 import { extractRbriefDescriptor, rbriefSimilarity } from '../src/vision/learnedFeatures';
 import {
   calibrateIntrinsicsAndDistortionFromMultiTagFrames,
@@ -88,6 +89,7 @@ import {
   estimateCameraIntrinsics,
   getCameraCenterInBoard,
   projectBoardPoint,
+  sanitizeCameraIntrinsicsDistortion,
   unprojectPixelToPlaneZ,
 } from '../src/vision/pnpSolver';
 import { PoseTrackerFilter } from '../src/vision/poseFilter';
@@ -2705,6 +2707,213 @@ describe('Upgrade C: 3D terrain occlusion, FoundPose 2D-3D patch PnP, Render-and
     expect(
       Math.abs(Math.atan2(Math.sin(replayRes.units[0].yawRad - trueYaw), Math.cos(replayRes.units[0].yawRad - trueYaw))),
     ).toBeLessThan(0.22);
+  });
+
+  it('prevents hand-orbit off-coaster room clutter clouds in 3DGS scans, guards k2=-0.5 radial foldback, caps portrait sweep dims, and fast-paths single-unit 3DGS localization', async () => {
+    // 1. Runaway k2 = -0.5 radial foldback guard & intrinsics sanitizer
+    const portraitK: DistortedCameraIntrinsics = {
+      ...estimateCameraIntrinsics(360, 640, 62),
+      k1: 0.148,
+      k2: -0.5,
+    };
+    const pose0 = makeLookAtPose([0.05, -0.35, 0.25], [0.05, 0.0, 0.02]);
+    // Far off-board point (-0.355, -0.331, 0) must stay OUTSIDE the 360x640 image, never fold back inside.
+    const projOff = projectBoardPoint(pose0, portraitK, [-0.355, -0.331, 0]);
+    const insideFrame = projOff.u >= 0 && projOff.u < 360 && projOff.v >= 0 && projOff.v < 640;
+    expect(insideFrame).toBe(false);
+
+    const sanitizedBad = sanitizeCameraIntrinsicsDistortion(portraitK);
+    expect(sanitizedBad.k2).toBe(0);
+    expect(Math.abs(sanitizedBad.k1 ?? 0)).toBeLessThanOrEqual(0.22);
+
+    // Valid monotonic distortion passes through untouched
+    const validK: DistortedCameraIntrinsics = {
+      ...estimateCameraIntrinsics(640, 480, 65),
+      k1: -0.18,
+      k2: 0.05,
+    };
+    const sanitizedGood = sanitizeCameraIntrinsicsDistortion(validK);
+    expect(sanitizedGood.k1).toBe(-0.18);
+    expect(sanitizedGood.k2).toBe(0.05);
+
+    // 2. Portrait phone sweep target caps the longest dimension (height), not just width
+    const detPortraitK = estimateCameraIntrinsics(360, 640, 62);
+    const scaledPortrait = computeScaledSweepTarget(1080, 1920, 360, 640, detPortraitK, 720);
+    expect(scaledPortrait.height).toBe(720);
+    expect(scaledPortrait.width).toBe(405);
+    expect(scaledPortrait.intrinsics.fx).toBeCloseTo(detPortraitK.fx * (405 / 360), 4);
+
+    // 3. Hand-orbit 3DGS scan with varying room clutter (cyan box, wood desk, dark wall) behind each view:
+    //    must NOT grow a floating cloud above the 45 mm miniature!
+    const coasterTags = getScanCoasterTags('mini');
+    const volume: ScanVolume = { centerXM: 0, centerYM: 0, baseZM: 0, radiusM: 0.044, heightM: 0.11 };
+    const W = 128;
+    const H = 128;
+    const K = estimateCameraIntrinsics(W, H, 58);
+    const roomBgs: [number, number, number][] = [
+      [158, 134, 108], // beige wood desk
+      [30, 185, 195],  // bright cyan box
+      [52, 58, 64],    // dark cubicle wall
+      [145, 72, 68],   // reddish notebook
+    ];
+    const handOrbitViews: OrbitScanView[] = [];
+    for (let i = 0; i < 12; i++) {
+      const az = (i * Math.PI * 2) / 12;
+      const elev = (i % 2 === 0 ? 28 : 42) * (Math.PI / 180);
+      const r = 0.21;
+      const eye: [number, number, number] = [
+        Math.cos(az) * Math.cos(elev) * r,
+        Math.sin(az) * Math.cos(elev) * r,
+        0.02 + Math.sin(elev) * r,
+      ];
+      const pose = makeLookAtPose(eye, [0, 0, 0.03]);
+      const rgba = new Uint8ClampedArray(W * H * 4);
+      const bgCol = roomBgs[i % roomBgs.length];
+      const camC = getCameraCenterInBoard(pose);
+
+      for (let py = 0; py < H; py++) {
+        for (let px = 0; px < W; px++) {
+          const p4 = (py * W + px) * 4;
+          const floorPt = unprojectPixelToPlaneZ(pose, K, px + 0.5, py + 0.5, 0);
+          const onPaper = floorPt !== null && Math.hypot(floorPt[0], floorPt[1]) < 0.088;
+          rgba[p4] = onPaper ? 208 : bgCol[0];
+          rgba[p4 + 1] = onPaper ? 206 : bgCol[1];
+          rgba[p4 + 2] = onPaper ? 204 : bgCol[2];
+          rgba[p4 + 3] = 255;
+
+          if (floorPt) {
+            const dx = floorPt[0] - camC[0];
+            const dy = floorPt[1] - camC[1];
+            const dz = floorPt[2] - camC[2];
+            for (let s = 1; s <= 36; s++) {
+              const tRay = 0.35 + (s / 36) * 0.72;
+              const wx = camC[0] + dx * tRay;
+              const wy = camC[1] + dy * tRay;
+              const wz = camC[2] + dz * tRay;
+              // Solid 26 mm diameter x 45 mm tall silver/charcoal figurine
+              if (wz >= 0 && wz <= 0.045 && Math.hypot(wx, wy) <= 0.013) {
+                rgba[p4] = 88;
+                rgba[p4 + 1] = 92;
+                rgba[p4 + 2] = 98;
+                break;
+              }
+            }
+          }
+        }
+      }
+      handOrbitViews.push({
+        azimuthDeg: (az * 180) / Math.PI,
+        elevationDeg: (elev * 180) / Math.PI,
+        width: W,
+        height: H,
+        rgba,
+        intrinsics: K,
+        pose,
+      });
+    }
+
+    const scanRes = await runOrbitScanReconstruction(handOrbitViews, volume, 'mini', 'hand-orbit-no-cloud', {
+      outputFormat: 'gaussian-splat',
+      tagSpecs: coasterTags,
+      adaptiveResolution: false,
+      gridXY: 36,
+      gridZ: 48,
+      maxSplats: 3000,
+      optimizeEpochs: 6,
+    });
+    expect(scanRes.splatData).toBeDefined();
+    expect(scanRes.splatData!.count).toBeGreaterThan(150);
+    // True height is 45 mm — must stay compact (< 62 mm) with zero floating cloud above the head!
+    expect(scanRes.meshData.sizeM[2]).toBeGreaterThan(0.036);
+    expect(scanRes.meshData.sizeM[2]).toBeLessThan(0.062);
+
+    // 4. Single-unit 3DGS fast-path skips DINOv2 loading even when useDinov2=true & templates exist
+    const parsedSplat = await parseGlbToBoardObject(scanRes.glbBuffer);
+    const splatBuf = extractGaussianSplatBuffersFromObject(parsedSplat.object)!;
+    const rawMap = new Map<string, Uint8ClampedArray>();
+    const locPreset = getBoardPreset('letter-8.5x11');
+    const locK: DistortedCameraIntrinsics = { ...estimateCameraIntrinsics(128, 128, 52), k1: 0.148, k2: -0.5 };
+    const trueX = 0.04;
+    const trueY = -0.01;
+    const baseFrames = [0, 120, 240].map((deg, idx) => {
+      const a = (deg * Math.PI) / 180;
+      const pose = makeLookAtPose([Math.cos(a) * 0.28, Math.sin(a) * 0.28, 0.22], [trueX, trueY, 0]);
+      const bg = new Uint8ClampedArray(128 * 128 * 4);
+      for (let i = 0; i < bg.length; i += 4) { bg[i] = 228; bg[i + 1] = 228; bg[i + 2] = 226; bg[i + 3] = 255; }
+      const url = `data:image/raw;base64,fast-base-${idx}`;
+      rawMap.set(url, bg);
+      return { frameIndex: idx, width: 128, height: 128, intrinsics: locK, pose, jpegDataUrl: url };
+    });
+    const sweepFrames = [20, 140, 260].map((deg, idx) => {
+      const a = (deg * Math.PI) / 180;
+      const pose = makeLookAtPose([trueX + Math.cos(a) * 0.25, trueY + Math.sin(a) * 0.25, 0.2], [trueX, trueY, 0.02]);
+      const cleanK = sanitizeCameraIntrinsicsDistortion(locK);
+      const rend = rasterizeGaussianSplatBuffers(splatBuf, {
+        width: 128, height: 128, pose, intrinsics: cleanK,
+        objectPose: { xM: trueX, yM: trueY, zM: 0, yawRad: 0.4 },
+        backgroundRgba: [228, 228, 226, 255],
+        outputSrgb: true,
+      });
+      const url = `data:image/raw;base64,fast-sweep-${idx}`;
+      rawMap.set(url, rend.rgba);
+      return { frameIndex: idx, width: 128, height: 128, intrinsics: locK, pose, jpegDataUrl: url };
+    });
+    const fakeTok = new Array<number>(384).fill(1 / Math.sqrt(384));
+    const singleAsset: FoundPoseAssetMeta = {
+      id: 'asset-silver-1',
+      name: 'Silver Mini',
+      faction: 'Custom',
+      baseId: 'round-32',
+      heightM: 0.045,
+      footprintWidthM: 0.032,
+      footprintDepthM: 0.032,
+      colorHex: '#94a3b8',
+      silhouette: 'custom-glb',
+      glbHash: 'hash-silver-1',
+      templates: [{ elevationDeg: 35, yawRad: 0, embedding: fakeTok }],
+    };
+    const singleUnit: PlacedUnit = {
+      id: 'u-silver-1',
+      siteId: 's1',
+      assetId: singleAsset.id,
+      label: singleAsset.name,
+      xM: -0.04,
+      yM: 0.04,
+      zM: 0,
+      yawRad: 0,
+      baseId: singleAsset.baseId,
+      heightM: singleAsset.heightM,
+      footprintWidthM: singleAsset.footprintWidthM,
+      footprintDepthM: singleAsset.footprintDepthM,
+      colorHex: singleAsset.colorHex,
+      silhouette: 'custom-glb',
+      glbHash: singleAsset.glbHash,
+      confidence: 0.8,
+    };
+    const locRes = await executeLocalizationJob(
+      {
+        jobId: 'job-single-splat-fast',
+        siteId: 's1',
+        boardPresetId: locPreset.id,
+        supportPlanes: [],
+        baselineFrames: baseFrames,
+        sweepFrames,
+        candidateAssets: [singleAsset],
+        existingUnits: [singleUnit],
+        selectedUnitIds: [singleUnit.id],
+        useDinov2: true,
+      },
+      new DinoV2Matcher(),
+      'local-cpu',
+      undefined,
+      {
+        splatBuffersByKey: new Map([[singleAsset.glbHash!, splatBuf]]),
+        decodeDataUrl: async (url) => rawMap.get(url)!,
+      },
+    );
+    expect(locRes.diagnostics.dinov2Used).toBe(false);
+    expect(locRes.diagnostics.matchedUnits).toBe(1);
+    expect(Math.hypot(locRes.units[0].xM - trueX, locRes.units[0].yM - trueY)).toBeLessThan(0.012);
   });
 });
 

@@ -14,6 +14,17 @@ export interface RefinedMatteResult {
   backend: 'webgpu' | 'wasm' | 'grabcut-fallback';
 }
 
+// Precomputed bilateral color-weight LUT covering diffSq in [0, 20000] (sigma = 28 -> 2*sigma^2 = 1568).
+const BILAT_LUT_MAX = 20000;
+const BILAT_LUT_SHIFT = 4; // 16 units per bin -> 1251 entries
+const BILAT_LUT = new Float32Array((BILAT_LUT_MAX >> BILAT_LUT_SHIFT) + 2);
+{
+  const invColorSigmaSq = 1 / (2 * 28 * 28);
+  for (let i = 0; i < BILAT_LUT.length; i++) {
+    BILAT_LUT[i] = Math.exp(-(i << BILAT_LUT_SHIFT) * invColorSigmaSq);
+  }
+}
+
 /**
  * Deterministic pure-TS GrabCut-style color GMM + edge-preserving bilateral matte refiner.
  * Refines a coarse binary foreground mask against an RGBA image within an optional ROI.
@@ -29,10 +40,35 @@ export function refineInstanceMatteFallback(
   const alphaMask = new Float32Array(n);
   const outMask = new Uint8Array(n);
 
-  const x0 = Math.max(0, roi ? Math.floor(roi.x0) : 0);
-  const y0 = Math.max(0, roi ? Math.floor(roi.y0) : 0);
-  const x1 = Math.min(width - 1, roi ? Math.ceil(roi.x1) : width - 1);
-  const y1 = Math.min(height - 1, roi ? Math.ceil(roi.y1) : height - 1);
+  let x0 = Math.max(0, roi ? Math.floor(roi.x0) : 0);
+  let y0 = Math.max(0, roi ? Math.floor(roi.y0) : 0);
+  let x1 = Math.min(width - 1, roi ? Math.ceil(roi.x1) : width - 1);
+  let y1 = Math.min(height - 1, roi ? Math.ceil(roi.y1) : height - 1);
+
+  // When no explicit ROI is supplied, restrict GMM + bilateral work to the padded foreground bbox
+  // so distant room/table background pixels don't burn millions of bilateral ops.
+  if (!roi) {
+    let minX = width, maxX = -1, minY = height, maxY = -1;
+    for (let y = 0; y < height; y++) {
+      const row = y * width;
+      for (let x = 0; x < width; x++) {
+        if (roughMask[row + x] > 0) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (maxX < minX || maxY < minY) {
+      return { alphaMask, mask: outMask, backend: 'grabcut-fallback' };
+    }
+    const pad = Math.max(12, Math.round(Math.min(width, height) * 0.04));
+    x0 = Math.max(0, minX - pad);
+    y0 = Math.max(0, minY - pad);
+    x1 = Math.min(width - 1, maxX + pad);
+    y1 = Math.min(height - 1, maxY + pad);
+  }
   if (x1 <= x0 || y1 <= y0) {
     return { alphaMask, mask: outMask, backend: 'grabcut-fallback' };
   }
@@ -76,10 +112,15 @@ export function refineInstanceMatteFallback(
     for (let x = x0; x <= x1; x++) {
       const idx = row + x;
       const p = idx * 4;
+      const dr = rgba[p];
+      const dg = rgba[p + 1];
+      const db = rgba[p + 2];
       if (roughMask[idx] > 0) {
-        fgVar += (rgba[p] - fgR) ** 2 + (rgba[p + 1] - fgG) ** 2 + (rgba[p + 2] - fgB) ** 2;
+        const er = dr - fgR, eg = dg - fgG, eb = db - fgB;
+        fgVar += er * er + eg * eg + eb * eb;
       } else {
-        bgVar += (rgba[p] - bgR) ** 2 + (rgba[p + 1] - bgG) ** 2 + (rgba[p + 2] - bgB) ** 2;
+        const er = dr - bgR, eg = dg - bgG, eb = db - bgB;
+        bgVar += er * er + eg * eg + eb * eb;
       }
     }
   }
@@ -98,44 +139,66 @@ export function refineInstanceMatteFallback(
     for (let x = x0; x <= x1; x++) {
       const idx = row + x;
       const p = idx * 4;
-      const dFg = ((rgba[p] - fgR) ** 2 + (rgba[p + 1] - fgG) ** 2 + (rgba[p + 2] - fgB) ** 2) * invFgVar;
-      const dBg = ((rgba[p] - bgR) ** 2 + (rgba[p + 1] - bgG) ** 2 + (rgba[p + 2] - bgB) ** 2) * invBgVar;
-      const colorProb = 1 / (1 + Math.exp(Math.max(-10, Math.min(10, (dFg - dBg) * 0.5))));
+      const r = rgba[p], g = rgba[p + 1], b = rgba[p + 2];
+      const fr = r - fgR, fg = g - fgG, fb = b - fgB;
+      const br = r - bgR, bg = g - bgG, bb = b - bgB;
+      const dFg = (fr * fr + fg * fg + fb * fb) * invFgVar;
+      const dBg = (br * br + bg * bg + bb * bb) * invBgVar;
+      const logitArg = (dFg - dBg) * 0.5;
+      const colorProb = logitArg > 10 ? 0 : logitArg < -10 ? 1 : 1 / (1 + Math.exp(logitArg));
       const prior = roughMask[idx] > 0 ? 0.85 : 0.15;
       cur[rRow + (x - x0)] = 0.65 * prior + 0.35 * colorProb;
     }
   }
 
-  // Two iterations of edge-preserving bilateral smoothing inside ROI.
-  const invColorSigmaSq = 1 / (2 * 28 * 28);
+  // Two iterations of edge-preserving bilateral smoothing inside ROI using fast LUT.
   for (let iter = 0; iter < 2; iter++) {
     for (let ly = 0; ly < rh; ly++) {
       const y = y0 + ly;
       const rRow = ly * rw;
+      const yRow = y * width;
       for (let lx = 0; lx < rw; lx++) {
+        const cVal = cur[rRow + lx];
+        // Fast skip for uniform interior background/foreground where 4-neighbors match closely
+        if (ly > 0 && ly < rh - 1 && lx > 0 && lx < rw - 1) {
+          if (
+            Math.abs(cur[rRow + lx - 1] - cVal) < 0.015 &&
+            Math.abs(cur[rRow + lx + 1] - cVal) < 0.015 &&
+            Math.abs(cur[rRow - rw + lx] - cVal) < 0.015 &&
+            Math.abs(cur[rRow + rw + lx] - cVal) < 0.015
+          ) {
+            next[rRow + lx] = cVal;
+            continue;
+          }
+        }
         const x = x0 + lx;
-        const cp = (y * width + x) * 4;
+        const cp = (yRow + x) * 4;
         const cr = rgba[cp];
         const cg = rgba[cp + 1];
         const cb = rgba[cp + 2];
 
         let wSum = 1.2;
-        let aSum = cur[rRow + lx] * 1.2;
+        let aSum = cVal * 1.2;
 
-        for (let dy = -1; dy <= 1; dy++) {
+        const dy0 = ly > 0 ? -1 : 0;
+        const dy1 = ly + 1 < rh ? 1 : 0;
+        const dx0 = lx > 0 ? -1 : 0;
+        const dx1 = lx + 1 < rw ? 1 : 0;
+        for (let dy = dy0; dy <= dy1; dy++) {
           const nly = ly + dy;
-          if (nly < 0 || nly >= rh) continue;
-          const ny = y0 + nly;
-          for (let dx = -1; dx <= 1; dx++) {
+          const nRow = (y0 + nly) * width;
+          const nrRow = nly * rw;
+          for (let dx = dx0; dx <= dx1; dx++) {
             if (dx === 0 && dy === 0) continue;
             const nlx = lx + dx;
-            if (nlx < 0 || nlx >= rw) continue;
-            const nx = x0 + nlx;
-            const np = (ny * width + nx) * 4;
-            const diffSq = (rgba[np] - cr) ** 2 + (rgba[np + 1] - cg) ** 2 + (rgba[np + 2] - cb) ** 2;
-            const w = Math.exp(-diffSq * invColorSigmaSq);
+            const np = (nRow + x0 + nlx) * 4;
+            const dr = rgba[np] - cr;
+            const dg = rgba[np + 1] - cg;
+            const db = rgba[np + 2] - cb;
+            const diffSq = dr * dr + dg * dg + db * db;
+            const w = diffSq >= BILAT_LUT_MAX ? 0 : BILAT_LUT[diffSq >> BILAT_LUT_SHIFT];
             wSum += w;
-            aSum += w * cur[nly * rw + nlx];
+            aSum += w * cur[nrRow + nlx];
           }
         }
         next[rRow + lx] = aSum / wSum;

@@ -96,6 +96,47 @@ export function undistortPixelToNormalized(
   return [xd * scale, yd * scale];
 }
 
+/**
+ * Sanitizes Brown-Conrady radial distortion `(k1, k2)` so non-monotonic or runaway
+ * online calibration values (e.g. `k2 = -0.5` from unconstrained planar tags) cannot
+ * fold off-board 3D points back into the image center.
+ */
+export function sanitizeCameraIntrinsicsDistortion(
+  K: DistortedCameraIntrinsics,
+): DistortedCameraIntrinsics {
+  const k1 = Number.isFinite(K.k1) ? K.k1! : 0;
+  const k2 = Number.isFinite(K.k2) ? K.k2! : 0;
+  if (k1 === 0 && k2 === 0) return K;
+
+  const rxMax = Math.max(K.cx, Math.max(1, K.width) - K.cx) / Math.max(1, K.fx);
+  const ryMax = Math.max(K.cy, Math.max(1, K.height) - K.cy) / Math.max(1, K.fy);
+  const r2Max = Math.min(2.0, rxMax * rxMax + ryMax * ryMax);
+  // Check monotonicity d(r * (1 + k1*r^2 + k2*r^4))/dr = 1 + 3*k1*r^2 + 5*k2*r^4 across [0, 1.15 * rMax].
+  let monotonic = Math.abs(k1) <= 0.35 && Math.abs(k2) <= 0.25;
+  if (monotonic) {
+    for (const frac of [0.5, 0.8, 1.0, 1.25]) {
+      const r2 = r2Max * frac;
+      const r4 = r2 * r2;
+      const radial = 1 + k1 * r2 + k2 * r4;
+      const df = 1 + 3 * k1 * r2 + 5 * k2 * r4;
+      if (radial < 0.35 || df < 0.25) {
+        monotonic = false;
+        break;
+      }
+    }
+  }
+  if (monotonic) return K;
+
+  // Drop runaway quartic k2 and clamp quadratic k1 to a physically monotonic range.
+  const safeK1 = Math.max(-0.22, Math.min(0.22, k1));
+  const safeDf = 1 + 3 * safeK1 * r2Max * 1.25;
+  return {
+    ...K,
+    k1: safeDf >= 0.35 ? safeK1 : 0,
+    k2: 0,
+  };
+}
+
 /** Projects a 3D board point (meters, Z-up) into camera pixel coordinates (supporting optional k1, k2). */
 export function projectBoardPoint(
   pose: BoardCameraPose,
@@ -118,7 +159,19 @@ export function projectBoardPoint(
   const xn = xCam / zCam;
   const yn = yCam / zCam;
   const r2 = xn * xn + yn * yn;
-  const radial = 1 + k1 * r2 + k2 * r2 * r2;
+  const r4 = r2 * r2;
+  const radial = 1 + k1 * r2 + k2 * r4;
+  const df = 1 + 3 * k1 * r2 + 5 * k2 * r4;
+  // Guard against Brown-Conrady polynomial foldback: only when the radial curve actually
+  // flattens or turns non-monotonic (radial <= 0.25 or d(r*radial)/dr <= 0.15) fall back to
+  // monotonic pinhole projection so outside-FOV 3D points can never fold back into the image.
+  if (radial <= 0.25 || df <= 0.15) {
+    return {
+      u: K.fx * xn + K.cx,
+      v: K.fy * yn + K.cy,
+      zCam,
+    };
+  }
   return {
     u: K.fx * xn * radial + K.cx,
     v: K.fy * yn * radial + K.cy,

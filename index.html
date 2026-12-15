@@ -107,6 +107,9 @@
         <!-- Selected piece(s) action bar -->
         <div id="selection-bar" class="hidden">
           <span id="selection-label" class="selection-label">Selected</span>
+          <button id="btn-selected-locate" class="btn btn-primary hidden" title="Locate this moved model with 3 crisp AprilTag-locked photos">Locate 3&times;</button>
+          <button id="btn-selected-finetune" class="btn btn-ok hidden" title="Remove remaining mm/degree error using 1-3 close-up photos">Fine-Tune</button>
+          <button id="btn-selected-flip180" class="btn btn-secondary hidden" title="Rotate selected model 180 degrees">180&deg;</button>
           <button id="btn-selected-edit" class="btn btn-secondary">Edit</button>
           <button id="btn-selected-remove" class="btn btn-danger">Remove</button>
           <button id="btn-selected-clear" class="icon-btn" aria-label="Clear selection">&times;</button>
@@ -118,13 +121,22 @@
           <button id="btn-tool-done" class="btn btn-secondary">Done</button>
         </div>
 
-        <!-- Hold-to-Sync Pan Instruction & Parallax Progress HUD -->
+        <!-- Guided Curated Shot & Hold-to-Sync Progress HUD -->
         <div id="sync-guide-hud" class="sync-guide-hud hidden" role="status" aria-live="polite">
           <div class="sync-guide-row">
             <span id="sync-guide-dot" class="sync-guide-dot"></span>
             <strong id="sync-guide-title">Pan around glowing ring</strong>
+            <span id="sync-guide-lock" class="sync-guide-lock hidden">0 tags</span>
           </div>
           <div id="sync-guide-sub" class="sync-guide-sub">Keep target centered &amp; slide camera sideways while holding</div>
+          <div id="sync-guide-controls" class="sync-guide-controls hidden">
+            <div id="sync-guide-shots" class="sync-guide-shots"></div>
+            <div class="sync-guide-actions">
+              <button id="btn-sync-snap" type="button" class="chip chip-accent">Snap</button>
+              <button id="btn-sync-finish" type="button" class="chip chip-active hidden">Run Now</button>
+              <button id="btn-sync-cancel" type="button" class="chip">Cancel</button>
+            </div>
+          </div>
         </div>
 
         <!-- Bottom-right action stack: AR/Table view toggle above Locate/Sync -->

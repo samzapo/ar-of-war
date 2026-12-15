@@ -49,7 +49,32 @@ import {
   rasterizeGaussianSplatBuffers,
   subsampleGaussianSplatBuffers,
 } from '../src/render/splatRasterizer';
-import { refineSplatPoseIComMa } from '../src/pose/splatPoseRefiner';
+import {
+  allocPoseEvalScratch,
+  buildPreparedRoiFrames,
+  evaluatePoseGaussNewton,
+  refineSplatPoseIComMa,
+  selectRoiFrameSpecs,
+  solveLmStep3x3,
+} from '../src/pose/splatPoseRefiner';
+import {
+  computeFrameSharpnessScore,
+  evaluateCuratedViewpointCandidate,
+  triangulateReticleTargetOnPlane,
+} from '../src/pose/syncSweep';
+import {
+  buildWebGpuPoseUniforms,
+  packSplatsForWebGpu,
+  PROJECT_SPLATS_WGSL,
+  RASTER_GN_WGSL,
+  refineSplatPoseAsync,
+} from '../src/pose/webgpuSplatRefiner';
+import {
+  decodeXFeatOutputTensors,
+  matchKeypointsTo3dBank,
+  solvePlanarSe2RansacFrom2d3d,
+} from '../src/pose/xfeatKeypointPnp';
+import { computePromptFrom3dTarget, segmentPromptedRoiFallback } from '../src/pose/promptedSegmenter';
 import { alignRelativeDepthToMetricPlane, precomputeDepthMapsForViews } from '../src/scan/depthEstimator';
 import { buildFastViewProjectors, computeVisualHullField } from '../src/scan/tsdfFusion';
 import {
@@ -2914,6 +2939,315 @@ describe('Upgrade C: 3D terrain occlusion, FoundPose 2D-3D patch PnP, Render-and
     expect(locRes.diagnostics.dinov2Used).toBe(false);
     expect(locRes.diagnostics.matchedUnits).toBe(1);
     expect(Math.hypot(locRes.units[0].xM - trueX, locRes.units[0].yM - trueY)).toBeLessThan(0.012);
+  });
+
+  it('validates SOTA Gauss-Newton/LM + Sobel edges, WebGPU compute packing, XFeat 2D-3D SE(2) PnP, SlimSAM prompted fallback, curated AprilTag shots, 3-photo reticle locate, and mask-free Fine-Tune', async () => {
+    // 1. Exact 3x3 & 2x2 Levenberg-Marquardt linear solver
+    const step3 = solveLmStep3x3([4, 0, 0, 5, 0, 10], [-8, 10, -20], 0, true);
+    expect(step3).not.toBeNull();
+    expect(step3![0]).toBeCloseTo(2, 4);
+    expect(step3![1]).toBeCloseTo(-2, 4);
+    expect(step3![2]).toBeCloseTo(2, 4);
+    const step2 = solveLmStep3x3([4, 0, 0, 5, 0, 10], [-8, 10, -20], 0, false);
+    expect(step2![2]).toBe(0);
+
+    // 2. Build an asymmetric painted 3DGS model for LM Jacobian, WebGPU packing, 3-photo reticle locate, and Fine-Tune
+    const pts: Array<{ x: number; y: number; z: number; r: number; g: number; b: number }> = [];
+    for (let iz = 0; iz < 5; iz++) {
+      const z = 0.005 + iz * 0.009;
+      for (let ix = -3; ix <= 3; ix++) {
+        for (let iy = -2; iy <= 2; iy++) {
+          if (ix > 1 && iy > 0 && z > 0.025) continue;
+          const lx = ix * 0.0065;
+          const ly = iy * 0.0065;
+          pts.push({
+            x: lx,
+            y: ly,
+            z,
+            r: lx > 0.004 ? 0.92 : lx < -0.004 ? 0.22 : 0.72,
+            g: lx > 0.004 ? 0.34 : lx < -0.004 ? 0.65 : 0.72,
+            b: lx > 0.004 ? 0.12 : lx < -0.004 ? 0.85 : 0.75,
+          });
+        }
+      }
+    }
+    const splatBuf = {
+      count: pts.length,
+      centers: new Float32Array(pts.flatMap((p) => [p.x, p.y, p.z])),
+      covariances: new Float32Array(pts.flatMap(() => [2.2e-5, 0, 0, 2.2e-5, 0, 2.2e-5])),
+      colorsRgba: new Uint8ClampedArray(
+        pts.flatMap((p) => [Math.round(p.r * 255), Math.round(p.g * 255), Math.round(p.b * 255), 235]),
+      ),
+    };
+
+    const W = 144;
+    const H = 144;
+    const K = estimateCameraIntrinsics(W, H, 46);
+    const trueX = 0.05;
+    const trueY = -0.02;
+    const trueYaw = 0.65;
+
+    const rawMap = new Map<string, Uint8ClampedArray>();
+    const threeShots = [15, 110, 225].map((deg, idx) => {
+      const a = (deg * Math.PI) / 180;
+      const pose = makeLookAtPose(
+        [trueX + Math.cos(a) * 0.24, trueY + Math.sin(a) * 0.24, 0.17],
+        [trueX, trueY, 0.022],
+      );
+      pose.visibleTagIds = [10, 11];
+      pose.reprojErrorPx = 0.6;
+      const rend = rasterizeGaussianSplatBuffers(splatBuf, {
+        width: W,
+        height: H,
+        pose,
+        intrinsics: K,
+        objectPose: { xM: trueX, yM: trueY, zM: 0, yawRad: trueYaw },
+        backgroundRgba: [28, 32, 38, 255],
+        outputSrgb: true,
+      });
+      const url = `data:image/raw;base64,sota-shot-${idx}`;
+      rawMap.set(url, rend.rgba);
+      return { frameIndex: idx, width: W, height: H, intrinsics: K, pose, jpegDataUrl: url, rgba: rend.rgba };
+    });
+
+    // 3. Verify forward-mode Gauss-Newton analytical gradient direction matches numerical finite differences!
+    const maskFreeFrames = threeShots.map((s) => ({
+      width: W,
+      height: H,
+      rgba: s.rgba,
+      mask: new Uint8Array(W * H),
+      intrinsics: K,
+      pose: s.pose,
+    }));
+    const specs = selectRoiFrameSpecs(maskFreeFrames, {
+      initialX: trueX + 0.008,
+      initialY: trueY - 0.006,
+      zM: 0,
+      initialYawRad: trueYaw + 0.18,
+      widthM: 0.05,
+      depthM: 0.035,
+      heightM: 0.048,
+      mode: 'finetune',
+      maskFree: true,
+    }, 0.025);
+    const prep = buildPreparedRoiFrames(specs, 64);
+    const scratch = allocPoseEvalScratch(splatBuf.count, 64 * 64);
+    const px0 = trueX + 0.007;
+    const py0 = trueY - 0.006;
+    const pw0 = trueYaw + 0.15;
+    const ev0 = evaluatePoseGaussNewton(splatBuf, prep, scratch, px0, py0, 0, pw0, true, false, true, true);
+    const epsX = 0.0005;
+    const fdX =
+      (evaluatePoseGaussNewton(splatBuf, prep, scratch, px0 + epsX, py0, 0, pw0, false, false, true, true).loss -
+        evaluatePoseGaussNewton(splatBuf, prep, scratch, px0 - epsX, py0, 0, pw0, false, false, true, true).loss) /
+      (2 * epsX);
+    expect(Math.sign(ev0.g[0])).toBe(Math.sign(fdX));
+    expect(ev0.H[0]).toBeGreaterThan(0);
+    expect(ev0.H[3]).toBeGreaterThan(0);
+    expect(ev0.H[5]).toBeGreaterThan(0);
+
+    // 4. WebGPU compute buffer packing, 160-byte uniform alignment, WGSL entry points, and async fallback
+    const packed = packSplatsForWebGpu(splatBuf);
+    expect(packed.count).toBe(splatBuf.count);
+    expect(packed.centersAndAlpha.length).toBe(splatBuf.count * 4);
+    const uniforms = buildWebGpuPoseUniforms(prep[0], splatBuf.count, px0, py0, 0, pw0, [1, 1, 1], true, true, true, 1 / 3);
+    expect(uniforms.byteLength).toBe(160);
+    expect(PROJECT_SPLATS_WGSL).toContain('@compute @workgroup_size(64)');
+    expect(RASTER_GN_WGSL).toContain('@compute @workgroup_size(8, 8)');
+    const asyncRes = await refineSplatPoseAsync(splatBuf, maskFreeFrames, {
+      initialX: trueX + 0.01,
+      initialY: trueY - 0.008,
+      zM: 0,
+      initialYawRad: trueYaw + 0.22,
+      widthM: 0.05,
+      depthM: 0.035,
+      heightM: 0.048,
+      mode: 'finetune',
+      maskFree: true,
+    });
+    expect(Math.hypot(asyncRes.xM - trueX, asyncRes.yM - trueY)).toBeLessThan(0.005);
+    expect(Math.abs(Math.atan2(Math.sin(asyncRes.yawRad - trueYaw), Math.cos(asyncRes.yawRad - trueYaw)))).toBeLessThan(0.15);
+
+    // 5. Curated AprilTag-locked viewpoint gating & 3-ray reticle triangulation
+    const sharpScore = computeFrameSharpnessScore(threeShots[0].rgba, W, H);
+    const flatRgba = new Uint8ClampedArray(W * H * 4).fill(120);
+    expect(sharpScore).toBeGreaterThan(computeFrameSharpnessScore(flatRgba, W, H) + 5);
+
+    const noTagPose: BoardCameraPose = { ...threeShots[0].pose, visibleTagIds: [] };
+    expect(
+      evaluateCuratedViewpointCandidate('single-locate', [], noTagPose, 50, null, 1000).reason,
+    ).toBe('no-tag');
+    expect(
+      evaluateCuratedViewpointCandidate('single-locate', [], threeShots[0].pose, 50, null, 1000).accepted,
+    ).toBe(true);
+    expect(
+      evaluateCuratedViewpointCandidate('single-locate', [threeShots[0].pose], threeShots[0].pose, 50, { centerXM: trueX, centerYM: trueY, centerZM: 0 }, 1000).reason,
+    ).toBe('too-close-angle');
+    expect(
+      evaluateCuratedViewpointCandidate('single-locate', [threeShots[0].pose], threeShots[1].pose, 50, { centerXM: trueX, centerYM: trueY, centerZM: 0 }, 1000).accepted,
+    ).toBe(true);
+
+    const tri = triangulateReticleTargetOnPlane(threeShots, 0.022);
+    expect(tri).not.toBeNull();
+    expect(Math.hypot(tri!.xM - trueX, tri!.yM - trueY)).toBeLessThan(0.004);
+
+    // 6. Single-Model 3-Photo Reticle Locate (ZERO baseline!) + Post-Placement Fine-Tune via executeLocalizationJob
+    const asset: FoundPoseAssetMeta = {
+      id: 'sota-asset-1',
+      name: 'SOTA Mini',
+      faction: 'Custom',
+      baseId: 'oval-60x35',
+      heightM: 0.048,
+      footprintWidthM: 0.048,
+      footprintDepthM: 0.032,
+      colorHex: '#ef4444',
+      silhouette: 'custom-glb',
+      glbHash: 'hash-sota-1',
+    };
+    const placedMoved: PlacedUnit = {
+      id: 'u-sota-1',
+      siteId: 's1',
+      assetId: asset.id,
+      label: asset.name,
+      xM: -0.15,
+      yM: 0.12,
+      zM: 0,
+      yawRad: trueYaw - 2.1,
+      baseId: asset.baseId,
+      heightM: asset.heightM,
+      footprintWidthM: asset.footprintWidthM,
+      footprintDepthM: asset.footprintDepthM,
+      colorHex: asset.colorHex,
+      silhouette: 'custom-glb',
+      glbHash: asset.glbHash,
+      confidence: 0.8,
+    };
+
+    const locate3Res = await executeLocalizationJob(
+      {
+        jobId: 'job-sota-3shot-nobase',
+        siteId: 's1',
+        boardPresetId: 'letter-8.5x11',
+        supportPlanes: [],
+        baselineFrames: [],
+        sweepFrames: threeShots.map(({ rgba: _r, ...rest }) => rest),
+        candidateAssets: [asset],
+        existingUnits: [placedMoved],
+        selectedUnitIds: [placedMoved.id],
+        useDinov2: false,
+      },
+      new DinoV2Matcher(),
+      'local-cpu',
+      undefined,
+      {
+        splatBuffersByKey: new Map([[asset.glbHash!, splatBuf]]),
+        localizationMode: 'single-reticle',
+        reticleSeedM: { xM: tri!.xM + 0.008, yM: tri!.yM - 0.006, zM: 0 },
+        decodeDataUrl: async (url) => rawMap.get(url)!,
+      },
+    );
+    expect(locate3Res.diagnostics.matchedUnits).toBe(1);
+    expect(Math.hypot(locate3Res.units[0].xM - trueX, locate3Res.units[0].yM - trueY)).toBeLessThan(0.008);
+    expect(
+      Math.abs(Math.atan2(Math.sin(locate3Res.units[0].yawRad - trueYaw), Math.cos(locate3Res.units[0].yawRad - trueYaw))),
+    ).toBeLessThan(0.2);
+
+    const slightlyOffUnit: PlacedUnit = {
+      ...placedMoved,
+      xM: trueX + 0.011,
+      yM: trueY - 0.009,
+      yawRad: trueYaw + 0.24,
+    };
+    const fineRes = await executeLocalizationJob(
+      {
+        jobId: 'job-sota-finetune',
+        siteId: 's1',
+        boardPresetId: 'letter-8.5x11',
+        supportPlanes: [],
+        baselineFrames: [],
+        sweepFrames: threeShots.map(({ rgba: _r, ...rest }) => rest),
+        candidateAssets: [asset],
+        existingUnits: [slightlyOffUnit],
+        selectedUnitIds: [slightlyOffUnit.id],
+        useDinov2: false,
+      },
+      new DinoV2Matcher(),
+      'local-cpu',
+      undefined,
+      {
+        splatBuffersByKey: new Map([[asset.glbHash!, splatBuf]]),
+        localizationMode: 'finetune',
+        decodeDataUrl: async (url) => rawMap.get(url)!,
+      },
+    );
+    expect(fineRes.diagnostics.matchedUnits).toBe(1);
+    expect(Math.hypot(fineRes.units[0].xM - trueX, fineRes.units[0].yM - trueY)).toBeLessThan(0.005);
+    expect(
+      Math.abs(Math.atan2(Math.sin(fineRes.units[0].yawRad - trueYaw), Math.cos(fineRes.units[0].yawRad - trueYaw))),
+    ).toBeLessThan(0.15);
+
+    // 7. XFeat tensor decoder, spatial-distinct Lowe matcher, and 2-point planar SE(2) RANSAC PnP with 40% outliers
+    const cells = 60 * 80;
+    const descMap = new Float32Array(64 * cells);
+    const kpLogits = new Float32Array(65 * cells).fill(-4);
+    const relMap = new Float32Array(cells).fill(0.01);
+    const testCell = 10 * 80 + 15;
+    relMap[testCell] = 0.92;
+    kpLogits[27 * cells + testCell] = 6.0; // sub-pixel (3, 3) inside cell (15, 10) -> (123.5, 83.5)
+    for (let d = 0; d < 64; d++) descMap[d * cells + testCell] = d === 0 ? 3 : 0;
+    const decodedKps = decodeXFeatOutputTensors(descMap, kpLogits, relMap, 10);
+    expect(decodedKps.length).toBe(1);
+    expect(decodedKps[0].u).toBeCloseTo(123.5, 3);
+    expect(decodedKps[0].v).toBeCloseTo(83.5, 3);
+    expect(decodedKps[0].xfeatDesc![0]).toBeCloseTo(1.0, 4);
+
+    // Adjacent canonical views of the SAME 3D point must NOT cancel each other in matchKeypointsTo3dBank!
+    const dVecA = new Float32Array(64); dVecA[0] = 1;
+    const dVecB = new Float32Array(64); dVecB[1] = 1;
+    const multiViewBank = [
+      { u: 80, v: 80, score: 0.9, xfeatDesc: dVecA, lx: 0.01, ly: 0.0, lz: 0.02, canonicalViewAzRad: 0 },
+      { u: 82, v: 80, score: 0.9, xfeatDesc: dVecA, lx: 0.011, ly: 0.001, lz: 0.02, canonicalViewAzRad: 0.5 },
+      { u: 40, v: 40, score: 0.9, xfeatDesc: dVecB, lx: -0.02, ly: 0.01, lz: 0.03, canonicalViewAzRad: 1.0 },
+    ];
+    const matched = matchKeypointsTo3dBank([{ u: 50, v: 50, score: 0.9, xfeatDesc: dVecA }], threeShots[0].pose, K, multiViewBank, 0.7);
+    expect(matched.length).toBe(1);
+
+    // Planar SE(2) RANSAC PnP with 8 exact 2D-3D correspondences + 5 gross outliers
+    const cosT = Math.cos(trueYaw);
+    const sinT = Math.sin(trueYaw);
+    const localPts: Array<[number, number, number]> = [
+      [-0.02, -0.012, 0.01], [0.02, -0.012, 0.01], [-0.018, 0.012, 0.025], [0.018, 0.012, 0.025],
+      [0.0, -0.015, 0.038], [0.0, 0.015, 0.038], [-0.012, 0.0, 0.044], [0.015, 0.006, 0.018],
+    ];
+    const corrs = localPts.map(([lx, ly, lz], idx) => {
+      const f = threeShots[idx % threeShots.length];
+      const wx = trueX + cosT * lx - sinT * ly;
+      const wy = trueY + sinT * lx + cosT * ly;
+      const p = projectBoardPoint(f.pose, K, [wx, wy, lz]);
+      return { u: p.u, v: p.v, pose: f.pose, intrinsics: K, lx, ly, lz, similarity: 0.92 };
+    });
+    for (let o = 0; o < 5; o++) {
+      corrs.push({ u: 15 + o * 25, v: 20 + o * 18, pose: threeShots[0].pose, intrinsics: K, lx: 0.02, ly: -0.01, lz: 0.02, similarity: 0.75 });
+    }
+    const pnpRes = solvePlanarSe2RansacFrom2d3d(corrs, 0, { backend: 'xfeat-webgpu' });
+    expect(pnpRes).not.toBeNull();
+    expect(pnpRes!.inliers).toBeGreaterThanOrEqual(7);
+    expect(Math.hypot(pnpRes!.xM - trueX, pnpRes!.yM - trueY)).toBeLessThan(0.003);
+    expect(Math.abs(Math.atan2(Math.sin(pnpRes!.yawRad - trueYaw), Math.cos(pnpRes!.yawRad - trueYaw)))).toBeLessThan(0.04);
+
+    // 8. Prompted local ROI segmentation (SlimSAM prompt generator + deterministic GrabCut fallback)
+    const prompt = computePromptFrom3dTarget(threeShots[0].pose, K, W, H, {
+      xM: trueX,
+      yM: trueY,
+      zM: 0,
+      radiusM: 0.028,
+      heightM: 0.048,
+    });
+    expect(prompt).not.toBeNull();
+    expect(prompt!.positivePoints.length).toBeGreaterThanOrEqual(1);
+    expect(prompt!.negativePoints.length).toBe(4);
+    const segOut = segmentPromptedRoiFallback(threeShots[0].rgba, W, H, prompt!.roi, prompt!.positivePoints);
+    expect(segOut.fgPixels).toBeGreaterThan(80);
   });
 });
 

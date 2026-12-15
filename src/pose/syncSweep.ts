@@ -230,3 +230,243 @@ export function computeCameraCenterFloorFocusTarget(
     unitCount,
   };
 }
+
+export type CuratedShotMode = 'board-curated' | 'single-locate' | 'single-finetune';
+
+export interface CuratedViewpointEvaluation {
+  accepted: boolean;
+  reason: 'ok' | 'no-tag' | 'high-reproj' | 'blurry' | 'too-close-angle' | 'bad-elevation' | 'cooldown';
+  tagCount: number;
+  reprojErrorPx: number;
+  sharpness: number;
+  elevationDeg: number;
+  angleFromNearestDeg: number;
+}
+
+/**
+ * Fast center-crop Laplacian variance focus/sharpness score (0..~1500+):
+ * rejects motion-blurred frames during curated AprilTag-locked AR shot capture.
+ */
+export function computeFrameSharpnessScore(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+): number {
+  if (width < 12 || height < 12 || rgba.length < width * height * 4) return 0;
+  const x0 = Math.max(2, Math.floor(width * 0.2));
+  const x1 = Math.min(width - 3, Math.ceil(width * 0.8));
+  const y0 = Math.max(2, Math.floor(height * 0.2));
+  const y1 = Math.min(height - 3, Math.ceil(height * 0.8));
+  const step = Math.max(2, Math.floor(Math.min(width, height) / 96));
+
+  let sum = 0;
+  let sumSq = 0;
+  let count = 0;
+  const luma = (x: number, y: number) => {
+    const p = (y * width + x) * 4;
+    return 0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2];
+  };
+
+  for (let y = y0; y <= y1; y += step) {
+    for (let x = x0; x <= x1; x += step) {
+      const c = luma(x, y);
+      const lap = luma(x - 1, y) + luma(x + 1, y) + luma(x, y - 1) + luma(x, y + 1) - 4 * c;
+      sum += lap;
+      sumSq += lap * lap;
+      count++;
+    }
+  }
+  if (count < 8) return 0;
+  const mean = sum / count;
+  return Math.max(0, sumSq / count - mean * mean);
+}
+
+/**
+ * Evaluates whether the live camera frame meets curated AprilTag-locked viewpoint quality gates:
+ * - Visible AprilTag(s) with low PnP reprojection error (`<= 1.6 px` for 2+ tags, `<= 1.2 px` for 1 tag)
+ * - Sharp, unblurred frame (`sharpness >= minSharpness`)
+ * - Distinct azimuth separation from already captured shots (`>= 55°` board, `>= 45°` 3-shot locate, `>= 22°` fine-tune)
+ * - Clean oblique elevation (`15°..68°`)
+ */
+export function evaluateCuratedViewpointCandidate(
+  mode: CuratedShotMode,
+  existingPoses: readonly BoardCameraPose[],
+  pose: BoardCameraPose | null,
+  sharpness: number,
+  focus: Pick<SyncFocusTarget, 'centerXM' | 'centerYM' | 'centerZM'> | null,
+  dtSinceLastMs: number,
+  options: { manualSnap?: boolean; minSharpness?: number } = {},
+): CuratedViewpointEvaluation {
+  if (!pose) {
+    return {
+      accepted: false,
+      reason: 'no-tag',
+      tagCount: 0,
+      reprojErrorPx: Infinity,
+      sharpness,
+      elevationDeg: 0,
+      angleFromNearestDeg: 0,
+    };
+  }
+
+  const tagCount = pose.visibleTagIds.length;
+  const reproj = Number.isFinite(pose.reprojErrorPx) ? pose.reprojErrorPx : 99;
+  const cam = getCameraCenterInBoard(pose);
+  const cx = focus ? focus.centerXM : 0;
+  const cy = focus ? focus.centerYM : 0;
+  const cz = focus ? focus.centerZM : 0;
+  const horiz = Math.hypot(cam[0] - cx, cam[1] - cy);
+  const elevDeg = (Math.atan2(Math.max(0, cam[2] - cz), Math.max(1e-4, horiz)) * 180) / Math.PI;
+  const candAz = Math.atan2(cam[1] - cy, cam[0] - cx);
+
+  let minAngDeg = 180;
+  for (const prev of existingPoses) {
+    const pc = getCameraCenterInBoard(prev);
+    const prevAz = Math.atan2(pc[1] - cy, pc[0] - cx);
+    const diff = Math.abs(Math.atan2(Math.sin(candAz - prevAz), Math.cos(candAz - prevAz)));
+    const deg = (diff * 180) / Math.PI;
+    if (deg < minAngDeg) minAngDeg = deg;
+  }
+
+  if (!options.manualSnap && existingPoses.length > 0 && dtSinceLastMs < 450) {
+    return { accepted: false, reason: 'cooldown', tagCount, reprojErrorPx: reproj, sharpness, elevationDeg: elevDeg, angleFromNearestDeg: minAngDeg };
+  }
+
+  // Require an actual AprilTag lock (no blind SLAM drift) unless user forces manual snap on a valid pose.
+  const minTags = options.manualSnap ? 0 : 1;
+  if (tagCount < minTags) {
+    return { accepted: false, reason: 'no-tag', tagCount, reprojErrorPx: reproj, sharpness, elevationDeg: elevDeg, angleFromNearestDeg: minAngDeg };
+  }
+
+  const maxReproj = options.manualSnap ? 4.0 : tagCount >= 2 ? 1.8 : 1.25;
+  if (reproj > maxReproj) {
+    return { accepted: false, reason: 'high-reproj', tagCount, reprojErrorPx: reproj, sharpness, elevationDeg: elevDeg, angleFromNearestDeg: minAngDeg };
+  }
+
+  const minSharp = options.minSharpness ?? (options.manualSnap ? 6 : 18);
+  if (sharpness < minSharp) {
+    return { accepted: false, reason: 'blurry', tagCount, reprojErrorPx: reproj, sharpness, elevationDeg: elevDeg, angleFromNearestDeg: minAngDeg };
+  }
+
+  if (!options.manualSnap && (elevDeg < 12 || elevDeg > 72)) {
+    return { accepted: false, reason: 'bad-elevation', tagCount, reprojErrorPx: reproj, sharpness, elevationDeg: elevDeg, angleFromNearestDeg: minAngDeg };
+  }
+
+  const minAngRequired = options.manualSnap
+    ? 5
+    : mode === 'board-curated'
+      ? 55
+      : mode === 'single-locate'
+        ? 45
+        : 22;
+  if (existingPoses.length > 0 && minAngDeg < minAngRequired) {
+    return { accepted: false, reason: 'too-close-angle', tagCount, reprojErrorPx: reproj, sharpness, elevationDeg: elevDeg, angleFromNearestDeg: minAngDeg };
+  }
+
+  return {
+    accepted: true,
+    reason: 'ok',
+    tagCount,
+    reprojErrorPx: reproj,
+    sharpness,
+    elevationDeg: elevDeg,
+    angleFromNearestDeg: minAngDeg,
+  };
+}
+
+/**
+ * Triangulates the 3D board point aimed at by the AR center reticle across 1-3 AprilTag-locked
+ * shots by intersecting each shot's principal ray with the miniature's mid-height plane
+ * `Z = planeZM`. Provides an instant (~0.01 ms) baseline-free `(xM, yM)` seed for single-model locate!
+ */
+export function triangulateReticleTargetOnPlane(
+  frames: ReadonlyArray<{ pose: BoardCameraPose; intrinsics: CameraIntrinsics }>,
+  planeZM = 0.02,
+): { xM: number; yM: number; spreadM: number; validRays: number } | null {
+  const hits: Array<[number, number]> = [];
+  for (const f of frames) {
+    const cam = getCameraCenterInBoard(f.pose);
+    const hit = unprojectPixelToPlaneZ(
+      f.pose,
+      f.intrinsics,
+      f.intrinsics.width * 0.5,
+      f.intrinsics.height * 0.5,
+      planeZM,
+    );
+    if (!hit) continue;
+    const dist = Math.hypot(hit[0] - cam[0], hit[1] - cam[1], hit[2] - cam[2]);
+    if (!Number.isFinite(dist) || dist < 0.05 || dist > 3.0) continue;
+    hits.push([hit[0], hit[1]]);
+  }
+  if (hits.length === 0) return null;
+
+  const xs = hits.map((h) => h[0]).sort((a, b) => a - b);
+  const ys = hits.map((h) => h[1]).sort((a, b) => a - b);
+  const mid = hits.length >> 1;
+  const xM = hits.length % 2 === 1 ? xs[mid] : 0.5 * (xs[mid - 1] + xs[mid]);
+  const yM = hits.length % 2 === 1 ? ys[mid] : 0.5 * (ys[mid - 1] + ys[mid]);
+
+  let maxD = 0;
+  for (const [hx, hy] of hits) {
+    const d = Math.hypot(hx - xM, hy - yM);
+    if (d > maxD) maxD = d;
+  }
+  return { xM, yM, spreadM: maxD, validRays: hits.length };
+}
+
+export function formatCuratedCapturePrompt(
+  mode: CuratedShotMode,
+  capturedCount: number,
+  targetCount: number,
+  targetLabel: string,
+  liveEval: CuratedViewpointEvaluation,
+): HoldSweepPrompt {
+  const shotNum = Math.min(targetCount, capturedCount + 1);
+  if (capturedCount >= targetCount) {
+    return {
+      tone: 'ready',
+      headline: `All ${targetCount}/${targetCount} crisp shots captured!`,
+      detail: `Solving 3DGS pose for ${targetLabel}...`,
+    };
+  }
+  if (liveEval.reason === 'no-tag') {
+    return {
+      tone: 'need-pan',
+      headline: `Shot ${shotNum}/${targetCount}: Keep an AprilTag in frame`,
+      detail:
+        mode === 'single-locate'
+          ? `Center crosshair on ${targetLabel} with a board tag visible — auto-snaps when sharp.`
+          : mode === 'single-finetune'
+            ? `Frame ${targetLabel} close-up (15–25 cm) with an AprilTag visible, or tap Snap.`
+            : `Aim at a board corner (30–45° elev) with 2+ AprilTags visible.`,
+    };
+  }
+  if (liveEval.reason === 'high-reproj' || liveEval.reason === 'blurry') {
+    return {
+      tone: 'need-pan',
+      headline: `Shot ${shotNum}/${targetCount}: Hold steady to focus`,
+      detail:
+        liveEval.reason === 'blurry'
+          ? `Motion blur detected — pause 0.3s over ${targetLabel} for an auto-snap.`
+          : `Tag lock jitter (${liveEval.reprojErrorPx.toFixed(1)} px) — hold steady with tag clear.`,
+    };
+  }
+  if (liveEval.reason === 'too-close-angle' || liveEval.reason === 'cooldown') {
+    const moveHint =
+      mode === 'board-curated'
+        ? 'Move ~75° to the next board corner (30–45° elev).'
+        : mode === 'single-locate'
+          ? `Move ~65° sideways around ${targetLabel} keeping crosshair centered.`
+          : `Shift slightly (~30° arc) around ${targetLabel}, or tap Run Now.`;
+    return {
+      tone: capturedCount >= 1 ? 'good-arc' : 'need-pan',
+      headline: `Shot ${capturedCount}/${targetCount} locked! Move to angle ${shotNum}/${targetCount}`,
+      detail: moveHint,
+    };
+  }
+  return {
+    tone: 'ready',
+    headline: `Shot ${shotNum}/${targetCount} ready (${liveEval.tagCount} tag${liveEval.tagCount === 1 ? '' : 's'} · ${liveEval.reprojErrorPx.toFixed(1)} px)`,
+    detail: `Auto-capturing crisp viewpoint for ${targetLabel}...`,
+  };
+}

@@ -36,8 +36,10 @@ import { DinoV2Matcher } from './dinov2Matcher';
 import { estimateFoundPose, FoundPoseAssetMeta, FoundPoseCropObservation } from './foundPose';
 import { solveMaxWeightBipartiteAssignment } from './hungarian';
 import { refineInstanceMatteFallback } from './instanceMatting';
+import { computePromptFrom3dTarget, getSharedPromptedSegmenter } from './promptedSegmenter';
 import { refinePoseRenderAndCompare, RenderSilhouetteCallback } from './renderCompare';
 import { refineSplatPoseIComMa } from './splatPoseRefiner';
+import { triangulateReticleTargetOnPlane } from './syncSweep';
 import {
   computeAdaptiveOrBaselineMask,
   computeGroundHomography3x3,
@@ -46,6 +48,8 @@ import {
   isPixelOccludedByTerrain,
   rasterizePureTsTerrainDepthMap,
 } from './terrainBaseline';
+import { refineSplatPoseAsync } from './webgpuSplatRefiner';
+import { getSharedXFeatKeypointEngine } from './xfeatKeypointPnp';
 
 export interface BinaryMaskFrame {
   width: number;
@@ -114,6 +118,20 @@ export interface ExecuteLocalizationOptions {
   renderSilhouette?: RenderSilhouetteCallback;
   /** Optional Gaussian Splat buffers keyed by `glbHash` or `assetId` for iComMa photometric pose refinement. */
   splatBuffersByKey?: ReadonlyMap<string, RawGaussianSplatBuffers>;
+  /**
+   * `'full'` runs full-board/multi-unit localization;
+   * `'single-reticle'` enables fast 3-photo single-model localization using reticle-ray triangulation (works with zero baseline!);
+   * `'finetune'` skips carving/DINOv2 and runs tight high-res mask-free SH2+Sobel LM polish (`±25 mm / ±25°`).
+   */
+  localizationMode?: 'full' | 'single-reticle' | 'finetune';
+  /** Optional 3D board seed (e.g., from 3-ray AR crosshair triangulation) for `'single-reticle'` mode. */
+  reticleSeedM?: { xM: number; yM: number; zM?: number };
+  /** Offload fine SH2 Gauss-Newton/LM pose polish to WebGPU compute shaders when available. */
+  useWebGpuRefiner?: boolean;
+  /** Enable XFeat ONNX (or rBRIEF fallback) rendered-vs-real 2D-3D planar SE(2) PnP priors. */
+  useXfeatPnp?: boolean;
+  /** Enable SlimSAM prompted local ROI segmentation when baseline masks are absent or weak. */
+  usePromptedSegmentation?: boolean;
   useRenderCompare?: boolean;
   refineMasksWithMatting?: boolean;
   collectDebugTrace?: boolean;
@@ -1357,6 +1375,146 @@ export async function executeLocalizationJob(
         : [];
 
   const decodeFrame = options.decodeDataUrl ?? decodeDataUrlToRgba;
+  const locMode = options.localizationMode ?? 'full';
+
+  // Fast-path: Post-Placement Single-Model Fine-Tuning (`mode: 'finetune'`).
+  // Skips empty-board baseline subtraction, full-board space carving, and DINOv2 completely,
+  // running high-res mask-free 3-channel white-balanced SH2 + 3x3 Sobel edge LM within ±25mm / ±25°.
+  if (locMode === 'finetune' && req.existingUnits && req.existingUnits.length > 0) {
+    const targetFilter = req.selectedUnitIds && req.selectedUnitIds.length > 0 ? new Set(req.selectedUnitIds) : null;
+    const targetUnits = req.existingUnits.filter((u) => !targetFilter || targetFilter.has(u.id));
+    if (targetUnits.length > 0 && req.sweepFrames.length > 0) {
+      onProgress?.(`Fine-tuning ${targetUnits[0].label} on ${req.sweepFrames.length} crisp shot(s)...`);
+      for (let sIdx = 0; sIdx < req.sweepFrames.length; sIdx++) {
+        const sf = req.sweepFrames[sIdx];
+        const rawRgba = await decodeFrame(sf.jpegDataUrl, sf.width, sf.height);
+        const safeK = sanitizeCameraIntrinsicsDistortion(sf.intrinsics);
+        const dims = computeWorkDims(sf.width, sf.height, 720);
+        const workW = dims.w;
+        const workH = dims.h;
+        const workK = dims.scaled ? scaleCameraIntrinsics(safeK, workW, workH) : safeK;
+        const rgba = dims.scaled ? downscaleRgbaNearest(rawRgba, sf.width, sf.height, workW, workH) : rawRgba;
+        const emptyMask = new Uint8Array(workW * workH);
+        decodedSweeps.push({
+          width: workW,
+          height: workH,
+          mask: emptyMask,
+          intrinsics: workK,
+          pose: sf.pose,
+          rgba,
+        });
+      }
+
+      const outUnits = req.existingUnits.map((u) => ({ ...u }));
+      let matchedFine = 0;
+      const fineTraces: LocalizationUnitDebugTrace[] = [];
+
+      for (let ui = 0; ui < outUnits.length; ui++) {
+        const before = req.existingUnits[ui];
+        const u = outUnits[ui];
+        const isTarget = !targetFilter || targetFilter.has(u.id);
+        const splatBuf =
+          (u.glbHash ? options.splatBuffersByKey?.get(u.glbHash) : undefined) ??
+          options.splatBuffersByKey?.get(u.assetId);
+        let splatRefinement: LocalizationUnitDebugTrace['splatRefinement'];
+
+        if (isTarget && splatBuf && splatBuf.count > 0) {
+          const fp = getEffectiveFootprintM(u);
+          const widthM = Math.max(fp.widthM, u.footprintWidthM ?? 0);
+          const depthM = Math.max(fp.depthM, u.footprintDepthM ?? 0);
+          const fineOpts = {
+            initialX: u.xM,
+            initialY: u.yM,
+            zM: u.zM,
+            initialYawRad: u.yawRad,
+            widthM,
+            depthM,
+            heightM: u.heightM,
+            mode: 'finetune' as const,
+            maskFree: true,
+            maxShiftM: 0.025,
+            maxYawDeltaRad: 0.42,
+            fineRoiSize: 112,
+            maxSplats: 4200,
+            maxFrames: Math.min(4, decodedSweeps.length),
+            iterations: 10,
+            collectDebugTrace: collectTrace,
+          };
+          const sr = options.useWebGpuRefiner
+            ? await refineSplatPoseAsync(splatBuf, decodedSweeps, fineOpts)
+            : refineSplatPoseIComMa(splatBuf, decodedSweeps, fineOpts);
+          if (sr.combinedScore > 0.15) {
+            u.xM = sr.xM;
+            u.yM = sr.yM;
+            u.yawRad = sr.yawRad;
+            u.confidence = Math.min(0.99, Math.max(u.confidence, sr.photometricScore));
+            matchedFine++;
+          }
+          if (collectTrace) {
+            splatRefinement = {
+              initialX: before.xM,
+              initialY: before.yM,
+              initialYawRad: before.yawRad,
+              widthM,
+              depthM,
+              heightM: u.heightM,
+              maxYawDeltaRad: 0.42,
+              photometricScore: sr.photometricScore,
+              iouScore: sr.iouScore,
+              combinedScore: sr.combinedScore,
+              iterations: sr.iterations,
+              trace: sr.debugTrace,
+            };
+          }
+        }
+        if (collectTrace) {
+          fineTraces.push({
+            unitId: before.id,
+            label: before.label,
+            assetId: before.assetId,
+            glbHash: before.glbHash,
+            wasSelected: isTarget,
+            hadSplatBuffer: Boolean(splatBuf && splatBuf.count > 0),
+            hadAssetTemplates: false,
+            beforePose: { xM: before.xM, yM: before.yM, zM: before.zM, yawRad: before.yawRad, confidence: before.confidence },
+            matchedDetIndex: isTarget ? 0 : null,
+            ...(splatRefinement ? { splatRefinement } : {}),
+            afterPose: { xM: u.xM, yM: u.yM, zM: u.zM, yawRad: u.yawRad, confidence: u.confidence },
+          });
+        }
+      }
+
+      const camSpreadFine = computeCameraSpreadM(decodedSweeps);
+      return {
+        jobId: req.jobId,
+        siteId: req.siteId,
+        units: outUnits,
+        computeBackend,
+        elapsedMs: Math.round(performance.now() - t0),
+        diagnostics: {
+          framesUsed: decodedSweeps.length,
+          foregroundPixelsAvg: 0,
+          clustersFound: targetUnits.length,
+          matchedUnits: matchedFine,
+          dinov2Used: false,
+          searchBoundsM: getBattlefieldBoundsM(preset),
+          baselineMatchedFrames: 0,
+          camSpreadM: Math.round(camSpreadFine * 1000) / 1000,
+          clusters: targetUnits.map((u) => ({
+            xM: Math.round(u.xM * 1000) / 1000,
+            yM: Math.round(u.yM * 1000) / 1000,
+            zM: Math.round(u.zM * 1000) / 1000,
+            diameterM: Math.round((u.footprintWidthM ?? 0.04) * 1000) / 1000,
+            heightM: Math.round(u.heightM * 1000) / 1000,
+            occ: 1,
+          })),
+        },
+        ...(collectTrace
+          ? { debugTrace: { frames: [], clustersAll: [], unitTraces: fineTraces } }
+          : {}),
+      };
+    }
+  }
 
   // Decode baseline frames if provided, sanitizing runaway distortion & capping working dims to 640 px.
   const baselineImages = await Promise.all(
@@ -1513,6 +1671,69 @@ export async function executeLocalizationJob(
     boundsM: searchBoundsM,
     terrainPieces,
   });
+
+  // Single-Model 3-Photo Reticle Fast-Path: when a reticle seed is provided (or triangulated from
+  // the 3 shots' crosshair rays), inject a direct 3D candidate if baseline carving missed it or
+  // no empty-board baseline existed, and optionally segment its tight ROI with SlimSAM!
+  let reticleUsedMaskFree = false;
+  if (locMode === 'single-reticle' && req.existingUnits && req.existingUnits.length > 0) {
+    const selFilter = req.selectedUnitIds?.length ? new Set(req.selectedUnitIds) : null;
+    const singleU = req.existingUnits.find((u) => !selFilter || selFilter.has(u.id));
+    if (singleU) {
+      const planeZ = singleU.zM + singleU.heightM * 0.4;
+      const seed =
+        options.reticleSeedM ??
+        triangulateReticleTargetOnPlane(decodedSweeps, planeZ) ??
+        null;
+      if (seed) {
+        const nearbyCarved = detected.filter((d) => Math.hypot(d.xM - seed.xM, d.yM - seed.yM) <= 0.14);
+        if (nearbyCarved.length > 0 && baselineMatchedFrames > 0) {
+          // Keep only carved clusters near the user's 3-shot crosshair so far desk clutter is ignored.
+          detected.length = 0;
+          detected.push(...nearbyCarved);
+        } else {
+          const fp = getEffectiveFootprintM(singleU);
+          const seedDet: DetectedMiniCandidate = {
+            xM: seed.xM,
+            yM: seed.yM,
+            zM: options.reticleSeedM?.zM ?? singleU.zM,
+            estimatedDiameterM: fp.nominalDiamM,
+            estimatedHeightM: singleU.heightM,
+            occupancyScore: 0.92,
+            supportPlaneId: 'reticle-seed',
+          };
+          // Replace noisy un-baselined clusters strictly with the user's reticle-triangulated target!
+          detected.length = 0;
+          detected.push(seedDet);
+          // Populate prompted local segmentation masks around the reticle seed (SlimSAM on WebGPU or GrabCut)
+          if (options.usePromptedSegmentation) {
+            const seg = getSharedPromptedSegmenter();
+            for (const f of decodedSweeps) {
+              if (!f.rgba) continue;
+              const prompt = computePromptFrom3dTarget(f.pose, f.intrinsics, f.width, f.height, {
+                xM: seedDet.xM,
+                yM: seedDet.yM,
+                zM: seedDet.zM,
+                radiusM: fp.nominalDiamM * 0.55,
+                heightM: singleU.heightM,
+              });
+              if (!prompt) continue;
+              const segRes = await seg.segmentPromptedRoi(
+                f.rgba, f.width, f.height, prompt.roi, prompt.positivePoints, prompt.negativePoints,
+                { existingMask: f.mask, useNeural: true },
+              );
+              if (segRes.fgPixels >= 24) {
+                f.mask = segRes.mask;
+                f.alphaMask = segRes.alphaMask;
+              }
+            }
+          } else if (baselineMatchedFrames === 0) {
+            reticleUsedMaskFree = true;
+          }
+        }
+      }
+    }
+  }
   const clusterSummary = detected.slice(0, 8).map((d) => ({
     xM: Math.round(d.xM * 1000) / 1000,
     yM: Math.round(d.yM * 1000) / 1000,
@@ -1683,9 +1904,121 @@ export async function executeLocalizationJob(
     >();
     if (options.useRenderCompare !== false && decodedSweeps.length > 0 && matchedIndices.length > 0) {
       for (const ui of matchedIndices) {
-        const rTrace = refineLocalizedUnitPose(units[ui], decodedSweeps, visualMatchedIndices.has(ui), refineOptions);
-        if (collectTrace && rTrace) {
-          refineTraceByUnit.set(ui, rTrace);
+        const u = units[ui];
+        const splatBuf =
+          (u.glbHash ? options.splatBuffersByKey?.get(u.glbHash) : undefined) ??
+          options.splatBuffersByKey?.get(u.assetId);
+        const fp = getEffectiveFootprintM(u);
+        const widthM = Math.max(fp.widthM, u.footprintWidthM ?? 0);
+        const depthM = Math.max(fp.depthM, u.footprintDepthM ?? 0);
+
+        // Optional SlimSAM prompted local segmentation if baseline mask is weak on this matched cluster
+        if (options.usePromptedSegmentation && splatBuf && splatBuf.count > 0) {
+          const seg = getSharedPromptedSegmenter();
+          for (const f of decodedSweeps) {
+            if (!f.rgba) continue;
+            const prompt = computePromptFrom3dTarget(f.pose, f.intrinsics, f.width, f.height, {
+              xM: u.xM,
+              yM: u.yM,
+              zM: u.zM,
+              radiusM: Math.max(widthM, depthM) * 0.55,
+              heightM: u.heightM,
+            });
+            if (!prompt) continue;
+            const rw = prompt.roi.x1 - prompt.roi.x0 + 1;
+            const rh = prompt.roi.y1 - prompt.roi.y0 + 1;
+            let curFg = 0;
+            for (let y = prompt.roi.y0; y <= prompt.roi.y1; y++) {
+              const row = y * f.width;
+              for (let x = prompt.roi.x0; x <= prompt.roi.x1; x++) {
+                if (f.mask[row + x] > 0) curFg++;
+              }
+            }
+            if (curFg < rw * rh * 0.16) {
+              const segRes = await seg.segmentPromptedRoi(
+                f.rgba, f.width, f.height, prompt.roi, prompt.positivePoints, prompt.negativePoints,
+                { existingMask: f.mask, useNeural: true },
+              );
+              if (segRes.fgPixels >= 24) {
+                f.mask = segRes.mask;
+                f.alphaMask = segRes.alphaMask;
+              }
+            }
+          }
+        }
+
+        // Optional XFeat 2D-3D planar SE(2) keypoint PnP prior (handles heavy occlusion & look-alike minis)
+        let extraYawHypothesesRad: number[] | undefined;
+        if (options.useXfeatPnp && splatBuf && splatBuf.count > 0) {
+          try {
+            const xfeat = getSharedXFeatKeypointEngine();
+            const kpPose = await xfeat.estimatePoseForSplatModel(
+              u.glbHash ?? u.assetId,
+              splatBuf,
+              { widthM, depthM, heightM: u.heightM },
+              decodedSweeps,
+              u.zM,
+              { searchCenterM: { xM: u.xM, yM: u.yM, maxRadiusM: 0.06 }, useNeural: true, maxFrames: 3 },
+            );
+            if (kpPose && kpPose.inliers >= 4) {
+              extraYawHypothesesRad = [kpPose.yawRad];
+            }
+          } catch {
+            // non-fatal; proceed with 3DGS LM refinement
+          }
+        }
+
+        if (splatBuf && splatBuf.count > 0 && (options.useWebGpuRefiner || extraYawHypothesesRad || reticleUsedMaskFree)) {
+          const initialX = u.xM;
+          const initialY = u.yM;
+          const initialYawRad = u.yawRad;
+          const sOpts = {
+            initialX,
+            initialY,
+            zM: u.zM,
+            initialYawRad,
+            widthM,
+            depthM,
+            heightM: u.heightM,
+            maxShiftM: reticleUsedMaskFree ? 0.045 : 0.028,
+            maxYawDeltaRad: Math.PI,
+            checkFlip180: true,
+            maskFree: reticleUsedMaskFree,
+            extraYawHypothesesRad,
+            maxFrames: 6,
+            collectDebugTrace: collectTrace,
+          };
+          const sr = options.useWebGpuRefiner
+            ? await refineSplatPoseAsync(splatBuf, decodedSweeps, sOpts)
+            : refineSplatPoseIComMa(splatBuf, decodedSweeps, sOpts);
+          if (sr.combinedScore > 0.12) {
+            u.xM = sr.xM;
+            u.yM = sr.yM;
+            u.yawRad = sr.yawRad;
+          }
+          if (collectTrace) {
+            refineTraceByUnit.set(ui, {
+              splatRefinement: {
+                initialX,
+                initialY,
+                initialYawRad,
+                widthM,
+                depthM,
+                heightM: u.heightM,
+                maxYawDeltaRad: Math.PI,
+                photometricScore: sr.photometricScore,
+                iouScore: sr.iouScore,
+                combinedScore: sr.combinedScore,
+                iterations: sr.iterations,
+                trace: sr.debugTrace,
+              },
+            });
+          }
+        } else {
+          const rTrace = refineLocalizedUnitPose(u, decodedSweeps, visualMatchedIndices.has(ui), refineOptions);
+          if (collectTrace && rTrace) {
+            refineTraceByUnit.set(ui, rTrace);
+          }
         }
       }
     }

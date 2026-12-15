@@ -35,10 +35,16 @@ import {
 } from './pose/miniLocalizer';
 import {
   computeCameraCenterFloorFocusTarget,
+  computeFrameSharpnessScore as computeCuratedSharpnessScore,
   computeSweepParallaxStats,
+  CuratedShotMode,
+  CuratedViewpointEvaluation,
+  evaluateCuratedViewpointCandidate,
+  formatCuratedCapturePrompt,
   formatHoldSweepPrompt,
   shouldAcceptHoldSweepFrame,
   SyncFocusTarget,
+  triangulateReticleTargetOnPlane,
 } from './pose/syncSweep';
 import {
   ArTabletopRenderer,
@@ -168,6 +174,12 @@ interface HoldSyncSession {
   prevFrameLuma: Uint8Array | null;
   recording: boolean;
   quickTapExtending: boolean;
+  /** When non-null, runs guided AprilTag-locked curated still-shot capture (3-shot locate / 4-shot board / 1-3 shot fine-tune). */
+  curatedMode: CuratedShotMode | null;
+  targetShots: number;
+  targetUnitId?: string;
+  manualSnapRequested: boolean;
+  lastEval?: CuratedViewpointEvaluation;
 }
 
 function el<T extends HTMLElement>(id: string): T {
@@ -1188,7 +1200,13 @@ class ArOfWarApp {
     el<HTMLButtonElement>('btn-tool-done').addEventListener('click', () => this.setTool('none'));
 
     // Selected board piece(s) action bar + desktop Delete/Escape shortcuts.
+    el<HTMLButtonElement>('btn-selected-locate').addEventListener('click', () => this.startCuratedCaptureMode('single-locate'));
+    el<HTMLButtonElement>('btn-selected-finetune').addEventListener('click', () => this.startCuratedCaptureMode('single-finetune'));
+    el<HTMLButtonElement>('btn-selected-flip180').addEventListener('click', () => void this.flipSelectedUnit180());
     el<HTMLButtonElement>('btn-selected-edit').addEventListener('click', () => this.editSelectedPiece());
+    el<HTMLButtonElement>('btn-sync-snap').addEventListener('click', () => this.requestManualCuratedSnap());
+    el<HTMLButtonElement>('btn-sync-finish').addEventListener('click', () => void this.finishHoldSyncSweep());
+    el<HTMLButtonElement>('btn-sync-cancel').addEventListener('click', () => this.cancelActiveSyncSession());
     el<HTMLButtonElement>('btn-selected-remove').addEventListener('click', () => void this.removeSelectedPieces());
     el<HTMLButtonElement>('btn-selected-clear').addEventListener('click', () => this.clearSelectedPieces());
     window.addEventListener('keydown', (ev) => {
@@ -2398,6 +2416,10 @@ class ArOfWarApp {
       prevFrameLuma: null,
       recording: true,
       quickTapExtending: false,
+      curatedMode: null,
+      targetShots: targetUnits.length === 1 ? 3 : 4,
+      targetUnitId: targetUnits.length === 1 ? targetUnits[0].id : undefined,
+      manualSnapRequested: false,
     };
 
     syncBtn.classList.add('is-recording');
@@ -2406,9 +2428,130 @@ class ArOfWarApp {
     this.syncHoldSweepHud(focus !== null);
   }
 
+  private startCuratedCaptureMode(mode: CuratedShotMode): void {
+    if (this.sweeping || this.holdSyncSession) return;
+    if (this.viewMode !== 'ar') {
+      this.setViewMode('ar');
+    }
+    if (this.activeArViewSource !== 'local') {
+      this.activeArViewSource = 'local';
+      void this.ensureLocalCameraForAr();
+    }
+    if (this.localState.units.length === 0) {
+      this.toast('No models placed on the board yet — open Models and tap Place first.', 4200);
+      return;
+    }
+
+    const selectedUnitIds = this.selectedPieces.filter((p) => p.kind === 'unit').map((p) => p.id);
+    const singleUnit =
+      selectedUnitIds.length === 1
+        ? this.localState.units.find((u) => u.id === selectedUnitIds[0])
+        : this.localState.units.length === 1
+          ? this.localState.units[0]
+          : undefined;
+    if ((mode === 'single-locate' || mode === 'single-finetune') && !singleUnit) {
+      this.toast('Tap one unit first to run Single-Model Locate or Fine-Tune.', 3500);
+      return;
+    }
+
+    const targetShots = mode === 'board-curated' ? 4 : 3;
+    const focusLabel =
+      singleUnit && (mode === 'single-locate' || mode === 'single-finetune')
+        ? singleUnit.label
+        : selectedUnitIds.length > 0
+          ? `${selectedUnitIds.length} selected units`
+          : 'board units';
+    const focusRadiusM =
+      singleUnit && (mode === 'single-locate' || mode === 'single-finetune')
+        ? Math.max(0.06, Math.max(singleUnit.footprintWidthM ?? 0.04, singleUnit.footprintDepthM ?? 0.04) * 0.75 + 0.03)
+        : 0.14;
+    const focus: SyncFocusTarget | null =
+      mode === 'single-finetune' && singleUnit
+        ? {
+            centerXM: singleUnit.xM,
+            centerYM: singleUnit.yM,
+            centerZM: singleUnit.zM,
+            radiusM: focusRadiusM,
+            label: singleUnit.label,
+            unitCount: 1,
+          }
+        : computeCameraCenterFloorFocusTarget(
+            this.latestInstantPose ?? this.latestRawPose,
+            this.latestDetIntrinsics,
+            focusRadiusM,
+            focusLabel,
+            singleUnit ? 1 : this.localState.units.length,
+          );
+    void triggerSingleShotAutofocus(this.cameraStream?.getVideoTracks()[0]);
+
+    this.holdSyncSession = {
+      pointerId: -1,
+      startedAtMs: performance.now(),
+      lastCapturedMs: 0,
+      focus,
+      focusRadiusM,
+      focusLabel,
+      focusUnitCount: singleUnit ? 1 : this.localState.units.length,
+      frames: [],
+      centers: [],
+      prevFrameLuma: null,
+      recording: true,
+      quickTapExtending: false,
+      curatedMode: mode,
+      targetShots,
+      targetUnitId: singleUnit?.id,
+      manualSnapRequested: false,
+    };
+
+    el<HTMLButtonElement>('btn-sync-sweep').classList.add('is-recording');
+    this.updateArViewportDisplay();
+    this.renderer.setSyncFocusGuide(focus, 'need-pan');
+    this.syncHoldSweepHud(focus !== null);
+  }
+
+  private requestManualCuratedSnap(): void {
+    const sess = this.holdSyncSession;
+    if (!sess || !sess.recording) return;
+    sess.manualSnapRequested = true;
+  }
+
+  private cancelActiveSyncSession(): void {
+    const sess = this.holdSyncSession;
+    if (!sess) return;
+    sess.recording = false;
+    this.holdSyncSession = null;
+    el<HTMLButtonElement>('btn-sync-sweep').classList.remove('is-recording');
+    const hud = el<HTMLElement>('sync-guide-hud');
+    hud.classList.add('hidden');
+    hud.classList.remove('is-interactive');
+    el<HTMLElement>('sync-guide-controls').classList.add('hidden');
+    el<HTMLElement>('sync-guide-lock').classList.add('hidden');
+    this.renderer.setSyncFocusGuide(null);
+    this.updateArViewportDisplay();
+    this.toast('Cancelled localization capture.');
+  }
+
+  private async flipSelectedUnit180(): Promise<void> {
+    if (this.selectedPieces.length !== 1 || this.selectedPieces[0].kind !== 'unit') return;
+    const targetId = this.selectedPieces[0].id;
+    let label = 'unit';
+    this.localState.units = this.localState.units.map((u) => {
+      if (u.id !== targetId) return u;
+      label = u.label;
+      let nextYaw = (u.yawRad + Math.PI) % (2 * Math.PI);
+      if (nextYaw > Math.PI) nextYaw -= 2 * Math.PI;
+      if (nextYaw <= -Math.PI) nextYaw += 2 * Math.PI;
+      return { ...u, yawRad: nextYaw, updatedAt: Date.now() };
+    });
+    this.hasLocalBoardEdits = true;
+    await this.commitLocalState();
+    this.syncUiFromState();
+    this.toast(`Flipped ${label} 180°.`);
+  }
+
   private releaseHoldSyncSweep(pointerId: number): void {
     const sess = this.holdSyncSession;
-    if (!sess || sess.pointerId !== pointerId || sess.quickTapExtending) return;
+    if (!sess || sess.pointerId !== pointerId || sess.curatedMode !== null) return;
 
     const syncBtn = el<HTMLButtonElement>('btn-sync-sweep');
     try {
@@ -2421,7 +2564,13 @@ class ArOfWarApp {
 
     const heldMs = performance.now() - sess.startedAtMs;
     if (heldMs < 350 && sess.frames.length < 3) {
-      sess.quickTapExtending = true;
+      // Quick tap transitions cleanly into Curated AprilTag-Locked Shot Capture
+      // (3 shots for 1 selected unit, 4 corner shots for full board / squad)!
+      sess.curatedMode = sess.focusUnitCount === 1 && sess.targetUnitId ? 'single-locate' : 'board-curated';
+      sess.targetShots = sess.curatedMode === 'single-locate' ? 3 : 4;
+      sess.frames = [];
+      sess.centers = [];
+      sess.lastCapturedMs = 0;
       this.syncHoldSweepHud(this.latestInstantPose !== null || this.latestRawPose !== null);
       return;
     }
@@ -2438,6 +2587,70 @@ class ArOfWarApp {
     const sess = this.holdSyncSession;
     if (!sess || !sess.recording) return;
 
+    const activePose = instantPose ?? this.latestRawPose;
+    const sharpness = computeCuratedSharpnessScore(rgba, detK.width, detK.height);
+
+    // Curated AprilTag-locked still-shot mode (3-shot single locate, 4-shot board, or 1-3 shot fine-tune).
+    if (sess.curatedMode !== null) {
+      if (activePose && !sess.focus && sess.curatedMode !== 'single-finetune') {
+        sess.focus = computeCameraCenterFloorFocusTarget(
+          activePose,
+          detK,
+          sess.focusRadiusM,
+          sess.focusLabel,
+          sess.focusUnitCount,
+        );
+      }
+      const manualSnap = sess.manualSnapRequested;
+      sess.manualSnapRequested = false;
+      const evalRes = evaluateCuratedViewpointCandidate(
+        sess.curatedMode,
+        sess.frames.map((f) => f.pose),
+        activePose,
+        sharpness,
+        sess.focus,
+        nowMs - sess.lastCapturedMs,
+        { manualSnap },
+      );
+      sess.lastEval = evalRes;
+
+      if (evalRes.accepted && activePose) {
+        const kf = this.captureCurrentSweepKeyframe(sess.frames.length, activePose, detK, rgba);
+        sess.frames.push(kf);
+        sess.centers.push(getCameraCenterInBoard(activePose));
+        sess.lastCapturedMs = nowMs;
+
+        // Progressive live AR preview during 3-shot Single-Model Locate: immediately snap the
+        // target unit's preview to the triangulated reticle ray as shots 1 & 2 arrive!
+        if (sess.curatedMode === 'single-locate' && sess.targetUnitId) {
+          const targetU = this.localState.units.find((u) => u.id === sess.targetUnitId);
+          if (targetU) {
+            const tri = triangulateReticleTargetOnPlane(sess.frames, targetU.zM + targetU.heightM * 0.4);
+            if (tri) {
+              sess.focus = {
+                centerXM: tri.xM,
+                centerYM: tri.yM,
+                centerZM: targetU.zM,
+                radiusM: sess.focusRadiusM,
+                label: targetU.label,
+                unitCount: 1,
+              };
+              targetU.xM = tri.xM;
+              targetU.yM = tri.yM;
+              this.refreshMergedScene();
+            }
+          }
+        }
+      }
+
+      this.syncHoldSweepHud(activePose !== null);
+      if (sess.frames.length >= sess.targetShots) {
+        void this.finishHoldSyncSweep();
+      }
+      return;
+    }
+
+    // Continuous hold-and-pan sweep mode (enhanced with Laplacian sharpness rejection).
     const sampleStride = 16;
     const sampleLen = Math.floor((detK.width * detK.height) / sampleStride);
     const curLuma = new Uint8Array(sampleLen);
@@ -2453,9 +2666,7 @@ class ArOfWarApp {
     }
     sess.prevFrameLuma = curLuma;
 
-    const activePose = instantPose ?? this.latestRawPose;
     if (activePose) {
-      // If press happened before first lock, latch floor-center world point once and keep it affixed for the scan.
       if (!sess.focus) {
         sess.focus = computeCameraCenterFloorFocusTarget(
           activePose,
@@ -2466,14 +2677,16 @@ class ArOfWarApp {
         );
       }
       const camCenter = getCameraCenterInBoard(activePose);
+      const sharpEnough = sharpness >= 12 || nowMs - sess.lastCapturedMs > 650;
       if (
+        sharpEnough &&
         shouldAcceptHoldSweepFrame(
           sess.centers,
           camCenter,
           sess.lastCapturedMs,
           nowMs,
           motionDelta,
-          14,
+          10,
         )
       ) {
         sess.frames.push(this.captureCurrentSweepKeyframe(sess.frames.length, activePose, detK, rgba));
@@ -2485,11 +2698,7 @@ class ArOfWarApp {
     this.syncHoldSweepHud(activePose !== null);
 
     const elapsedMs = nowMs - sess.startedAtMs;
-    if (
-      (sess.quickTapExtending && (sess.frames.length >= 5 || elapsedMs >= 1450)) ||
-      sess.frames.length >= 14 ||
-      elapsedMs >= 6500
-    ) {
+    if (sess.frames.length >= 10 || elapsedMs >= 6500) {
       void this.finishHoldSyncSweep();
     }
   }
@@ -2497,21 +2706,65 @@ class ArOfWarApp {
   private syncHoldSweepHud(hasPoseLock: boolean): void {
     const sess = this.holdSyncSession;
     const hud = el<HTMLElement>('sync-guide-hud');
+    const controlsEl = el<HTMLElement>('sync-guide-controls');
+    const lockEl = el<HTMLElement>('sync-guide-lock');
     if (!sess || !sess.recording) {
       hud.classList.add('hidden');
+      hud.classList.remove('is-interactive');
+      controlsEl.classList.add('hidden');
+      lockEl.classList.add('hidden');
       this.renderer.setSyncFocusGuide(null);
       return;
     }
     hud.classList.remove('hidden');
-    const stats = computeSweepParallaxStats(sess.frames, sess.focus);
-    const prompt = sess.quickTapExtending
-      ? {
-          tone: stats.spreadM >= 0.09 ? ('good-arc' as const) : ('need-pan' as const),
-          headline: `Quick capture (${stats.count}/5 views)...`,
-          detail: 'Hold Sync next time & pan sideways around the glowing ring for sharper 3D carving.',
-        }
-      : formatHoldSweepPrompt(stats, sess.focus, hasPoseLock);
 
+    if (sess.curatedMode !== null) {
+      hud.classList.add('is-interactive');
+      controlsEl.classList.remove('hidden');
+      lockEl.classList.remove('hidden');
+      const liveEval: CuratedViewpointEvaluation = sess.lastEval ?? {
+        accepted: false,
+        reason: hasPoseLock ? 'too-close-angle' : 'no-tag',
+        tagCount: 0,
+        reprojErrorPx: 99,
+        sharpness: 0,
+        elevationDeg: 35,
+        angleFromNearestDeg: 0,
+      };
+      const prompt = formatCuratedCapturePrompt(
+        sess.curatedMode,
+        sess.frames.length,
+        sess.targetShots,
+        sess.focusLabel,
+        liveEval,
+      );
+      hud.dataset.tone = prompt.tone;
+      el<HTMLElement>('sync-guide-title').textContent = prompt.headline;
+      el<HTMLElement>('sync-guide-sub').textContent = prompt.detail;
+      lockEl.textContent =
+        liveEval.tagCount > 0
+          ? `${liveEval.tagCount} tag${liveEval.tagCount === 1 ? '' : 's'} · ${liveEval.reprojErrorPx.toFixed(1)}px`
+          : 'No Tag';
+
+      const shotsEl = el<HTMLElement>('sync-guide-shots');
+      let pipsHtml = '';
+      for (let i = 0; i < sess.targetShots; i++) {
+        const cls = i < sess.frames.length ? 'is-done' : i === sess.frames.length ? 'is-next' : '';
+        pipsHtml += `<span class="sync-shot-pip ${cls}"></span>`;
+      }
+      shotsEl.innerHTML = pipsHtml;
+
+      const minFinishShots = sess.curatedMode === 'single-finetune' ? 1 : 2;
+      el<HTMLButtonElement>('btn-sync-finish').classList.toggle('hidden', sess.frames.length < minFinishShots);
+      this.renderer.setSyncFocusGuide(sess.focus, prompt.tone);
+      return;
+    }
+
+    hud.classList.remove('is-interactive');
+    controlsEl.classList.add('hidden');
+    lockEl.classList.add('hidden');
+    const stats = computeSweepParallaxStats(sess.frames, sess.focus);
+    const prompt = formatHoldSweepPrompt(stats, sess.focus, hasPoseLock);
     hud.dataset.tone = prompt.tone;
     el<HTMLElement>('sync-guide-title').textContent = prompt.headline;
     el<HTMLElement>('sync-guide-sub').textContent = prompt.detail;
@@ -2525,11 +2778,35 @@ class ArOfWarApp {
     this.holdSyncSession = null;
 
     el<HTMLButtonElement>('btn-sync-sweep').classList.remove('is-recording');
-    el<HTMLElement>('sync-guide-hud').classList.add('hidden');
+    const hud = el<HTMLElement>('sync-guide-hud');
+    hud.classList.add('hidden');
+    hud.classList.remove('is-interactive');
+    el<HTMLElement>('sync-guide-controls').classList.add('hidden');
+    el<HTMLElement>('sync-guide-lock').classList.add('hidden');
     this.renderer.setSyncFocusGuide(null);
 
     if (this.sweeping) return;
-    await this.processLocalizationSweep(sess.frames);
+    const localizationMode =
+      sess.curatedMode === 'single-finetune'
+        ? 'finetune'
+        : sess.curatedMode === 'single-locate'
+          ? 'single-reticle'
+          : 'full';
+    const targetU = sess.targetUnitId
+      ? this.localState.units.find((u) => u.id === sess.targetUnitId)
+      : undefined;
+    const reticleSeedM =
+      localizationMode === 'single-reticle' && targetU
+        ? (() => {
+            const tri = triangulateReticleTargetOnPlane(sess.frames, targetU.zM + targetU.heightM * 0.4);
+            return tri ? { xM: tri.xM, yM: tri.yM, zM: targetU.zM } : undefined;
+          })()
+        : undefined;
+    await this.processLocalizationSweep(sess.frames, {
+      localizationMode,
+      reticleSeedM,
+      overrideSelectedUnitIds: sess.targetUnitId && localizationMode !== 'full' ? [sess.targetUnitId] : undefined,
+    });
     this.updateArViewportDisplay();
   }
 
@@ -2568,18 +2845,31 @@ class ArOfWarApp {
     await this.processLocalizationSweep(frames);
   }
 
-  private async processLocalizationSweep(sweepFrames: SweepKeyframe[]): Promise<void> {
+  private async processLocalizationSweep(
+    sweepFrames: SweepKeyframe[],
+    modeOpts?: {
+      localizationMode?: 'full' | 'single-reticle' | 'finetune';
+      reticleSeedM?: { xM: number; yM: number; zM?: number };
+      overrideSelectedUnitIds?: string[];
+    },
+  ): Promise<void> {
     if (this.sweeping) return;
+    const localizationMode = modeOpts?.localizationMode ?? 'full';
+    const minFramesRequired = localizationMode === 'finetune' ? 1 : 2;
     const syncBtn = el<HTMLButtonElement>('btn-sync-sweep');
     syncBtn.classList.add('is-syncing');
     syncBtn.disabled = true;
     this.sweeping = true;
     try {
-      if (sweepFrames.length < 2) {
+      if (sweepFrames.length < minFramesRequired) {
         this.debugRecorder.recordEvent('sync_sweep_failed', `Insufficient locked sweep frames (${sweepFrames.length})`, {
           capturedFrames: sweepFrames.length,
         });
-        this.toast('Need at least 2 tag/SLAM-locked frames — point briefly at an AprilTag.');
+        this.toast(
+          minFramesRequired === 1
+            ? 'Need at least 1 AprilTag-locked photo to fine-tune pose.'
+            : 'Need at least 2 tag/SLAM-locked frames — point briefly at an AprilTag.',
+        );
         return;
       }
 
@@ -2599,7 +2889,9 @@ class ArOfWarApp {
         const sig = this.renderer.getGlbColorSignature(u.glbHash);
         return sig ? { ...u, colorSignature: sig } : { ...u };
       });
-      const selectedUnitIds = this.selectedPieces.filter((p) => p.kind === 'unit').map((p) => p.id);
+      const selectedUnitIds =
+        modeOpts?.overrideSelectedUnitIds ??
+        this.selectedPieces.filter((p) => p.kind === 'unit').map((p) => p.id);
       const collectDebug = this.debugRecorder.enabled;
       const req: TerrainAwareLocalizationRequest = {
         jobId: `job-${Date.now()}`,
@@ -2607,7 +2899,7 @@ class ArOfWarApp {
         boardPresetId: this.localState.boardPresetId,
         supportPlanes,
         terrainPieces: this.localState.terrain,
-        baselineFrames: this.baselineFrames.slice(-12),
+        baselineFrames: localizationMode === 'finetune' ? [] : this.baselineFrames.slice(-12),
         sweepFrames: sweepFrames as TerrainAwareSweepKeyframe[],
         candidateAssets,
         existingUnits: existingSnapshot,
@@ -2618,23 +2910,30 @@ class ArOfWarApp {
 
       const targetPref = el<HTMLSelectElement>('select-compute-target').value;
       const computePeers = this.p2p.getComputePeers();
+      const useNeuralOpt = el<HTMLInputElement>('chk-use-neural-scan').checked;
       let result;
 
-      if (targetPref === 'auto' && computePeers.length > 0) {
+      if (targetPref === 'auto' && computePeers.length > 0 && localizationMode === 'full') {
         const peer = computePeers[0];
         this.log(`Sending localization job ${req.jobId} -> Desktop Compute Peer ${peer.siteName}`);
         result = await this.p2p.runRemoteCompute(req, peer.peerId);
       } else {
-        const renderedTerrain = await this.renderer.renderTerrainDepthAndRgbViews(
-          sweepFrames.map((sf) => ({
-            width: sf.width,
-            height: sf.height,
-            pose: sf.pose,
-            intrinsics: sf.intrinsics,
-          })),
-          this.localState.siteId,
-        );
-        const neuralExtra = await this.computeOptionalSweepNeuralDepthAndMattes(sweepFrames);
+        const renderedTerrain =
+          localizationMode === 'finetune'
+            ? []
+            : await this.renderer.renderTerrainDepthAndRgbViews(
+                sweepFrames.map((sf) => ({
+                  width: sf.width,
+                  height: sf.height,
+                  pose: sf.pose,
+                  intrinsics: sf.intrinsics,
+                })),
+                this.localState.siteId,
+              );
+        const neuralExtra =
+          localizationMode === 'finetune'
+            ? null
+            : await this.computeOptionalSweepNeuralDepthAndMattes(sweepFrames);
         const splatBuffersByKey = this.collectSplatBuffersMap(candidateAssets, existingSnapshot);
         result = await executeLocalizationJob(
           req,
@@ -2643,11 +2942,16 @@ class ArOfWarApp {
           (msg) => this.log(msg),
           {
             terrainPieces: this.localState.terrain,
-            terrainDepthByFrame: renderedTerrain.map((r) => r.terrainDepthM),
-            terrainRgbByFrame: renderedTerrain.map((r) => r.terrainRgb),
+            terrainDepthByFrame: renderedTerrain.length ? renderedTerrain.map((r) => r.terrainDepthM) : undefined,
+            terrainRgbByFrame: renderedTerrain.length ? renderedTerrain.map((r) => r.terrainRgb) : undefined,
             depthMapByFrame: neuralExtra?.depthMaps,
             alphaMaskByFrame: neuralExtra?.alphaMasks,
             splatBuffersByKey,
+            localizationMode,
+            reticleSeedM: modeOpts?.reticleSeedM,
+            useWebGpuRefiner: this.renderer.isWebGpuSupported,
+            useXfeatPnp: useNeuralOpt && localizationMode !== 'finetune',
+            usePromptedSegmentation: useNeuralOpt && localizationMode !== 'finetune',
             refineMasksWithMatting: true,
             useRenderCompare: true,
             collectDebugTrace: collectDebug,
@@ -4716,14 +5020,21 @@ class ArOfWarApp {
 
     if (this.selectedPieces.length === 1) {
       const single = this.selectedPieces[0];
-      el<HTMLElement>('selection-label').textContent = `${single.kind === 'unit' ? 'Unit' : 'Terrain'}: ${single.label}`;
+      const isSingleUnit = single.kind === 'unit';
+      el<HTMLElement>('selection-label').textContent = `${isSingleUnit ? 'Unit' : 'Terrain'}: ${single.label}`;
+      el<HTMLButtonElement>('btn-selected-locate').classList.toggle('hidden', !isSingleUnit);
+      el<HTMLButtonElement>('btn-selected-finetune').classList.toggle('hidden', !isSingleUnit);
+      el<HTMLButtonElement>('btn-selected-flip180').classList.toggle('hidden', !isSingleUnit);
       const editBtn = el<HTMLButtonElement>('btn-selected-edit');
       editBtn.classList.toggle(
         'hidden',
-        single.kind === 'unit' && (!single.assetId || !this.localState.assets.some((a) => a.id === single.assetId)),
+        isSingleUnit && (!single.assetId || !this.localState.assets.some((a) => a.id === single.assetId)),
       );
     } else {
       el<HTMLElement>('selection-label').textContent = `${this.selectedPieces.length} units selected`;
+      el<HTMLButtonElement>('btn-selected-locate').classList.add('hidden');
+      el<HTMLButtonElement>('btn-selected-finetune').classList.add('hidden');
+      el<HTMLButtonElement>('btn-selected-flip180').classList.add('hidden');
       el<HTMLButtonElement>('btn-selected-edit').classList.add('hidden');
     }
     bar.classList.remove('hidden');

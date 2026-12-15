@@ -1378,8 +1378,11 @@ export async function executeLocalizationJob(
   const wantsPatches = req.candidateAssets.some((a) =>
     a.templates?.some((t) => Boolean(t.patchTokens && t.patchTokens.length > 0)),
   );
-  const buildObservationsForDet = async (det: DetectedMiniCandidate): Promise<FoundPoseCropObservation[]> => {
-    const crops = extractBestMiniCrops(decodedSweeps, det, 4);
+  const buildObservationsForDet = async (
+    det: DetectedMiniCandidate,
+    footprint?: CropBoxFootprint,
+  ): Promise<FoundPoseCropObservation[]> => {
+    const crops = extractBestMiniCrops(decodedSweeps, det, 4, footprint);
     const obs: FoundPoseCropObservation[] = [];
     for (const crop of crops) {
       if (wantsPatches && typeof matcher.embedCanvasWithPatches === 'function') {
@@ -1435,7 +1438,11 @@ export async function executeLocalizationJob(
 
     let dinov2Used = false;
     const assetById = new Map<string, FoundPoseAssetMeta>(req.candidateAssets.map((a) => [a.id, a]));
-    const hasUnitTemplates = req.existingUnits.some((u) => (assetById.get(u.assetId)?.templates?.length ?? 0) > 0);
+    const targetFilter = req.selectedUnitIds && req.selectedUnitIds.length > 0 ? new Set(req.selectedUnitIds) : null;
+    const movableTemplateUnits = req.existingUnits.filter(
+      (u) => (!targetFilter || targetFilter.has(u.id)) && (assetById.get(u.assetId)?.templates?.length ?? 0) > 0,
+    );
+    const hasUnitTemplates = movableTemplateUnits.length > 0;
     if (req.useDinov2 && hasUnitTemplates) {
       try {
         await matcher.ensureLoaded(onProgress);
@@ -1446,17 +1453,33 @@ export async function executeLocalizationJob(
     }
 
     const detObs: Array<FoundPoseCropObservation[] | null> = [];
+    const detObsByUnitId = new Map<string, Array<FoundPoseCropObservation[] | null>>();
     if (dinov2Used) {
-      for (let j = 0; j < detected.length; j++) {
-        detObs.push(await buildObservationsForDet(detected[j]));
+      const obsByProfileKey = new Map<string, Array<FoundPoseCropObservation[] | null>>();
+      for (const u of movableTemplateUnits) {
+        const asset = assetById.get(u.assetId);
+        const fp = getEffectiveFootprintM(u);
+        const widthM = Math.max(fp.widthM, u.footprintWidthM ?? 0, asset?.footprintWidthM ?? 0);
+        const depthM = Math.max(fp.depthM, u.footprintDepthM ?? 0, asset?.footprintDepthM ?? 0);
+        const heightM = Math.max(u.heightM, asset?.heightM ?? 0);
+        const profileKey = `${Math.round(Math.max(widthM, depthM) * 200)}x${Math.round(heightM * 200)}`;
+        let obsList = obsByProfileKey.get(profileKey);
+        if (!obsList) {
+          obsList = [];
+          for (let j = 0; j < detected.length; j++) {
+            obsList.push(await buildObservationsForDet(detected[j], { widthM, depthM, heightM }));
+          }
+          obsByProfileKey.set(profileKey, obsList);
+        }
+        detObsByUnitId.set(u.id, obsList);
       }
     }
 
-    const { units, matchedCount, matchedIndices } = relocatePlacedUnitsCore(
+    const { units, matchedCount, matchedIndices, visualMatchedIndices } = relocatePlacedUnitsCore(
       req.existingUnits,
       detected,
       assetById,
-      dinov2Used ? { matcher, detObs } : undefined,
+      dinov2Used ? { matcher, detObs, detObsByUnitId } : undefined,
       getBattlefieldBoundsM(preset),
       req.selectedUnitIds,
       options.splatBuffersByKey && options.splatBuffersByKey.size > 0
@@ -1466,7 +1489,7 @@ export async function executeLocalizationJob(
 
     if (options.useRenderCompare !== false && decodedSweeps.length > 0 && matchedIndices.length > 0) {
       for (const ui of matchedIndices) {
-        refineLocalizedUnitPose(units[ui], decodedSweeps, dinov2Used, options);
+        refineLocalizedUnitPose(units[ui], decodedSweeps, visualMatchedIndices.has(ui), options);
       }
     }
 
@@ -1508,6 +1531,7 @@ export async function executeLocalizationJob(
     let xM = det.xM;
     let yM = det.yM;
     let confidence = det.occupancyScore;
+    let usedVisualForDet = false;
 
     if (dinov2Used && req.candidateAssets.length > 0) {
       const obs = await buildObservationsForDet(det);
@@ -1525,12 +1549,14 @@ export async function executeLocalizationJob(
           yM = fpMatch.yM;
         }
         confidence = Math.min(0.99, 0.5 * det.occupancyScore + 0.5 * fpMatch.confidence);
+        usedVisualForDet = (matchedAsset.templates?.length ?? 0) > 0;
       } else {
         const match = matcher.matchMultiViewCrops(obs, req.candidateAssets, det.estimatedDiameterM, det.estimatedHeightM);
         if (match) {
           matchedAsset = match.asset;
           yawRad = match.yawRad;
           confidence = Math.min(0.99, 0.5 * det.occupancyScore + 0.5 * match.confidence);
+          usedVisualForDet = (matchedAsset.templates?.length ?? 0) > 0;
         }
       }
     }
@@ -1561,7 +1587,7 @@ export async function executeLocalizationJob(
     };
 
     if (options.useRenderCompare !== false && decodedSweeps.length > 0) {
-      refineLocalizedUnitPose(candidateUnit, decodedSweeps, dinov2Used, options);
+      refineLocalizedUnitPose(candidateUnit, decodedSweeps, usedVisualForDet, options);
     }
 
     units.push(candidateUnit);
@@ -1616,13 +1642,14 @@ export function relocatePlacedUnits(
   return { units, matchedCount };
 }
 
-function relocatePlacedUnitsCore(
+export function relocatePlacedUnitsCore(
   existingUnits: PlacedUnit[],
   detections: DetectedMiniCandidate[],
   assetById: ReadonlyMap<string, FoundPoseAssetMeta>,
   visual?: {
     matcher: DinoV2Matcher;
     detObs: (FoundPoseCropObservation[] | null)[];
+    detObsByUnitId?: ReadonlyMap<string, Array<FoundPoseCropObservation[] | null>>;
   },
   boardBoundsM?: [number, number, number, number],
   selectedUnitIds?: string[],
@@ -1630,10 +1657,10 @@ function relocatePlacedUnitsCore(
     frames: BinaryMaskFrame[];
     splatBuffersByKey: ReadonlyMap<string, RawGaussianSplatBuffers>;
   },
-): { units: PlacedUnit[]; matchedCount: number; matchedIndices: number[] } {
+): { units: PlacedUnit[]; matchedCount: number; matchedIndices: number[]; visualMatchedIndices: Set<number> } {
   const out = existingUnits.map((u) => ({ ...u }));
   if (out.length === 0 || detections.length === 0) {
-    return { units: out, matchedCount: 0, matchedIndices: [] };
+    return { units: out, matchedCount: 0, matchedIndices: [], visualMatchedIndices: new Set() };
   }
 
   const targetFilter = selectedUnitIds && selectedUnitIds.length > 0 ? new Set(selectedUnitIds) : null;
@@ -1676,7 +1703,7 @@ function relocatePlacedUnitsCore(
   }
 
   if (movableUnitIndices.length === 0 || availableDetIndices.length === 0) {
-    return { units: out, matchedCount: 0, matchedIndices: [] };
+    return { units: out, matchedCount: 0, matchedIndices: [], visualMatchedIndices: new Set() };
   }
 
   interface PairMeta {
@@ -1684,6 +1711,7 @@ function relocatePlacedUnitsCore(
     foundX?: number;
     foundY?: number;
     confidence: number;
+    usedVisualMatch: boolean;
   }
 
   const scoreMatrix: number[][] = [];
@@ -1739,7 +1767,7 @@ function relocatePlacedUnitsCore(
       let foundY: number | undefined;
       let confidence = det.occupancyScore;
       let usedVisualMatch = false;
-      const obs = visual?.detObs[di];
+      const obs = visual?.detObsByUnitId?.get(unit.id)?.[di] ?? visual?.detObs[di];
       if (visual && obs && asset?.templates?.length) {
         const hasPatches = asset.templates.some((t) => Boolean(t.patchTokens && t.patchTokens.length > 0));
         const fpMatch = hasPatches
@@ -1788,8 +1816,8 @@ function relocatePlacedUnitsCore(
             initialY: det.yM,
             zM: det.zM,
             initialYawRad: unit.yawRad,
-            widthM: footprint.widthM,
-            depthM: footprint.depthM,
+            widthM: Math.max(footprint.widthM, unit.footprintWidthM ?? 0),
+            depthM: Math.max(footprint.depthM, unit.footprintDepthM ?? 0),
             heightM: unit.heightM,
             maxShiftM: 0.02,
             maxYawDeltaRad: Math.PI,
@@ -1810,7 +1838,7 @@ function relocatePlacedUnitsCore(
       scoreRow.push(score);
       // Refuse severely mismatched achromatic noise (e.g., flat paper/furniture shadows) when genuine color fails.
       forbRow.push(score < 0.1 && colorScore < -0.25);
-      metaRow.push({ yawRad, foundX, foundY, confidence });
+      metaRow.push({ yawRad, foundX, foundY, confidence, usedVisualMatch });
     }
 
     scoreMatrix.push(scoreRow);
@@ -1821,6 +1849,7 @@ function relocatePlacedUnitsCore(
   const assignment = solveMaxWeightBipartiteAssignment(scoreMatrix, { forbidden });
   let matchedCount = 0;
   const matchedIndices: number[] = [];
+  const visualMatchedIndices = new Set<number>();
 
   for (const a of assignment) {
     const ui = movableUnitIndices[a.row];
@@ -1838,18 +1867,23 @@ function relocatePlacedUnitsCore(
     target.confidence = meta.confidence;
     matchedCount++;
     matchedIndices.push(ui);
+    if (meta.usedVisualMatch) {
+      visualMatchedIndices.add(ui);
+    }
   }
 
-  return { units: out, matchedCount, matchedIndices };
+  return { units: out, matchedCount, matchedIndices, visualMatchedIndices };
 }
 
-function refineLocalizedUnitPose(
+export function refineLocalizedUnitPose(
   unit: PlacedUnit,
   decodedSweeps: BinaryMaskFrame[],
-  dinov2Used: boolean,
+  unitHadVisualMatch: boolean,
   options: ExecuteLocalizationOptions,
 ): void {
   const fp = getEffectiveFootprintM(unit);
+  const widthM = Math.max(fp.widthM, unit.footprintWidthM ?? 0);
+  const depthM = Math.max(fp.depthM, unit.footprintDepthM ?? 0);
   const splatBuf =
     (unit.glbHash ? options.splatBuffersByKey?.get(unit.glbHash) : undefined) ??
     options.splatBuffersByKey?.get(unit.assetId);
@@ -1859,12 +1893,14 @@ function refineLocalizedUnitPose(
       initialY: unit.yM,
       zM: unit.zM,
       initialYawRad: unit.yawRad,
-      widthM: fp.widthM,
-      depthM: fp.depthM,
+      widthM,
+      depthM,
       heightM: unit.heightM,
       maxShiftM: 0.028,
-      maxYawDeltaRad: dinov2Used ? 0.55 : Math.PI,
-      checkFlip180: dinov2Used,
+      // Always search full 360-deg (12 x 30 deg coarse angles) for 2DGS splats so noisy
+      // or 90-180 deg wrong initial/DINOv2 yaw priors cannot trap refinement in a wrong basin.
+      maxYawDeltaRad: Math.PI,
+      checkFlip180: true,
       maxFrames: 6,
     });
     if (sr.combinedScore > 0.12) {
@@ -1880,13 +1916,13 @@ function refineLocalizedUnitPose(
     initialY: unit.yM,
     zM: unit.zM,
     initialYawRad: unit.yawRad,
-    widthM: fp.widthM,
-    depthM: fp.depthM,
+    widthM,
+    depthM,
     heightM: unit.heightM,
     silhouetteKind: unit.silhouette,
     renderSilhouette: options.renderSilhouette,
     maxShiftM: 0.018,
-    maxYawDeltaRad: dinov2Used ? 0.35 : Math.PI,
+    maxYawDeltaRad: unitHadVisualMatch ? 0.35 : Math.PI,
   });
   if (rc.combinedScore > 0.05) {
     unit.xM = rc.xM;
@@ -1950,6 +1986,14 @@ function matchAssetByGeometry(
   return best;
 }
 
+export interface CropBoxFootprint {
+  widthM?: number;
+  depthM?: number;
+  footprintWidthM?: number;
+  footprintDepthM?: number;
+  heightM?: number;
+}
+
 export interface MaskedCropBuffer {
   rgba: Uint8ClampedArray;
   width: number;
@@ -1971,6 +2015,7 @@ export function extractMaskedMiniCropBuffers(
   frames: BinaryMaskFrame[],
   det: DetectedMiniCandidate,
   maxCrops = 4,
+  footprint?: CropBoxFootprint,
 ): MaskedCropBuffer[] {
   const candidates: (MaskedCropBuffer & { area: number; fgRatio: number })[] = [];
   const CROP_SZ = 160;
@@ -1979,12 +2024,31 @@ export function extractMaskedMiniCropBuffers(
   const BG_G = 20;
   const BG_B = 24;
 
+  const fpW = footprint?.footprintWidthM ?? footprint?.widthM ?? 0;
+  const fpD = footprint?.footprintDepthM ?? footprint?.depthM ?? 0;
+  const cropHorizM = Math.max(det.estimatedDiameterM, fpW, fpD);
+  const cropHeightM = Math.max(det.estimatedHeightM, footprint?.heightM ?? 0);
+  const r = cropHorizM * 0.65;
+  const z0 = det.zM;
+  const z1 = det.zM + cropHeightM;
+  // Project all 8 bounding corners so elongated or oblique views never clip upper limbs or bases.
+  const corners: [number, number, number][] = [
+    [det.xM - r, det.yM - r, z0],
+    [det.xM + r, det.yM - r, z0],
+    [det.xM - r, det.yM + r, z0],
+    [det.xM + r, det.yM + r, z0],
+    [det.xM - r, det.yM - r, z1],
+    [det.xM + r, det.yM - r, z1],
+    [det.xM - r, det.yM + r, z1],
+    [det.xM + r, det.yM + r, z1],
+  ];
+
   for (const f of frames) {
     if (!f.rgba) continue;
     const centerProj = projectBoardPoint(f.pose, f.intrinsics, [
       det.xM,
       det.yM,
-      det.zM + det.estimatedHeightM * 0.5,
+      det.zM + cropHeightM * 0.5,
     ]);
     if (
       centerProj.zCam > 0.05 &&
@@ -2000,13 +2064,6 @@ export function extractMaskedMiniCropBuffers(
     ) {
       continue;
     }
-    const r = det.estimatedDiameterM * 0.65;
-    const corners: [number, number, number][] = [
-      [det.xM - r, det.yM - r, det.zM],
-      [det.xM + r, det.yM + r, det.zM],
-      [det.xM - r, det.yM + r, det.zM + det.estimatedHeightM],
-      [det.xM + r, det.yM - r, det.zM + det.estimatedHeightM],
-    ];
     let minU = f.width;
     let maxU = 0;
     let minV = f.height;
@@ -2051,7 +2108,9 @@ export function extractMaskedMiniCropBuffers(
         if (f.mask[sIdx] > 0) {
           fgPixels++;
           const sp = sIdx * 4;
-          const alpha = hasAlpha ? Math.max(0, Math.min(1, f.alphaMask![sIdx])) : 1;
+          // Never allow a failed/zeroed alphaMask to wipe out validated foreground mask pixels in DINOv2 crops.
+          const rawA = hasAlpha ? Math.max(0, Math.min(1, f.alphaMask![sIdx])) : 1;
+          const alpha = rawA >= 0.35 ? rawA : 1;
           outRgba[dp] = Math.round(f.rgba[sp] * alpha + BG_R * (1 - alpha));
           outRgba[dp + 1] = Math.round(f.rgba[sp + 1] * alpha + BG_G * (1 - alpha));
           outRgba[dp + 2] = Math.round(f.rgba[sp + 2] * alpha + BG_B * (1 - alpha));
@@ -2138,6 +2197,7 @@ export function extractBestMiniCrops(
   frames: BinaryMaskFrame[],
   det: DetectedMiniCandidate,
   maxCrops = 4,
+  footprint?: CropBoxFootprint,
 ): {
   canvas: HTMLCanvasElement;
   cameraAzimuthRad: number;
@@ -2148,7 +2208,7 @@ export function extractBestMiniCrops(
   patchFgMask: Float32Array;
 }[] {
   if (typeof document === 'undefined') return [];
-  const buffers = extractMaskedMiniCropBuffers(frames, det, maxCrops);
+  const buffers = extractMaskedMiniCropBuffers(frames, det, maxCrops, footprint);
   const out: {
     canvas: HTMLCanvasElement;
     cameraAzimuthRad: number;

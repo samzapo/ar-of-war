@@ -236,13 +236,13 @@ function buildPreparedRoiFrames(specs: SelectedRoiSpec[], targetMaxDim: number):
         const sx = Math.min(f.width - 1, ch.x0 + Math.floor(((px + 0.5) / w) * roiW));
         const sIdx = sRow + sx;
         const dIdx = dRow + px;
-        tgtAlpha[dIdx] = hasAlpha
-          ? f.mask[sIdx] > 0
-            ? Math.max(0.5, f.alphaMask![sIdx])
-            : Math.min(0.2, f.alphaMask![sIdx])
-          : f.mask[sIdx] > 0
-            ? 1
-            : 0;
+        if (hasAlpha) {
+          const a = f.alphaMask![sIdx];
+          // Trust validated foreground mask over sparse/zeroed matting alphas rather than capping to 0.5.
+          tgtAlpha[dIdx] = f.mask[sIdx] > 0 ? (a >= 0.35 ? a : 1) : Math.min(0.2, a);
+        } else {
+          tgtAlpha[dIdx] = f.mask[sIdx] > 0 ? 1 : 0;
+        }
         if (hasRgb) {
           const p4 = sIdx * 4;
           const r8 = f.rgba![p4];
@@ -612,11 +612,15 @@ function evaluateAndGradPose(
       }
 
       if (hasRgb && aTgt >= 0.35 && aPred >= 0.25) {
-        // Compare exposure-aligned predicted color against target in perceptual sRGB space so dark
-        // paint (purple cloaks, grey bases) and bright metallic highlights both drive sharp gradients.
-        const gR = expGain * predR[p];
-        const gG = expGain * predG[p];
-        const gB = expGain * predB[p];
+        // Unpremultiply predicted RGB by accumulated opacity (matching expGain's / aPred fit) and
+        // compare exposure-aligned predicted color against target in perceptual sRGB space.
+        const invAPred = 1 / aPred;
+        const uR = predR[p] * invAPred;
+        const uG = predG[p] * invAPred;
+        const uB = predB[p] * invAPred;
+        const gR = expGain * uR;
+        const gG = expGain * uG;
+        const gB = expGain * uB;
         const cR = clamp(gR, 1e-4, 1);
         const cG = clamp(gG, 1e-4, 1);
         const cB = clamp(gB, 1e-4, 1);
@@ -632,11 +636,16 @@ function evaluateAndGradPose(
         rgbErrSum += (Math.abs(dr) + Math.abs(dg) + Math.abs(db)) / 3;
         rgbCnt++;
 
-        if (dL_dR && dL_dG && dL_dB) {
+        if (dL_dR && dL_dG && dL_dB && dL_dAlphaTot) {
           const wRgb = (1.25 * invNorm) / sq;
-          dL_dR[p] = gR > 1e-4 && gR < 1 ? wRgb * dr * expGain * Math.min(6.0, (pSR / cR) * invGamma) : 0;
-          dL_dG[p] = gG > 1e-4 && gG < 1 ? wRgb * dg * expGain * Math.min(6.0, (pSG / cG) * invGamma) : 0;
-          dL_dB[p] = gB > 1e-4 && gB < 1 ? wRgb * db * expGain * Math.min(6.0, (pSB / cB) * invGamma) : 0;
+          const gradUR = gR > 1e-4 && gR < 1 ? wRgb * dr * expGain * Math.min(6.0, (pSR / cR) * invGamma) : 0;
+          const gradUG = gG > 1e-4 && gG < 1 ? wRgb * dg * expGain * Math.min(6.0, (pSG / cG) * invGamma) : 0;
+          const gradUB = gB > 1e-4 && gB < 1 ? wRgb * db * expGain * Math.min(6.0, (pSB / cB) * invGamma) : 0;
+          dL_dR[p] = gradUR * invAPred;
+          dL_dG[p] = gradUG * invAPred;
+          dL_dB[p] = gradUB * invAPred;
+          // Quotient-rule term for d(predC / aPred)/dalpha = (1/aPred)*dpredC/dalpha - (uC/aPred)*daPred/dalpha.
+          dL_dAlphaTot[p] -= (gradUR * uR + gradUG * uG + gradUB * uB) * invAPred;
         }
       }
     }
@@ -834,9 +843,9 @@ function runAdamSE2(
 /**
  * Refines a miniature's planar `(xM, yM, yawRad)` pose against multi-view camera frames
  * using 3-stage coarse-to-fine differentiable 3DGS photometric + silhouette inversion:
- *  0. Fast XY translation pre-alignment (removes large initial shift before yaw testing),
- *  1. 12-angle coarse yaw sweep + multi-hypothesis Top-3 joint SE(2) refinement (escapes 180 deg traps),
- *  2. High-detail fine SE(2) polish with exposure-invariant perceptual sRGB + view-dependent SH1/SH2.
+ *  1. 12-angle coarse yaw sweep at initial XY (unbiased by potentially wrong initial yaw),
+ *  2. Per-hypothesis XY pre-alignment followed by joint SE(2) coarse refinement across top basins,
+ *  3. High-detail fine SE(2) polish with exposure-invariant perceptual sRGB + view-dependent SH1/SH2.
  */
 export function refineSplatPoseIComMa(
   rawSplats: RawGaussianSplatBuffers,
@@ -873,33 +882,7 @@ export function refineSplatPoseIComMa(
 
   const initYaw = normalizeAngleRad(options.initialYawRad);
 
-  // Stage 0: Fast XY-only pre-alignment on coarse splats so the coarse yaw sweep evaluates near the true center.
-  const preAlign = runAdamSE2(
-    coarseSplats,
-    coarseFrames,
-    scratch,
-    options.initialX,
-    options.initialY,
-    options.zM,
-    initYaw,
-    options.initialX,
-    options.initialY,
-    initYaw,
-    maxShiftM,
-    maxYawDeltaRad,
-    allowFlip180,
-    6,
-    0.0042,
-    0.0012,
-    0,
-    0,
-    false,
-    false,
-  );
-  const preX = preAlign.xM;
-  const preY = preAlign.yM;
-
-  // Stage 1a: 12-angle (30 deg) coarse yaw sweep at pre-aligned XY.
+  // Stage 1a: Coarse yaw sweep at unbiased initial XY so a wrong initYaw never drags XY away from truth.
   const yawCandidates: number[] = [];
   if (maxYawDeltaRad >= Math.PI - 0.15) {
     for (let k = 0; k < 12; k++) {
@@ -919,42 +902,75 @@ export function refineSplatPoseIComMa(
 
   const scoredYaws: Array<{ yaw: number; loss: number }> = [];
   for (const candYaw of yawCandidates) {
-    const ev = evaluateAndGradPose(coarseSplats, coarseFrames, scratch, preX, preY, options.zM, candYaw, false, true);
+    const ev = evaluateAndGradPose(
+      coarseSplats,
+      coarseFrames,
+      scratch,
+      options.initialX,
+      options.initialY,
+      options.zM,
+      candYaw,
+      false,
+      true,
+    );
     scoredYaws.push({ yaw: candYaw, loss: ev.loss });
   }
   scoredYaws.sort((a, b) => a.loss - b.loss);
 
-  // Pick up to 3 distinct yaw basins (>= 40 deg apart), explicitly guaranteeing the 180 deg opposite basin is tested.
+  // Pick up to 4 distinct yaw basins (>= 40 deg apart) for full sweeps, guaranteeing the 180 deg opposite basin.
+  const maxHypotheses = maxYawDeltaRad >= Math.PI - 0.15 ? 4 : 3;
   const topHypotheses: number[] = [];
   for (const sy of scoredYaws) {
     if (topHypotheses.every((h) => Math.abs(angleDiffRad(sy.yaw, h)) >= 0.7)) {
       topHypotheses.push(sy.yaw);
-      if (topHypotheses.length >= 3) break;
+      if (topHypotheses.length >= maxHypotheses) break;
     }
   }
   if (allowFlip180 && topHypotheses.length > 0) {
     const oppYaw = normalizeAngleRad(topHypotheses[0] + Math.PI);
     const hasOpp = topHypotheses.some((h) => Math.abs(angleDiffRad(oppYaw, h)) < 0.7);
     if (!hasOpp) {
-      if (topHypotheses.length >= 3) topHypotheses[2] = oppYaw;
+      if (topHypotheses.length >= maxHypotheses) topHypotheses[maxHypotheses - 1] = oppYaw;
       else topHypotheses.push(oppYaw);
     }
   }
 
-  // Stage 1b: Joint SE(2) coarse refinement of each top yaw hypothesis to definitively break 180 deg symmetry.
+  // Stage 0 + 1b: XY pre-alignment at each selected coarse yaw hypothesis followed by joint SE(2) refinement.
   let winner = {
-    xM: preX,
-    yM: preY,
+    xM: options.initialX,
+    yM: options.initialY,
     yawRad: topHypotheses[0] ?? initYaw,
     loss: Infinity,
   };
   for (const hypYaw of topHypotheses) {
+    const preAlign = runAdamSE2(
+      coarseSplats,
+      coarseFrames,
+      scratch,
+      options.initialX,
+      options.initialY,
+      options.zM,
+      hypYaw,
+      options.initialX,
+      options.initialY,
+      initYaw,
+      maxShiftM,
+      maxYawDeltaRad,
+      allowFlip180,
+      6,
+      0.0042,
+      0.0012,
+      0,
+      0,
+      false,
+      true,
+    );
     const res = runAdamSE2(
       coarseSplats,
       coarseFrames,
       scratch,
-      preX,
-      preY,
+      preAlign.xM,
+      preAlign.yM,
       options.zM,
       hypYaw,
       options.initialX,

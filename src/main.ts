@@ -28,7 +28,6 @@ import {
   syncPlayerSideInventory,
 } from './net/p2pRoom';
 import { DinoV2Matcher } from './pose/dinov2Matcher';
-import { InstanceMattingEngine } from './pose/instanceMatting';
 import {
   executeLocalizationJob,
   TerrainAwareLocalizationRequest,
@@ -399,7 +398,6 @@ class ArOfWarApp {
   private readonly trackerFilter = new PoseTrackerFilter();
   private readonly visionClient = new VisionWorkerClient();
   private readonly dinoMatcher = new DinoV2Matcher();
-  private readonly instanceMatting = new InstanceMattingEngine();
   private readonly remoteStates = new Map<string, SiteState>();
   private readonly knownGlbHashes = new Set<string>();
   private readonly baselineFrames: SweepKeyframe[] = [];
@@ -2807,14 +2805,16 @@ class ArOfWarApp {
     if (!this.renderer.isWebGpuSupported || !el<HTMLInputElement>('chk-use-neural-scan').checked) {
       return null;
     }
-    if (typeof navigator !== 'undefined' && navigator.onLine === false && !this.instanceMatting.isReady) {
+    const estimator = getSharedDepthEstimator();
+    if (typeof navigator !== 'undefined' && navigator.onLine === false && !estimator.isReady) {
       return null;
     }
     try {
-      const estimator = getSharedDepthEstimator();
+      // Single-view RMBG-1.4 background removal on full uncropped sweep frames latches onto AprilTags
+      // or single objects and zeroes out tabletop miniatures; skip RMBG here and use multi-view
+      // terrain-aware subtraction + local GrabCut matting in miniLocalizer instead.
       const depthBackend = await withTimeout(estimator.ensureLoaded(), 7000);
-      const mattingBackend = await withTimeout(this.instanceMatting.ensureLoaded(), 7000);
-      if (depthBackend !== 'webgpu' && mattingBackend !== 'webgpu') {
+      if (depthBackend !== 'webgpu') {
         return null;
       }
 
@@ -2829,44 +2829,31 @@ class ArOfWarApp {
       };
 
       const depthMaps: Array<Float32Array | undefined> = [];
-      const alphaMasks: Array<Float32Array | undefined> = [];
       for (const sf of sweepFrames) {
         const rgba = await decodeJpegDataUrlToRgba(sf.jpegDataUrl, sf.width, sf.height);
         let alignedDepth: Float32Array | undefined;
-        if (depthBackend === 'webgpu') {
-          const viewRes = await withTimeout(
-            estimator.estimateViewDepth(
-              {
-                azimuthDeg: 0,
-                elevationDeg: 35,
-                width: sf.width,
-                height: sf.height,
-                rgba,
-                intrinsics: sf.intrinsics,
-                pose: sf.pose,
-              },
-              boardVolume,
-              boardTags,
-            ),
-            4000,
-          );
-          if (viewRes?.metricDepth) {
-            alignedDepth = viewRes.metricDepth;
-          }
+        const viewRes = await withTimeout(
+          estimator.estimateViewDepth(
+            {
+              azimuthDeg: 0,
+              elevationDeg: 35,
+              width: sf.width,
+              height: sf.height,
+              rgba,
+              intrinsics: sf.intrinsics,
+              pose: sf.pose,
+            },
+            boardVolume,
+            boardTags,
+          ),
+          4000,
+        );
+        if (viewRes?.metricDepth) {
+          alignedDepth = viewRes.metricDepth;
         }
         depthMaps.push(alignedDepth);
-
-        let matte: Float32Array | undefined;
-        if (mattingBackend === 'webgpu') {
-          const coarse = new Uint8Array(sf.width * sf.height).fill(1);
-          const refined = await withTimeout(this.instanceMatting.matteInstance(rgba, coarse, sf.width, sf.height), 4000);
-          if (refined?.backend === 'webgpu') {
-            matte = refined.alphaMask;
-          }
-        }
-        alphaMasks.push(matte);
       }
-      return { depthMaps, alphaMasks };
+      return { depthMaps };
     } catch {
       return null;
     }

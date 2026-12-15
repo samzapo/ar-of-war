@@ -5,7 +5,14 @@ import { getBoardPreset, getBoardTrackingTags, getTagBoardCorners } from '../src
 import { DinoV2Matcher } from '../src/pose/dinov2Matcher';
 import { estimateFoundPose, FoundPoseAssetMeta, FoundPoseCropObservation } from '../src/pose/foundPose';
 import { solveLinearSumAssignment } from '../src/pose/hungarian';
-import { BinaryMaskFrame, executeLocalizationJob, localizeMinisFromMasks } from '../src/pose/miniLocalizer';
+import {
+  BinaryMaskFrame,
+  executeLocalizationJob,
+  extractMaskedMiniCropBuffers,
+  localizeMinisFromMasks,
+  refineLocalizedUnitPose,
+  relocatePlacedUnitsCore,
+} from '../src/pose/miniLocalizer';
 import { refinePoseRenderAndCompare } from '../src/pose/renderCompare';
 import { computeTerrainAwareForegroundMask } from '../src/pose/terrainBaseline';
 import {
@@ -2198,6 +2205,283 @@ describe('Upgrade C: 3D terrain occlusion, FoundPose 2D-3D patch PnP, Render-and
     expect(summary.capturedAtMs).toBe(1700000000000);
     expect(summary.lastBuiltAtMs).toBe(1700003600000);
     expect(summary.lastBuiltSplatCount).toBe(18420);
+  });
+
+  it('recovers 360-deg oval splat yaw after post-sweep XY preAlign, guards zeroed alphaMask, divides predR by aPred, and sizes 8-corner DINOv2 crops', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    expect(mainSrc).not.toContain('instanceMatting');
+    expect(mainSrc).not.toContain('matteInstance');
+
+    // 1. extractMaskedMiniCropBuffers: 8 corners + placed unit footprint + zeroed alphaMask protection
+    const W = 240;
+    const H = 180;
+    const K = estimateCameraIntrinsics(W, H, 54);
+    const cropPose = makeLookAtPose([0.24, -0.22, 0.14], [0, 0, 0.03]);
+    const rgbaCrop = new Uint8ClampedArray(W * H * 4);
+    const maskCrop = new Uint8Array(W * H);
+    const zeroAlpha = new Float32Array(W * H); // Simulate failed matting returning 0 everywhere
+    for (let i = 0; i < W * H; i++) {
+      rgbaCrop[i * 4] = 240;
+      rgbaCrop[i * 4 + 1] = 240;
+      rgbaCrop[i * 4 + 2] = 240;
+      rgbaCrop[i * 4 + 3] = 255;
+    }
+    // Paint an elongated 60 mm oval mini (x in [-0.03, 0.03], z in [0, 0.06]) in vivid orange
+    for (let z = 0; z <= 0.06; z += 0.004) {
+      for (let x = -0.03; x <= 0.03; x += 0.004) {
+        const p = projectBoardPoint(cropPose, K, [x, 0, z]);
+        const px = Math.round(p.u);
+        const py = Math.round(p.v);
+        if (px >= 1 && px < W - 1 && py >= 1 && py < H - 1) {
+          for (let dy = -1; dy <= 1; dy++) {
+            for (let dx = -1; dx <= 1; dx++) {
+              const idx = (py + dy) * W + (px + dx);
+              maskCrop[idx] = 1;
+              rgbaCrop[idx * 4] = 235;
+              rgbaCrop[idx * 4 + 1] = 95;
+              rgbaCrop[idx * 4 + 2] = 28;
+            }
+          }
+        }
+      }
+    }
+    const det = {
+      xM: 0,
+      yM: 0,
+      zM: 0,
+      estimatedDiameterM: 0.025, // underestimated narrow width
+      estimatedHeightM: 0.038,
+      occupancyScore: 0.95,
+      supportPlaneId: 'floor-0',
+    };
+    const narrowCrops = extractMaskedMiniCropBuffers(
+      [{ width: W, height: H, mask: maskCrop, rgba: rgbaCrop, alphaMask: zeroAlpha, intrinsics: K, pose: cropPose }],
+      det,
+      4,
+    );
+    const wideCrops = extractMaskedMiniCropBuffers(
+      [{ width: W, height: H, mask: maskCrop, rgba: rgbaCrop, alphaMask: zeroAlpha, intrinsics: K, pose: cropPose }],
+      det,
+      4,
+      { footprintWidthM: 0.06, footprintDepthM: 0.035, heightM: 0.06 },
+    );
+    expect(narrowCrops.length).toBe(1);
+    expect(wideCrops.length).toBe(1);
+    expect(wideCrops[0].cropRect.width).toBeGreaterThan(narrowCrops[0].cropRect.width + 6);
+    expect(wideCrops[0].cropRect.height).toBeGreaterThan(narrowCrops[0].cropRect.height + 6);
+    // Verify the tip corner (-0.03, +0.03, 0.06) falls inside wideCrops' cropRect!
+    const topExtreme = projectBoardPoint(cropPose, K, [-0.03 * 0.65, 0.03 * 0.65, 0.06]);
+    expect(topExtreme.u).toBeGreaterThanOrEqual(wideCrops[0].cropRect.x0);
+    expect(topExtreme.v).toBeGreaterThanOrEqual(wideCrops[0].cropRect.y0);
+    // Zeroed alphaMask must NOT erase orange pixels to #111418 or zero out patchFgMask
+    let sawBrightOrange = false;
+    let maxPatchFg = 0;
+    for (let i = 0; i < wideCrops[0].rgba.length; i += 4) {
+      if (wideCrops[0].rgba[i] > 180 && wideCrops[0].rgba[i + 2] < 60) {
+        sawBrightOrange = true;
+        break;
+      }
+    }
+    for (let i = 0; i < wideCrops[0].patchFgMask.length; i++) {
+      if (wideCrops[0].patchFgMask[i] > maxPatchFg) maxPatchFg = wideCrops[0].patchFgMask[i];
+    }
+    expect(sawBrightOrange).toBe(true);
+    expect(maxPatchFg).toBeGreaterThan(0.5);
+
+    // 2. Asymmetric elongated oval (60x35 mm) semi-translucent 2DGS splat recovering 125-deg wrong yaw + XY shift
+    //    even with aPressed opacity ~0.55 and zeroed alphaMask (no tgtAlpha 0.5 cap, predR/aPred unpremultiplied).
+    const pts: Array<{ x: number; y: number; z: number; r: number; g: number; b: number; a: number }> = [];
+    for (let iz = 0; iz < 6; iz++) {
+      const z = 0.005 + iz * 0.008;
+      for (let ix = -4; ix <= 4; ix++) {
+        const lx = ix * 0.0065; // -26 mm .. +26 mm along X
+        for (let iy = -2; iy <= 2; iy++) {
+          const ly = iy * 0.0065; // -13 mm .. +13 mm along Y
+          // Asymmetric L-fender / rider silhouette on +X/-Y side
+          if (ix > 2 && Math.abs(iy) > 1 && z > 0.025) continue;
+          if (ix < -2 && z > 0.038) continue;
+          const isFrontNose = lx > 0.01;
+          const isBackCloak = lx < -0.01;
+          pts.push({
+            x: lx,
+            y: ly,
+            z,
+            r: isFrontNose ? 0.92 : isBackCloak ? 0.35 : 0.78,
+            g: isFrontNose ? 0.38 : isBackCloak ? 0.12 : 0.78,
+            b: isFrontNose ? 0.10 : isBackCloak ? 0.55 : 0.80,
+            a: 0.45, // sparse/translucent splat opacity to exercise predRGB / aPred normalization
+          });
+        }
+      }
+    }
+    const splatBuf = {
+      count: pts.length,
+      centers: new Float32Array(pts.flatMap((p) => [p.x, p.y, p.z])),
+      covariances: new Float32Array(pts.flatMap(() => [2.2e-5, 0, 0, 2.2e-5, 0, 2.2e-5])),
+      colorsRgba: new Uint8ClampedArray(
+        pts.flatMap((p) => [Math.round(p.r * 255), Math.round(p.g * 255), Math.round(p.b * 255), Math.round(p.a * 255)]),
+      ),
+    };
+
+    const sW = 144;
+    const sH = 144;
+    const sK = estimateCameraIntrinsics(sW, sH, 46);
+    const trueX = 0.05;
+    const trueY = -0.03;
+    const trueYaw = 0.78;
+    const splatFrames: BinaryMaskFrame[] = [15, 95, 185, 275].map((deg) => {
+      const a = (deg * Math.PI) / 180;
+      const pose = makeLookAtPose(
+        [trueX + Math.cos(a) * 0.24, trueY + Math.sin(a) * 0.24, 0.17],
+        [trueX, trueY, 0.024],
+      );
+      const rendered = rasterizeGaussianSplatBuffers(splatBuf, {
+        width: sW,
+        height: sH,
+        pose,
+        intrinsics: sK,
+        objectPose: { xM: trueX, yM: trueY, zM: 0, yawRad: trueYaw },
+        backgroundRgba: [24, 28, 34, 255],
+        outputSrgb: true,
+      });
+      const mask = new Uint8Array(sW * sH);
+      for (let i = 0; i < mask.length; i++) {
+        mask[i] = rendered.alphaMask[i] > 0.28 ? 1 : 0;
+      }
+      return {
+        width: sW,
+        height: sH,
+        rgba: rendered.rgba,
+        mask,
+        // Intentionally zeroed alphaMask everywhere on a valid mask: must NOT drag tgtAlpha down to 0.5
+        alphaMask: new Float32Array(sW * sH),
+        intrinsics: sK,
+        pose,
+      };
+    });
+
+    // Test refineSplatPoseIComMa with 125-deg wrong initialYaw + 13 mm XY offset
+    const wrongYaw = trueYaw - 2.18;
+    const directRes = refineSplatPoseIComMa(splatBuf, splatFrames, {
+      initialX: trueX + 0.010,
+      initialY: trueY - 0.008,
+      zM: 0,
+      initialYawRad: wrongYaw,
+      widthM: 0.06,
+      depthM: 0.035,
+      heightM: 0.055,
+      maxShiftM: 0.028,
+      maxYawDeltaRad: Math.PI,
+      iterations: 16,
+    });
+    expect(Math.hypot(directRes.xM - trueX, directRes.yM - trueY)).toBeLessThan(0.006);
+    expect(
+      Math.abs(Math.atan2(Math.sin(directRes.yawRad - trueYaw), Math.cos(directRes.yawRad - trueYaw))),
+    ).toBeLessThan(0.22);
+    expect(directRes.photometricScore).toBeGreaterThan(0.65);
+
+    // 3. Even when DINOv2 matched THIS splat unit (`unitHadVisualMatch = true`) with a 105-deg wrong yaw
+    //    (outside the old 0.55 rad clamp AND not a 180-deg flip!), refineLocalizedUnitPose still runs the full
+    //    12-angle 360-deg coarse sweep and recovers trueYaw cleanly.
+    const unitToRefine: PlacedUnit = {
+      id: 'cavalry-1',
+      siteId: 's1',
+      assetId: 'cavalry-asset',
+      label: 'Scanned Cavalry',
+      xM: trueX - 0.009,
+      yM: trueY + 0.008,
+      zM: 0,
+      yawRad: trueYaw + 1.85,
+      baseId: 'oval-60x35',
+      heightM: 0.055,
+      footprintWidthM: 0.06,
+      footprintDepthM: 0.035,
+      colorHex: '#ef4444',
+      silhouette: 'custom-glb',
+      glbHash: 'cav-hash',
+      confidence: 0.9,
+    };
+    const splatMap = new Map([['cav-hash', splatBuf]]);
+    refineLocalizedUnitPose(unitToRefine, splatFrames, true, { splatBuffersByKey: splatMap });
+    expect(Math.hypot(unitToRefine.xM - trueX, unitToRefine.yM - trueY)).toBeLessThan(0.006);
+    expect(
+      Math.abs(Math.atan2(Math.sin(unitToRefine.yawRad - trueYaw), Math.cos(unitToRefine.yawRad - trueYaw))),
+    ).toBeLessThan(0.22);
+
+    // 4. Per-unit visualMatchedIndices: having templates on unitA must NOT mark unitB as visually matched.
+    const tokVec = new Array<number>(384).fill(1 / Math.sqrt(384));
+    const marineAsset: FoundPoseAssetMeta = {
+      id: 'marine-asset',
+      name: 'Marine',
+      faction: 'Astartes',
+      baseId: 'round-32',
+      heightM: 0.038,
+      colorHex: '#3b82f6',
+      silhouette: 'marine',
+      templates: [{ elevationDeg: 35, yawRad: 0, embedding: tokVec }],
+    };
+    const cavAsset: FoundPoseAssetMeta = {
+      id: 'cav-asset',
+      name: 'Cavalry',
+      faction: 'Custom',
+      baseId: 'oval-60x35',
+      heightM: 0.06,
+      colorHex: '#ef4444',
+      silhouette: 'custom-glb',
+    };
+    const resPerUnit = relocatePlacedUnitsCore(
+      [
+        {
+          id: 'u-marine',
+          siteId: 's1',
+          assetId: marineAsset.id,
+          label: 'Marine',
+          xM: 0.1,
+          yM: 0.1,
+          zM: 0,
+          yawRad: 0,
+          baseId: 'round-32',
+          heightM: 0.038,
+          colorHex: '#3b82f6',
+          silhouette: 'marine',
+          confidence: 1,
+        },
+        {
+          id: 'u-cav',
+          siteId: 's1',
+          assetId: cavAsset.id,
+          label: 'Cavalry',
+          xM: -0.1,
+          yM: -0.1,
+          zM: 0,
+          yawRad: 0,
+          baseId: 'oval-60x35',
+          heightM: 0.06,
+          colorHex: '#ef4444',
+          silhouette: 'custom-glb',
+          confidence: 1,
+        },
+      ],
+      [
+        { xM: 0.1, yM: 0.1, zM: 0, estimatedDiameterM: 0.032, estimatedHeightM: 0.038, occupancyScore: 0.9, supportPlaneId: 'floor-0' },
+        { xM: -0.1, yM: -0.1, zM: 0, estimatedDiameterM: 0.048, estimatedHeightM: 0.06, occupancyScore: 0.9, supportPlaneId: 'floor-0' },
+      ],
+      new Map([
+        [marineAsset.id, marineAsset],
+        [cavAsset.id, cavAsset],
+      ]),
+      {
+        matcher: new DinoV2Matcher(),
+        detObs: [
+          [{ cameraAzimuthRad: 0, cameraElevationDeg: 35, embedding: tokVec }],
+          [{ cameraAzimuthRad: 0, cameraElevationDeg: 35, embedding: tokVec }],
+        ],
+      },
+    );
+    expect(resPerUnit.visualMatchedIndices.has(0)).toBe(true);
+    expect(resPerUnit.visualMatchedIndices.has(1)).toBe(false);
   });
 });
 
